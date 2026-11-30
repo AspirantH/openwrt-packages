@@ -107,7 +107,7 @@ jobs:
         git_clone https://github.com/mrjoechen/luci-theme-carbon luci-theme-carbon
         rm -rf luci-theme-carbon/{scripts,preview,keys,tests} luci-theme-carbon/.??* 2>/dev/null || true; find luci-theme-carbon -maxdepth 1 -type f -name '*.json' -delete 2>/dev/null || true
         find luci-theme-carbon/htdocs/luci-static/carbon/i18n -maxdepth 1 -type f -name '*.js' ! -name 'zh-cn.js' -delete 2>/dev/null || true
-        git_sparse_clone main "https://github.com/anothaDev/luci-theme-vantage" luci-app-vantage
+        #git_sparse_clone main "https://github.com/anothaDev/luci-theme-vantage" luci-app-vantage
         git_sparse_clone master "https://github.com/coolsnowwolf/packages" net/verysync
         LATEST_VER=$(curl -s http://dl.verysync.com/releases/ \
           | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+/' \
@@ -268,14 +268,8 @@ jobs:
           -e 's?include .*/luci.mk?include $(TOPDIR)/feeds/luci/luci.mk?' \
           */Makefile
           
-        sed -i 's|"admin/dashboard"|"admin/status/dashboard"|' luci-app-vantage/root/usr/share/luci/menu.d/luci-app-vantage.json
-        mv luci-app-vantage/root/usr/share/luci/menu.d/luci-app-vantage.json luci-app-vantage/root/usr/share/luci/menu.d/z-luci-app-vantage.json
-        #sed -i 's|include $(TOPDIR)/feeds/luci/luci.mk)|include $(TOPDIR)/feeds/luci/luci.mk|' luci-theme-vantage/Makefile
-        #sed -i 's|<span class="vt-brand-word">Vantage</span>|<span class="vt-brand-word">{{ hostname }}</span>|' luci-theme-vantage/ucode/template/themes/vantage/header.ut
-        #sed -i 's|<h1 class="vt-login-title">Vantage</h1>|<h1 class="vt-login-title">{{ hostname }}</h1>|' luci-theme-vantage/ucode/template/themes/vantage/sysauth.ut
-        #sed -i "/const lang = entityencode(dispatcher.lang ?? 'en', true);/a\\\tconst boardinfo = ubus.call(\"system\", \"board\");\n\tconst hostname = striptags(boardinfo?.hostname ?? '?');" luci-theme-vantage/ucode/template/themes/vantage/header.ut
-        #sed -i "/const tls_ports = uniq(filter(map(tls, e => +(match(e, /\\\\d+\$/)?.[0] ?? 0)), p => (p > 0 && p <= 65535)));/a\\\tconst boardinfo = ubus.call(\"system\", \"board\");\n\tconst hostname = striptags(boardinfo?.hostname ?? '?');" luci-theme-vantage/ucode/template/themes/vantage/sysauth.ut
-        #sed -i "s|var p = 'auto', rail = '';|var p = 'auto', rail = 'pinned';|; s|rail = localStorage.getItem('vantage.rail') || '';|rail = localStorage.getItem('vantage.rail') || 'pinned';|" luci-theme-vantage/ucode/template/themes/vantage/header.ut
+        #sed -i 's|"admin/dashboard"|"admin/status/dashboard"|' luci-app-vantage/root/usr/share/luci/menu.d/luci-app-vantage.json
+        #mv luci-app-vantage/root/usr/share/luci/menu.d/luci-app-vantage.json luci-app-vantage/root/usr/share/luci/menu.d/z-luci-app-vantage.json
 
         chmod +x .github/diy/*.sh
         bash .github/diy/create_acl_for_luci.sh -a >/dev/null 2>&1 || true
