@@ -82,7 +82,6 @@ jobs:
         }
 
         git_clone https://github.com/AspirantH/luci-app-lucky oplucky && mvdir oplucky
-        git_clone https://github.com/kiddin9/openwrt-gately luci-app-gately
         git_clone https://github.com/VizzleTF/luci-app-footstrap-files footstrapf && mv -f footstrapf/luci-app-footstrap-files ./;rm -rf footstrapf
         git_clone https://github.com/sirpdboy/luci-app-partexp partexp && mvdir partexp
         git_clone https://github.com/EasyTier/luci-app-easytier luci-app-easytier1 && mvdir luci-app-easytier1
@@ -184,6 +183,61 @@ jobs:
         git_sparse_clone openwrt-25.12 "https://github.com/immortalwrt/luci" applications/luci-app-zerotier
         git_clone https://github.com/tty228/luci-app-wechatpush
         git_sparse_clone main "https://github.com/stackia/rtp2httpd" openwrt-support/rtp2httpd openwrt-support/luci-app-rtp2httpd && mv -f rtp2httpd/Makefile.versioned rtp2httpd/Makefile && mv -f luci-app-rtp2httpd/Makefile.versioned luci-app-rtp2httpd/Makefile
+
+        git_sparse_clone main "https://github.com/AspirantH/gately" deploy/openwrt/feed/luci-app-gately
+        mv -f deploy/openwrt/feed/luci-app-gately ./
+        rm -rf deploy
+
+        find luci-app-gately -type f \( \
+          -iname '*test*' \
+          -o -iname '*smoke*' \
+          -o -name '*.test' \
+          -o -name 'LICENSE*' \
+          -o -name 'README*' \
+          -o -name '*.md' \
+          -o -name '*.po' \
+          -o -name '*.pot' \
+        \) -delete 2>/dev/null || true
+
+        find luci-app-gately -type d \( \
+          -name '.git' \
+          -o -name '.github' \
+          -o -name 'test' \
+          -o -name 'tests' \
+          -o -name 'testdata' \
+          -o -name 'doc' \
+          -o -name 'docs' \
+          -o -name 'documents' \
+        \) -prune -exec rm -rf {} + 2>/dev/null || true
+
+        LMO_DIR="luci-app-gately/files/usr/lib/lua/luci/i18n"
+        find "$LMO_DIR" -type f -name 'gately.*.lmo' ! -name 'gately.zh-cn.lmo' -delete 2>/dev/null || true
+        cp -f "$LMO_DIR/gately.zh-cn.lmo" "$LMO_DIR/gately.en.lmo" || exit 1
+
+        python3 - <<'PY'
+        from pathlib import Path
+
+        p = Path('luci-app-gately/Makefile')
+        s = p.read_text()
+        marker = '\n$(eval $(call BuildPackage,luci-app-gately))\n'
+        head = s.split(marker, 1)[0] + marker
+        anchor = '\t$(CP) ./files/www/. $(1)/www/\n'
+        insert = (
+            '\t$(INSTALL_DIR) $(1)/usr/lib/lua/luci/i18n\n'
+            '\t$(INSTALL_DATA) ./files/usr/lib/lua/luci/i18n/gately.zh-cn.lmo $(1)/usr/lib/lua/luci/i18n/gately.zh-cn.lmo\n'
+            '\t$(INSTALL_DATA) ./files/usr/lib/lua/luci/i18n/gately.en.lmo $(1)/usr/lib/lua/luci/i18n/gately.en.lmo\n'
+        )
+
+        if anchor not in head:
+            raise SystemExit('luci-app-gately Makefile install anchor not found')
+
+        p.write_text(head.replace(anchor, anchor + insert, 1))
+        PY
+
+        chmod +x \
+          luci-app-gately/version.sh \
+          luci-app-gately/files/etc/init.d/gately \
+          luci-app-gately/files/usr/libexec/rpcd/luci.gately
 
     - name: Delete duplicated packages
       run: |
