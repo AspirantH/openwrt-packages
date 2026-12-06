@@ -169,7 +169,8 @@ jobs:
         git_sparse_clone openwrt-25.12 "https://github.com/coolsnowwolf/luci" applications \
         modules/luci-mod-network modules/luci-mod-system libs/rpcd-mod-luci && rm -rf luci-mod-system/htdocs/luci-static/resources/view/system/leds.js && rm -rf luci-mod-system/htdocs/luci-static/resources/view/system/led-trigger/
         mv -n applications/* luciapp/; rm -rf applications
-        git_sparse_clone main "https://github.com/kiddin9/op-packages" luci-app-oui luci-mod-status
+        git_sparse_clone main "https://github.com/kiddin9/op-packages" luci-app-oui
+        git_sparse_clone openwrt-25.12 "https://github.com/coolsnowwolf/luci" modules/luci-mod-status
         git_sparse_clone master "https://github.com/immortalwrt/luci" modules/luci-mod-dashboard
         sed -i "/uci.get('system', '@system\[0\]', 'links')/,/^\t\t}$/d" luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js
         sed -i "s/ + ' ' + cpubench\.cpubench//" luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js
