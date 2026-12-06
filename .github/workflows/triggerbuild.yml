@@ -106,7 +106,6 @@ jobs:
         git_clone https://github.com/mrjoechen/luci-theme-carbon luci-theme-carbon
         rm -rf luci-theme-carbon/{scripts,preview,keys,tests} luci-theme-carbon/.??* 2>/dev/null || true; find luci-theme-carbon -maxdepth 1 -type f -name '*.json' -delete 2>/dev/null || true
         find luci-theme-carbon/htdocs/luci-static/carbon/i18n -maxdepth 1 -type f -name '*.js' ! -name 'zh-cn.js' -delete 2>/dev/null || true
-        #git_sparse_clone main "https://github.com/anothaDev/luci-theme-vantage" luci-app-vantage
         git_sparse_clone master "https://github.com/coolsnowwolf/packages" net/verysync
         LATEST_VER=$(curl -s http://dl.verysync.com/releases/ \
           | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+/' \
@@ -171,6 +170,7 @@ jobs:
         modules/luci-mod-network modules/luci-mod-system libs/rpcd-mod-luci && rm -rf luci-mod-system/htdocs/luci-static/resources/view/system/leds.js && rm -rf luci-mod-system/htdocs/luci-static/resources/view/system/led-trigger/
         mv -n applications/* luciapp/; rm -rf applications
         git_sparse_clone main "https://github.com/kiddin9/op-packages" luci-app-oui luci-mod-status
+        git_sparse_clone master "https://github.com/immortalwrt/luci" modules/luci-mod-dashboard
         sed -i "/uci.get('system', '@system\[0\]', 'links')/,/^\t\t}$/d" luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js
         sed -i "s/ + ' ' + cpubench\.cpubench//" luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js
         sed -i '/"admin\/system\/leds": {/,/^	},/d' luci-mod-system/root/usr/share/luci/menu.d/luci-mod-system.json
@@ -178,7 +178,6 @@ jobs:
         sed -i '/"init": "led",/d' luci-mod-system/root/usr/share/ucitrack/luci-mod-system-system.json
         sed -i 's/"getLEDs", //g' luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json
         sed -i 's/+luci-base/+luci-base +luci-app-oui +luci-mod-dashboard/' luci-mod-status/Makefile
-        sed -i 's/[[:space:]]*+luci-app-vantage//g' luci-mod-status/Makefile
         
         git_sparse_clone openwrt-25.12 "https://github.com/coolsnowwolf/luci" applications/luci-app-diskman
         git_sparse_clone openwrt-25.12 "https://github.com/immortalwrt/luci" applications/luci-app-zerotier
@@ -323,9 +322,6 @@ jobs:
           -e 's?include .*/luci.mk?include $(TOPDIR)/feeds/luci/luci.mk?' \
           */Makefile
           
-        #sed -i 's|"admin/dashboard"|"admin/status/dashboard"|' luci-app-vantage/root/usr/share/luci/menu.d/luci-app-vantage.json
-        #mv luci-app-vantage/root/usr/share/luci/menu.d/luci-app-vantage.json luci-app-vantage/root/usr/share/luci/menu.d/z-luci-app-vantage.json
-
         chmod +x .github/diy/*.sh
         bash .github/diy/create_acl_for_luci.sh -a >/dev/null 2>&1 || true
         bash .github/diy/convert_translation.sh -a >/dev/null 2>&1 || true
