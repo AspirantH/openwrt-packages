@@ -327,7 +327,7 @@ jobs:
       run: |
         sed -E -i 's/config_get[[:space:]]+port[[:space:]]+\$1[[:space:]]+port[[:space:]]+5244/config_get port $1 port 8888/' openlist/files/openlist.init
         sed -E -i 's/config_get[[:space:]]+allow_wan[[:space:]]+\$1[[:space:]]+allow_wan[[:space:]]+0/config_get allow_wan $1 allow_wan 1/' openlist/files/openlist.init
-        sed -E -i 's/config_get[[:space:]]+temp_dir[[:space:]]+\$1[[:space:]]+temp_dir[[:space:]]+"\/tmp\/openlist"/config_get temp_dir $1 temp_dir "\/opt\/cache"/' openlist/files/openlist.init
+        sed -E -i 's/config_get[[:space:]]+temp_dir[[:space:]]+\$1[[:space:]]+temp_dir[[:space:]]+"\/tmp\/openlist"/config_get temp_dir $1 temp_dir "\/opt"/' openlist/files/openlist.init
         sed -E -i 's/config_get[[:space:]]+token_expires_in[[:space:]]+\$1[[:space:]]+token_expires_in[[:space:]]+48/config_get token_expires_in $1 token_expires_in 999999/' openlist/files/openlist.init
         sed -E -i 's/config_get[[:space:]]+ssl[[:space:]]+\$1[[:space:]]+ssl[[:space:]]+0/config_get ssl $1 ssl 1/' openlist/files/openlist.init
         sed -E -i 's/config_get[[:space:]]+ssl_cert[[:space:]]+\$1[[:space:]]+ssl_cert[[:space:]]+""/config_get ssl_cert $1 ssl_cert "\/etc\/ssl.crt"/' openlist/files/openlist.init
@@ -336,7 +336,7 @@ jobs:
         sed -i 's/option enabled '\''0'\''/option enabled '\''1'\''/' openlist/files/openlist.config
         sed -i 's/option port '\''5244'\''/option port '\''8888'\''/' openlist/files/openlist.config
         sed -i 's/option allow_wan '\''0'\''/option allow_wan '\''1'\''/' openlist/files/openlist.config
-        sed -i 's/option temp_dir '\''\/tmp\/openlist'\''/option temp_dir '\''\/opt\/cache'\''/' openlist/files/openlist.config
+        sed -i 's/option temp_dir '\''\/tmp\/openlist'\''/option temp_dir '\''\/opt'\''/' openlist/files/openlist.config
         sed -i 's/option token_expires_in '\''48'\''/option token_expires_in '\''999999'\''/' openlist/files/openlist.config
         sed -i 's/option ssl '\''0'\''/option ssl '\''1'\''/' openlist/files/openlist.config
         sed -i 's/option ssl_cert '\'''\''/option ssl_cert '\''\/etc\/ssl.crt'\''/' openlist/files/openlist.config
@@ -347,7 +347,7 @@ jobs:
         sed -i '/$(INSTALL_DATA) $(CURDIR)\/files\/data.db $(1)\/etc\/openlist\/data.db/a \\t/usr/bin/upx --lzma --best $(1)/usr/bin/openlist' openlist/Makefile
         
         sed -i "s/o.default = '5244';/o.default = '8888';/" luci-app-openlist/htdocs/luci-static/resources/view/openlist/basic.js
-        sed -i "s/o.default = '\/tmp\/openlist';/o.default = '\/opt\/cache';/" luci-app-openlist/htdocs/luci-static/resources/view/openlist/basic.js
+        sed -i "s/o.default = '\/tmp\/openlist';/o.default = '\/opt';/" luci-app-openlist/htdocs/luci-static/resources/view/openlist/basic.js
         sed -i "s/o.default = '48';/o.default = '999999';/" luci-app-openlist/htdocs/luci-static/resources/view/openlist/basic.js
 
     - name: Apply
