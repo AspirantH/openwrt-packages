@@ -136,7 +136,7 @@ return view.extend({
 		o.default = '/etc/openlist';
 
 		o = s.taboption('basic', form.Value, 'temp_dir', _('Cache directory'));
-		o.default = '/opt/cache';
+		o.default = '/opt';
 		o.rmempty = false;
 
 		o = s.taboption('basic', form.Button, '_newpassword', _('Reset Password'),
