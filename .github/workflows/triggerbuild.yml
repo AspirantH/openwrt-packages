@@ -91,6 +91,7 @@ jobs:
         git_clone https://github.com/kiddin9/openwrt-kwall && mvdir openwrt-kwall
         #dpes for kwall
         git_sparse_clone master "https://github.com/immortalwrt/packages" net/chinadns-ng net/tcping net/hysteria net/​naiveproxy
+        git_sparse_clone 25.12 "https://github.com/immortalwrt/packages" net/​naiveproxy
 
         git_clone https://github.com/eamonxg/luci-theme-aurora luci-theme-aurora
         git_clone https://github.com/mrjoechen/luci-theme-carbon luci-theme-carbon
