@@ -88,6 +88,7 @@ jobs:
         git_sparse_clone main "https://github.com/sbwml/luci-app-quickfile" luci-app-quickfile quickfile
         git_clone https://github.com/OpenListTeam/OpenList-OpenWRT oplist && mvdir oplist
         git_sparse_clone master "https://github.com/vernesong/OpenClash" luci-app-openclash
+        git_clone https://github.com/kiddin9/openwrt-kwall && mvdir openwrt-kwall
 
         git_clone https://github.com/eamonxg/luci-theme-aurora luci-theme-aurora
         git_clone https://github.com/mrjoechen/luci-theme-carbon luci-theme-carbon
