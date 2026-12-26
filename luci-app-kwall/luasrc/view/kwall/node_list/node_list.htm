@@ -5,8 +5,18 @@ local appname = map.config
 local is_js_luci = api.is_js_luci()
 local section_tag = is_js_luci and "div" or "fieldset"
 local global_enabled = map:get("@global[0]", "enabled") == "1"
+local need_sort = true
+if map then
+	if map._kw_sortable_loaded then
+		need_sort = false
+	else
+		map._kw_sortable_loaded = true
+	end
+end
 -%>
-<script src="<%=resource%>/view/<%=appname%>/Sortable.min.js"></script>
+<% if need_sort then -%>
+<script src="<%=resource%>/view/<%=appname%>/Sortable.min.js?v=<%=pcdata(api.get_version())%>"></script>
+<% end -%>
 <script src="<%=resource%>/view/<%=appname%>/node_list_sort.js?v=<%=pcdata(api.get_version())%>"></script>
 
 <style>
@@ -191,7 +201,7 @@ html[data-pw-dark="1"] .pw-lat-link.is-err {
 	display: none;
 }
 
-@media screen and (max-width: 1152px) {
+@media screen and (max-width: 820px) {
 	#node_list .cbi-section-table-row {
 		display: flex;
 		flex-direction: row;
@@ -217,7 +227,7 @@ html[data-pw-dark="1"] .pw-lat-link.is-err {
 	#cbi-<%=appname%>-nodes .pw-ping,
 	#cbi-<%=appname%>-nodes .pw-tcping,
 	#cbi-<%=appname%>-nodes .pw-urltest {
-		flex: 0 0 58px;
+		flex: 0 0 auto;
 		white-space: nowrap;
 		min-width: 0;
 	}
@@ -527,32 +537,45 @@ tr.pw-row-hidden {
 
 	var ajax = {
 		list: [],
+		epoch: 0,
 		post: function(url, data, fn_success, timeout, fn_timeout) {
+			var self = this;
 			var xhr = new XMLHttpRequest();
 			var code = ajax.encode(data);
 			xhr.open("POST", url, true);
 			xhr.setRequestHeader("Content-Type", "application/x-www-form-urlencoded");
+
+			var removeSelf = function() {
+				var idx = self.list.indexOf(xhr);
+				if (idx !== -1) self.list.splice(idx, 1);
+			};
 
 			if (timeout && timeout > 1000) {
 				xhr.timeout = timeout;
 			}
 			if (fn_timeout) {
 				xhr.ontimeout = function() {
+					removeSelf();
 					fn_timeout(xhr);
 				}
 			}
+			xhr.onabort = removeSelf;
+			xhr.onerror = removeSelf;
 			xhr.onreadystatechange = function() {
-				if(xhr.readyState == 4 && (xhr.status == 200 || xhr.status == 304)) {
-					var json = null;
-					if (xhr.getResponseHeader("Content-Type") == "application/json") {
-						try {
-							json = eval('(' + xhr.responseText + ')');
+				if (xhr.readyState == 4) {
+					removeSelf();
+					if (xhr.status == 200 || xhr.status == 304) {
+						var json = null;
+						if (xhr.getResponseHeader("Content-Type") == "application/json") {
+							try {
+								json = JSON.parse(xhr.responseText);
+							}
+							catch(e) {
+								json = null;
+							}
 						}
-						catch(e) {
-							json = null;
-						}
+						fn_success(xhr, json);
 					}
-					fn_success(xhr, json);
 				}
 			};
 			this.list.push(xhr);
@@ -573,8 +596,12 @@ tr.pw-row-hidden {
 			return obj;
 		},
 		abortAll: function() {
-			this.list.forEach(xhr => xhr.abort());
+			this.epoch++;
+			var pending = this.list.slice();
 			this.list = [];
+			pending.forEach(function(xhr) {
+				try { xhr.abort(); } catch (e) {}
+			});
 		}
 	};
 
@@ -1214,15 +1241,18 @@ tr.pw-row-hidden {
 				})
 			}
 
+			const myEpoch = ajax.epoch;
 			let task = -1;
 			const thread = () => {
-				task = task + 1
+				if (myEpoch !== ajax.epoch) return;
+				task = task + 1;
 				if (nodes[task]) {
 					_xhr(task).then(thread);
 				}
-			}
-			for (let i = 0; i < 20; i++) {
-				thread()
+			};
+			const workers = Math.min(2, nodes.length);
+			for (let i = 0; i < workers; i++) {
+				thread();
 			}
 		}
 	}
@@ -1799,17 +1829,19 @@ tr.pw-row-hidden {
 <script type="text/template" id="nodes-table-template">
 	<div class="cbi-section-node" id="cbi-<%=appname%>-nodes-{{group}}-fieldset">
 		<table class="table cbi-section-table" id="cbi-<%=appname%>-nodes-{{group}}-table">
-			<tr class="tr table-titles cbi-section-table-titles anonymous">
-				<th class="th cbi-section-table-cell" style="width:36px">
-					<input class="cbi-input-checkbox nodes_select_all" type="checkbox" onclick="checked_all_node(this)" title="<%:Select all%>"/>
-				</th>
-				<th class="th cbi-section-table-cell pw-th-remark" style="width:40%"><%:Remarks%></th>
-				<th class="th cbi-section-table-cell" style="width:8%">Ping</th>
-				<th class="th cbi-section-table-cell" style="width:8%">TCPing</th>
-				<th class="th cbi-section-table-cell" style="width:8%"><%:URL Test%></th>
-				<th class="th cbi-section-table-cell cbi-section-actions"></th>
-			</tr>
-			{{node-tr}}
+			<thead>
+				<tr class="tr table-titles cbi-section-table-titles anonymous">
+					<th class="th cbi-section-table-cell" style="width:36px">
+						<input class="cbi-input-checkbox nodes_select_all" type="checkbox" onclick="checked_all_node(this)" title="<%:Select all%>"/>
+					</th>
+					<th class="th cbi-section-table-cell pw-th-remark" style="width:40%"><%:Remarks%></th>
+					<th class="th cbi-section-table-cell" style="width:8%">Ping</th>
+					<th class="th cbi-section-table-cell" style="width:8%">TCPing</th>
+					<th class="th cbi-section-table-cell" style="width:8%"><%:URL Test%></th>
+					<th class="th cbi-section-table-cell cbi-section-actions"></th>
+				</tr>
+			</thead>
+			<tbody>{{node-tr}}</tbody>
 		</table>
 		<input type="hidden" name="group.order.{{group}}">
 		<div class="cbi-section-create cbi-tblsection-create">
@@ -1820,10 +1852,10 @@ tr.pw-row-hidden {
 
 <script type="text/template" id="node-tr-template">
 	<tr class="tr cbi-section-table-row" id="cbi-<%=appname%>-{{id}}">
-		<input class="hidden" id="cbid.<%=appname%>.{{id}}.remarks" value="{{remarks_val}}"/>
-		<input class="hidden" id="cbid.<%=appname%>.{{id}}.address" value="{{address_val}}"/>
-		<input class="hidden" id="cbid.<%=appname%>.{{id}}.port" value="{{port_val}}"/>
 		<td class="td cbi-value-field pw-checkbox">
+			<input class="hidden" type="hidden" id="cbid.<%=appname%>.{{id}}.remarks" value="{{remarks_val}}"/>
+			<input class="hidden" type="hidden" id="cbid.<%=appname%>.{{id}}.address" value="{{address_val}}"/>
+			<input class="hidden" type="hidden" id="cbid.<%=appname%>.{{id}}.port" value="{{port_val}}"/>
 			<input class="cbi-input-checkbox nodes_select" type="checkbox" cbid="{{id}}" onclick="update_select_state()"/>
 		</td>
 		<td class="td cbi-value-field pw-remark" data-title="<%:Remarks%>">{{remarks}}</td>
@@ -1832,10 +1864,10 @@ tr.pw-row-hidden {
 		<td class="td cbi-value-field pw-urltest" data-title="<%:URL Test%>">{{url_test}}</td>
 		<td class="td cbi-section-table-cell nowrap cbi-section-actions pw-actions">
 			<div class="node-wrapper">
-				<input class="btn cbi-button cbi-button-edit" type="button" value="<%:To Top%>" onclick="node_action('row_top', null, {btn:this, group:'{{group}}'})" title="<%:To Top%>"/>
-				<input class="btn cbi-button cbi-button-apply" type="button" value="<%:Use%>" id="apply_{{id}}" onclick="set_node_div.open('{{id}}','{{protocol}}')"/>
-				<input class="btn cbi-button cbi-button-add" type="button" value="<%:Copy%>" onclick="node_action('copy', '{{id}}')"/>
+				<input class="btn cbi-button cbi-button-apply important" type="button" value="<%:Use%>" id="apply_{{id}}" onclick="set_node_div.open('{{id}}','{{protocol}}')"/>
 				<input class="btn cbi-button cbi-button-edit" type="button" value="<%:Edit%>" onclick="node_action('edit', '{{id}}')" alt="<%:Edit%>" title="<%:Edit%>">
+				<input class="btn cbi-button cbi-button-neutral" type="button" value="<%:To Top%>" onclick="node_action('row_top', null, {btn:this, group:'{{group}}'})" title="<%:To Top%>"/>
+				<input class="btn cbi-button cbi-button-neutral" type="button" value="<%:Copy%>" onclick="node_action('copy', '{{id}}')"/>
 				<input class="btn cbi-button cbi-button-remove" type="button" value="<%:Delete%>" onclick="node_action('del', '{{id}}', {btn:this})" alt="<%:Delete%>" title="<%:Delete%>">
 				<span class="drag-handle center" title="<%:Drag to reorder%>">⠿</span>
 			</div>
@@ -1928,15 +1960,16 @@ tr.pw-row-hidden {
 		var transBadge = build_transport_badge(o);
 		var transHtml = transBadge ? ('<span class="pw-proto-tag" style="opacity:0.82;font-weight:500;">' + escape_html(transBadge) + '</span>') : '';
 		var chainHtml = "";
+		var chainIconSvg = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1.5px;margin-right:3px;flex-shrink:0;" aria-hidden="true"><path d="M6.6 9.4a3.2 3.2 0 0 0 4.5 0l2-2a3.2 3.2 0 0 0-4.5-4.5L7.5 4"/><path d="M9.4 6.6a3.2 3.2 0 0 0-4.5 0l-2 2a3.2 3.2 0 0 0 4.5 4.5L8.5 12"/></svg>';
 		if (o.chain_proxy === "1") {
 			var preObj = window._pwNodeByIdMap && window._pwNodeByIdMap[o.preproxy_node];
 			chainHtml = preObj
-				? ('<span class="pw-proto-tag" style="opacity:0.82;font-weight:500;" title="<%:Preproxy Node%>: ' + escape_html(preObj.remarks || o.preproxy_node) + '">⛓ <%:Preproxy%></span>')
+				? ('<span class="pw-proto-tag" style="opacity:0.82;font-weight:500;" title="<%:Preproxy Node%>: ' + escape_html(preObj.remarks || o.preproxy_node) + '">' + chainIconSvg + '<%:Preproxy%></span>')
 				: '<span class="pw-pill pw-pill-amber" style="font-size:10.5px;">⚠ <%:Preproxy Missing%></span>';
 		} else if (o.chain_proxy === "2") {
 			var toObj = window._pwNodeByIdMap && window._pwNodeByIdMap[o.to_node];
 			chainHtml = toObj
-				? ('<span class="pw-proto-tag" style="opacity:0.82;font-weight:500;" title="<%:Landing Node%>: ' + escape_html(toObj.remarks || o.to_node) + '">⛓ <%:Landing%></span>')
+				? ('<span class="pw-proto-tag" style="opacity:0.82;font-weight:500;" title="<%:Landing Node%>: ' + escape_html(toObj.remarks || o.to_node) + '">' + chainIconSvg + '<%:Landing%></span>')
 				: '<span class="pw-pill pw-pill-amber" style="font-size:10.5px;">⚠ <%:Landing Missing%></span>';
 		}
 		str += '<div class="pw-remark-main"><span class="pw-proto-tag">' + tagLabel + '<span class="pw-proto-sep">：</span></span>' + transHtml + chainHtml + '<span class="pw-node-name">' + remarks + '</span></div>';
@@ -2243,15 +2276,15 @@ tr.pw-row-hidden {
 	}
 
 	document.addEventListener("DOMContentLoaded", function () {
-		const links = document.querySelectorAll('a');
-		links.forEach(link => {
-			link.addEventListener('click', (e) => {
-				if (link.getAttribute('target') !== '_blank') {
-					ajax.abortAll();
-				}
-			});
+		document.addEventListener('click', function (e) {
+			if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+			const link = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+			if (!link || link.getAttribute('target') === '_blank' || link.hasAttribute('download')) return;
+			const rawHref = (link.getAttribute('href') || '').trim();
+			if (!rawHref || rawHref.charAt(0) === '#' || /^javascript:/i.test(rawHref)) return;
+			ajax.abortAll();
 		});
-		window.addEventListener('beforeunload', (event) => {
+		window.addEventListener('beforeunload', function () {
 			ajax.abortAll();
 		});
 	});
@@ -2265,16 +2298,13 @@ tr.pw-row-hidden {
 		ondragover="event.preventDefault();"
 		ondrop="event.preventDefault();if(event.dataTransfer&&event.dataTransfer.files&&event.dataTransfer.files[0])add_link_div.loadFile(event.dataTransfer.files[0]);">
 		<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 16px 0 16px;">
-			<h3 style="margin:0 !important;padding:0 !important;border:none !important;"><%:Smart Import (URL / Share Links / YAML / JSON)%></h3>
-			<label class="btn cbi-button cbi-button-neutral" style="margin:0 !important;padding:2px 10px;font-size:12px;cursor:pointer;">
-				📂 <%:Load File%>
-				<input type="file" accept=".yaml,.yml,.json,.txt,.conf" style="display:none;" onchange="if(this.files&&this.files[0])add_link_div.loadFile(this.files[0]);this.value='';" />
-			</label>
+			<h3 style="margin:0 !important;padding:0 !important;border:none !important;background:transparent !important;box-shadow:none !important;border-radius:0 !important;"><%:Smart Import (URL / Share Links / YAML / JSON)%></h3>
+			<label class="btn cbi-button cbi-button-neutral" style="margin:0 !important;padding:2px 10px;font-size:12px;cursor:pointer;white-space:nowrap !important;flex-shrink:0;">📂 <%:Load File%><input type="file" accept=".yaml,.yml,.json,.txt,.conf" style="display:none;" onchange="if(this.files&&this.files[0])add_link_div.loadFile(this.files[0]);this.value='';" /></label>
 		</div>
 		<div class="cbi-section-node pw-pad-node">
 			<div class="cbi-value pw-cbi-fullwidth">
 				<div class="pw-cbi-fullwidth-inner">
-					<textarea id="nodes_link" class="cbi-input-textarea" rows="7" oninput="add_link_div.schedulePreview()" placeholder="https://example.com/sub?token=...#Airport&#10;clash://install-config?url=... / sing-box://import-remote-profile?url=...&#10;vless://uuid@server:443?...#HK-01 (or drag & drop Clash YAML / Sing-Box JSON)"></textarea>
+					<textarea id="nodes_link" class="cbi-input-textarea" rows="7" oninput="add_link_div.schedulePreview()" placeholder="https://example.com/sub?token=...#Airport&#10;clash://install-config?url=... / sing-box://import-remote-profile?url=...&#10;vless://uuid@server:443?...#HK-01 (<%:or drag & drop Clash YAML / Sing-Box JSON%>)"></textarea>
 					<div id="pw_omni_preview_bar" style="display:none;margin-top:7px;padding:6px 10px;border-radius:7px;border:1px solid rgba(127,127,127,0.22);background:rgba(127,127,127,0.05);font-size:12px;"></div>
 					<div class="cbi-value-description" style="margin-top:6px;"><%:Auto-detects subscription URLs, one-click client links (clash://, sing-box://, mihomo://, sub://), share links, Base64, Clash YAML (with proxy-providers), or Sing-Box JSON.%></div>
 				</div>
@@ -2400,7 +2430,7 @@ tr.pw-row-hidden {
 			</div>
 			<div id="pw_nqd_chain_wrap" style="display:flex;flex-direction:column;gap:10px;padding:11px 12px;border-radius:8px;border:1px solid var(--pw-sub-border,rgba(127,127,127,0.22));background:var(--pw-sub-surface,rgba(127,127,127,0.04));">
 				<div class="pw-sd-field">
-					<label for="pw_nqd_chain_mode">⛓ <%:Chain Proxy%></label>
+					<label for="pw_nqd_chain_mode" style="display:inline-flex;align-items:center;gap:5px;"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.6 9.4a3.2 3.2 0 0 0 4.5 0l2-2a3.2 3.2 0 0 0-4.5-4.5L7.5 4"/><path d="M9.4 6.6a3.2 3.2 0 0 0-4.5 0l-2 2a3.2 3.2 0 0 0 4.5 4.5L8.5 12"/></svg><span><%:Chain Proxy%></span></label>
 					<select id="pw_nqd_chain_mode" class="cbi-input-select" onchange="window.pwSyncNqdChainMode()">
 						<option value=""><%:Close (Single Hop)%></option>
 						<option value="1"><%:Preproxy Node (Transit -> This Landing Node)%></option>
@@ -2419,7 +2449,7 @@ tr.pw-row-hidden {
 			</div>
 		</div>
 		<div class="pw-sd-foot">
-			<button type="button" class="btn cbi-button cbi-button-neutral" style="margin:0 !important;font-size:12px;" onclick="window.pwGoFullNodeConfig()"><%:Full Protocol Settings%> →</button>
+			<a id="pw_nqd_full_link" class="btn cbi-button cbi-button-neutral" style="margin:0 !important;font-size:12px;text-decoration:none;" href="#"><%:Full Protocol Settings%> →</a>
 			<div style="display:inline-flex;gap:8px;">
 				<button type="button" class="btn cbi-button cbi-button-neutral" style="margin:0 !important;" onclick="window.pwCloseNodeQuickDrawer()"><%:Cancel%></button>
 				<button type="button" class="btn cbi-button cbi-button-save" style="margin:0 !important;" onclick="window.pwSaveNodeQuickDrawer(this)"><%:Save%></button>
@@ -2483,7 +2513,13 @@ tr.pw-row-hidden {
 			return;
 		}
 		if (typeof window.pwSyncNativeTheme === "function") window.pwSyncNativeTheme();
+		window._pwCurrentNqdId = nid;
 		document.getElementById("pw_nqd_id").value = nid;
+		if (typeof window.pwSaveNodeListReturnState === "function") {
+			try { window.pwSaveNodeListReturnState(nid); } catch (e) {}
+		}
+		var fullLink = document.getElementById("pw_nqd_full_link");
+		if (fullLink) fullLink.href = '<%=api.url("node_config")%>/' + encodeURIComponent(nid);
 		document.getElementById("pw_nqd_title").textContent = "<%:Quick Edit Node%> · " + (obj.remarks || nid);
 		document.getElementById("pw_nqd_proto_pill").innerHTML = '<span class="pw-pill pw-pill-blue">' + escape_html((obj.type || "") + " · " + proto.toUpperCase()) + '</span>';
 		document.getElementById("pw_nqd_remarks").value = obj.remarks || "";
@@ -2546,10 +2582,17 @@ tr.pw-row-hidden {
 	};
 
 	window.pwGoFullNodeConfig = function() {
-		var nid = document.getElementById("pw_nqd_id").value;
+		var inp = document.getElementById("pw_nqd_id");
+		var nid = window._pwCurrentNqdId || (inp && inp.value) || "";
 		if (!nid) return;
-		window.pwSaveNodeListReturnState(nid);
-		window.location.href = '<%=api.url("node_config")%>/' + encodeURIComponent(nid);
+		if (typeof window.pwSaveNodeListReturnState === "function") {
+			try { window.pwSaveNodeListReturnState(nid); } catch (e) {}
+		}
+		var fullLink = document.getElementById("pw_nqd_full_link");
+		var targetUrl = '<%=api.url("node_config")%>/' + encodeURIComponent(nid);
+		if (fullLink && fullLink.getAttribute("href") !== targetUrl) {
+			fullLink.setAttribute("href", targetUrl);
+		}
 	};
 
 	window.pwRunDrawerChainTest = function(btn) {

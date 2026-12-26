@@ -142,17 +142,55 @@ local req_tab = http.formvalue("tab") or ""
 			return (CUR_PAGE === "devices") ? "devices" : ((CUR_PAGE === "rule") ? "custom_list" : "rules");
 		}
 
+		var isSelfMutating = false;
+
 		function syncFlatTabHighlight(forcedKey) {
 			var key = (forcedKey && VALID_KEYS[forcedKey]) ? forcedKey : detectActiveInnerKey();
 			["rules", "devices", "params", "custom_list", "rule_update"].forEach(function(k) {
 				var li = document.getElementById("pw_sft_" + k);
-				if (li) li.className = (k === key) ? "cbi-tab" : "cbi-tab-disabled";
+				var nextCls = (k === key) ? "cbi-tab" : "cbi-tab-disabled";
+				if (li && li.className !== nextCls) li.className = nextCls;
 			});
+		}
+
+		function preActivatePaneDom(targetKey) {
+			if (!targetKey) return false;
+			var hit = false;
+			var panes = document.querySelectorAll('#cbi-<%=api.appname%> .cbi-tabcontainer[data-tab]');
+			panes.forEach(function(pn) {
+				if (pn.getAttribute("data-tab") === targetKey) hit = true;
+			});
+			if (!hit) return false;
+			isSelfMutating = true;
+			try {
+				panes.forEach(function(pn) {
+					var nextVal = (pn.getAttribute("data-tab") === targetKey) ? "true" : "false";
+					if (pn.getAttribute("data-tab-active") !== nextVal) {
+						pn.setAttribute("data-tab-active", nextVal);
+					}
+				});
+			} finally {
+				isSelfMutating = false;
+			}
+			return true;
+		}
+
+		function ensureInitialPaneVisible() {
+			var desired = (pendingSamePageTab && VALID_KEYS[pendingSamePageTab])
+				? pendingSamePageTab
+				: ((CUR_PAGE === "devices") ? "devices" : ((CUR_PAGE === "rule") ? "custom_list" : "rules"));
+			var anyActive = document.querySelector('#cbi-<%=api.appname%> .cbi-tabcontainer[data-tab-active="true"]');
+			if (pendingSamePageTab || !anyActive) {
+				preActivatePaneDom(desired);
+			}
 		}
 
 		function activateInnerTab(targetKey) {
 			var nativeLi = findInnerTabLi(targetKey);
-			if (!nativeLi) return false;
+			if (!nativeLi) {
+				preActivatePaneDom(targetKey);
+				return false;
+			}
 			pendingSamePageTab = "";
 			var m = nativeLi.id && nativeLi.id.match(/^tab\.(.+)\.([^.]+)$/);
 			if (m && typeof cbi_t_switch === "function") {
@@ -211,23 +249,29 @@ local req_tab = http.formvalue("tab") or ""
 			if (!root) return;
 			obsBound = true;
 			var obs = new MutationObserver(function(muts) {
+				if (isSelfMutating) return;
+				var sawChildList = false;
+				var sawTabAttr = false;
 				for (var i = 0; i < muts.length; i++) {
 					var t = muts[i].target;
 					if (!t || t.id === "pw_shunt_flat_tabs" || (t.closest && t.closest("#pw_shunt_flat_tabs"))) continue;
-					if (muts[i].type === "childList" && pendingSamePageTab) {
-						flushPendingAndSync();
-						return;
+					if (muts[i].type === "childList") {
+						sawChildList = true;
+					} else if (t.classList && (t.classList.contains("cbi-tab") || t.classList.contains("cbi-tab-disabled") || t.classList.contains("cbi-tabcontainer"))) {
+						sawTabAttr = true;
 					}
-					if (t.classList && (t.classList.contains("cbi-tab") || t.classList.contains("cbi-tab-disabled") || t.classList.contains("cbi-tabcontainer"))) {
-						flushPendingAndSync();
-						return;
-					}
+				}
+				if (sawChildList && pendingSamePageTab) {
+					flushPendingAndSync();
+				} else if (sawChildList || sawTabAttr) {
+					syncFlatTabHighlight();
 				}
 			});
 			obs.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ["class", "data-tab-active", "style"] });
 		}
 
 		document.addEventListener("DOMContentLoaded", function() {
+			ensureInitialPaneVisible();
 			bindInnerTabObserver();
 			flushPendingAndSync();
 			setTimeout(flushPendingAndSync, 75);
