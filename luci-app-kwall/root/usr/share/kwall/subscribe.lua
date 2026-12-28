@@ -2151,7 +2151,36 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 	return result
 end
 
-local function curl(url, file, ua, mode)
+local function build_singbox_flagged_url(raw_url)
+	if not raw_url or raw_url == "" then return raw_url end
+	local base, frag = raw_url:match("^([^#]*)(#.*)$")
+	if not base then base, frag = raw_url, "" end
+	if base:lower():find("[?&]flag=") then return raw_url end
+	local sep = base:find("?", 1, true) and "&" or "?"
+	return base .. sep .. "flag=singbox" .. frag
+end
+
+local FORBIDDEN_SUB_HEADERS = {
+	["host"] = true,
+	["content-length"] = true,
+	["transfer-encoding"] = true,
+}
+
+local function sanitize_custom_headers(raw_list)
+	local out = {}
+	if not raw_list then return out end
+	local items = (type(raw_list) == "table") and raw_list or { raw_list }
+	for _, entry in ipairs(items) do
+		local clean = tostring(entry or ""):gsub("[\r\n%z]+", "")
+		local hname, hval = clean:match("^%s*([A-Za-z0-9%-_]+)%s*:%s*(.-)%s*$")
+		if hname and hval and hval ~= "" and #hname <= 64 and #hval <= 1024 and not FORBIDDEN_SUB_HEADERS[hname:lower()] then
+			out[#out + 1] = hname .. ": " .. hval
+		end
+	end
+	return out
+end
+
+local function curl(url, file, ua, mode, extra_headers)
 	if not url or url == "" then return 22, 404, "" end
 	local http_code, header_str = 0, ""
 	local curl_args = {
@@ -2163,6 +2192,9 @@ local function curl(url, file, ua, mode)
 		"--dump-header -",
 		"-w '\\n%{http_code}'"
 	}
+	for _, hdr in ipairs(sanitize_custom_headers(extra_headers)) do
+		curl_args[#curl_args + 1] = "-H " .. api.util.shellquote(hdr)
+	end
 
 	local pw_v2rayn_ua = "kwall/" .. ((api.get_version() or ""):match("^([^-]+)") or "unknown") .. " v2rayN/9.99"
 	if not ua or ua == "" or ua == "clash.meta" then
@@ -2202,6 +2234,17 @@ local function curl(url, file, ua, mode)
 	return return_code, http_code, header_str
 end
 
+local function get_node_sub_group(node)
+	if not node then return "" end
+	if node.sub_orig and node.sub_orig ~= "" then
+		local ok_o, orig_o = pcall(jsonParse, node.sub_orig)
+		if ok_o and type(orig_o) == "table" and type(orig_o.group) == "string" and orig_o.group ~= "" and orig_o.group ~= "__nil__" then
+			return orig_o.group
+		end
+	end
+	return node.group or ""
+end
+
 local function truncate_nodes(group)
 	for _, config in pairs(CONFIG) do
 		if config.currentNodes and #config.currentNodes > 0 then
@@ -2209,7 +2252,7 @@ local function truncate_nodes(group)
 			local removeNodesSet = {}
 			for k, v in pairs(config.currentNodes) do
 				if v.currentNode and v.currentNode.add_mode == "2" then
-					if (not group) or (group:lower() == (v.currentNode.group or ""):lower()) then
+					if (not group) or (group:lower() == get_node_sub_group(v.currentNode):lower()) then
 						removeNodesSet[v.currentNode[".name"]] = true
 					end
 				end
@@ -2224,7 +2267,7 @@ local function truncate_nodes(group)
 			end
 		else
 			if config.currentNode and config.currentNode.add_mode == "2" then
-				if (not group) or (group:lower() == (config.currentNode.group or ""):lower()) then
+				if (not group) or (group:lower() == get_node_sub_group(config.currentNode):lower()) then
 					if config.delete then
 						config.delete(config)
 					elseif config.set then
@@ -2236,7 +2279,7 @@ local function truncate_nodes(group)
 	end
 	uci_foreach("nodes", function(node)
 		if node.add_mode == "2" then
-			if (not group) or (group:lower() == (node.group or ""):lower()) then
+			if (not group) or (group:lower() == get_node_sub_group(node):lower()) then
 				uci_del(node['.name'])
 			end
 		end
@@ -2549,10 +2592,13 @@ local function update_node(manual)
 	local stale_sub_ids = {}
 	if manual == 0 and next(group) then
 		uci_foreach("nodes", function(node)
-			if node.add_mode == "2" and (node.group and group[node.group:lower()] == true) then
-				local nid = node[".name"]
-				existing_sub_nodes[nid] = node
-				stale_sub_ids[nid] = true
+			if node.add_mode == "2" then
+				local eff_grp = get_node_sub_group(node)
+				if eff_grp ~= "" and group[eff_grp:lower()] == true then
+					local nid = node[".name"]
+					existing_sub_nodes[nid] = node
+					stale_sub_ids[nid] = true
+				end
 			end
 		end)
 	end
@@ -2642,8 +2688,24 @@ local function update_node(manual)
 					stale_sub_ids[nid] = nil
 					local has_conn_diff = false
 					local has_rmk_diff = false
+					local locked_set = api.parse_user_edited_set and api.parse_user_edited_set(old_sec.user_edited) or {}
+					if locked_set.chain_proxy then
+						locked_set.preproxy_node = true
+						locked_set.to_node = true
+						locked_set.outbound_iface = true
+					end
+					local has_locks = next(locked_set) ~= nil
+					local orig_tbl = (has_locks and old_sec.sub_orig and jsonParse(old_sec.sub_orig)) or {}
+					if type(orig_tbl) ~= "table" then orig_tbl = {} end
+					local orig_dirty = false
+
 					for k, new_v in pairs(values) do
-						if not uci_val_equal(old_sec[k], new_v) then
+						if locked_set[k] then
+							if not uci_val_equal(orig_tbl[k], new_v) then
+								orig_tbl[k] = new_v
+								orig_dirty = true
+							end
+						elseif not uci_val_equal(old_sec[k], new_v) then
 							uci_set(nid, k, new_v)
 							if k == "remarks" then
 								has_rmk_diff = true
@@ -2653,14 +2715,24 @@ local function update_node(manual)
 						end
 					end
 					for old_k, _ in pairs(old_sec) do
-						if old_k:sub(1, 1) ~= "." and values[old_k] == nil then
-							uci_del(nid, old_k)
-							if old_k == "remarks" then
-								has_rmk_diff = true
+						if old_k:sub(1, 1) ~= "." and old_k ~= "user_edited" and old_k ~= "sub_orig" and values[old_k] == nil then
+							if locked_set[old_k] then
+								if orig_tbl[old_k] ~= "__nil__" then
+									orig_tbl[old_k] = "__nil__"
+									orig_dirty = true
+								end
 							else
-								has_conn_diff = true
+								uci_del(nid, old_k)
+								if old_k == "remarks" then
+									has_rmk_diff = true
+								else
+									has_conn_diff = true
+								end
 							end
 						end
+					end
+					if has_locks and orig_dirty then
+						uci_set(nid, "sub_orig", jsonStringify(orig_tbl))
 					end
 					if has_conn_diff then
 						conn_mod_cnt = conn_mod_cnt + 1
@@ -2709,8 +2781,12 @@ local function update_node(manual)
 				front_id = existing_by_rmk[lnk.target]
 			end
 			if front_id and front_id ~= lnk.nid then
-				uci_set(lnk.nid, "chain_proxy", "1")
-				uci_set(lnk.nid, "preproxy_node", front_id)
+				local lnk_old = existing_sub_nodes[lnk.nid]
+				local lnk_locks = (lnk_old and api.parse_user_edited_set and api.parse_user_edited_set(lnk_old.user_edited)) or {}
+				if not lnk_locks.chain_proxy and not lnk_locks.preproxy_node then
+					uci_set(lnk.nid, "chain_proxy", "1")
+					uci_set(lnk.nid, "preproxy_node", front_id)
+				end
 			end
 		end
 	end
@@ -3001,13 +3077,20 @@ local execute = function()
 				log('正在订阅:【' .. remark .. '】' .. url .. ' [' .. result .. ']')
 				tmp_file = "/tmp/" .. cfgid
 				local return_code
-				return_code, value.http_code, headers = curl(url, tmp_file, ua, access_mode)
+				local custom_hdrs = value.custom_headers
+				local req_url = (value.singbox_flag == "1") and build_singbox_flagged_url(url) or url
+				return_code, value.http_code, headers = curl(req_url, tmp_file, ua, access_mode, custom_hdrs)
+				if req_url ~= url and (return_code ~= 0 or (tonumber(value.http_code) or 0) >= 400 or (fs.stat(tmp_file, "size") or 0) == 0) then
+					log("  - 附加 ?flag=singbox 请求返回异常 (HTTP " .. tostring(value.http_code or return_code) .. ")，自动回退原始无参链接重试...")
+					api.remove(tmp_file)
+					return_code, value.http_code, headers = curl(url, tmp_file, ua, access_mode, custom_hdrs)
+				end
 				if (return_code ~= 0 or (tonumber(value.http_code) or 0) >= 400) and is_auto_ua then
 					api.remove(tmp_file)
-					return_code, value.http_code, headers = curl(url, tmp_file, "v2rayN/7.10", access_mode)
+					return_code, value.http_code, headers = curl(url, tmp_file, "v2rayN/7.10", access_mode, custom_hdrs)
 					if return_code ~= 0 or (tonumber(value.http_code) or 0) >= 400 then
 						api.remove(tmp_file)
-						return_code, value.http_code, headers = curl(url, tmp_file, "kwall", access_mode)
+						return_code, value.http_code, headers = curl(url, tmp_file, "kwall", access_mode, custom_hdrs)
 					end
 					is_auto_ua = false
 				end
@@ -3066,7 +3149,7 @@ local execute = function()
 					for _, fb_ua in ipairs({ "v2rayN/7.10", "kwall" }) do
 						api.remove(tmp_file)
 						subscribe_info[cfgid] = nil
-						local rc2, hc2, hd2 = curl(url, tmp_file, fb_ua, access_mode)
+						local rc2, hc2, hd2 = curl(url, tmp_file, fb_ua, access_mode, value.custom_headers)
 						if rc2 == 0 and fs.access(tmp_file) then
 							value.http_code, headers = hc2, hd2
 							parsed_nodes, resolver, sub_skipped = read_and_parse_sub_file()
@@ -3090,9 +3173,19 @@ local execute = function()
 						end
 					end
 					value._sub_dns_lbl = sub_dns_lbl
-					-- 优先提取标准 Clash 订阅响应头中的账户用量与到期时间（不受节点变化与否影响）
-					if headers and headers ~= "" then
-						subscribe_info[cfgid] = parse_clash_sub_info(headers) or subscribe_info[cfgid]
+					-- 优先提取标准 Clash 订阅响应头中的账户用量与到期时间；若经 Sub-Store 转换丢失响应头且配置了 info_url，则自动回退拉取流量头
+					local parsed_quota = (headers and headers ~= "") and parse_clash_sub_info(headers) or nil
+					local info_u = api.trim(tostring(value.info_url or ""))
+					if not parsed_quota and info_u:match("^https?://") then
+						local info_tmp = "/tmp/" .. tostring(cfgid) .. "_quota"
+						local irc, ihc, ihdrs = curl(info_u, info_tmp, ua or "clash.meta/v1.19.10", access_mode, value.custom_headers)
+						api.remove(info_tmp)
+						if irc == 0 and (tonumber(ihc) or 0) < 400 and ihdrs and ihdrs ~= "" then
+							parsed_quota = parse_clash_sub_info(ihdrs)
+						end
+					end
+					if parsed_quota then
+						subscribe_info[cfgid] = parsed_quota
 					end
 					if resolver and resolver.nodes then
 						for _, node in ipairs(parsed_nodes) do

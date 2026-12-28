@@ -5,6 +5,55 @@ local appname = map.config
 local is_js_luci = api.is_js_luci()
 local section_tag = is_js_luci and "div" or "fieldset"
 local global_enabled = map:get("@global[0]", "enabled") == "1"
+local cur_global_node = map:get("@global[0]", "node") or ""
+local is_shunt_active = (cur_global_node ~= "" and map:get(cur_global_node, "protocol") == "_shunt")
+local shunt_modal_state = {
+	is_shunt_active = is_shunt_active,
+	shunt_id = "simpleshunt",
+	default_node = "_direct",
+	default_label = translate("Direct Connection"),
+	slots = {},
+}
+pcall(function()
+	local simple_util = require "luci.kwall.util_simple_shunt"
+	local sid = (is_shunt_active and cur_global_node) or (map:get("simpleshunt") and "simpleshunt") or nil
+	if sid then
+		shunt_modal_state.shunt_id = sid
+		local ssec = map:get(sid) or {}
+		local eff_def = simple_util.get_effective_default_node(ssec) or "_direct"
+		shunt_modal_state.default_node = eff_def
+		local function resolve_target_lbl(tid)
+			if not tid or tid == "" then return translate("Close (Not use)")
+			elseif tid == "_default" then return translate("Use default outbound node")
+			elseif tid == "_direct" then return translate("Direct Connection")
+			elseif tid == "_blackhole" then return translate("Blackhole (Block)")
+			elseif tid == "_ai_sticky" then return translate("AI Anti-Ban Sticky")
+			end
+			for _, dt in ipairs(api.DYNAMIC_SHUNT_TARGETS or {}) do
+				if dt.key == tid then return translate(dt.label) end
+			end
+			local nsec = map:get(tid)
+			if type(nsec) == "table" then
+				return nsec.remarks or api.get_node_remarks(nsec) or tid
+			end
+			return tid
+		end
+		shunt_modal_state.default_label = resolve_target_lbl(eff_def)
+		map:foreach("simple_shunt_rule", function(r)
+			local rid = r[".name"] or ""
+			if r.enabled ~= "0" and rid ~= "" and not rid:find("^spl_dev_") then
+				local rnode = r.node or "_default"
+				shunt_modal_state.slots[#shunt_modal_state.slots + 1] = {
+					id = rid,
+					remarks = r.remarks or rid,
+					node = rnode,
+					node_label = resolve_target_lbl(rnode),
+				}
+			end
+		end)
+	end
+end)
+local shunt_modal_json = api.jsonc.stringify(shunt_modal_state) or "{}"
 local need_sort = true
 if map then
 	if map._kw_sortable_loaded then
@@ -386,6 +435,17 @@ tr.pw-row-hidden {
 	max-width: 240px;
 	margin: 0 !important;
 }
+@media screen and (max-width: 600px) {
+	.pw-filter > label:has(input[type="search"]) {
+		flex: 1 1 100%;
+	}
+	.pw-filter input[type="search"].cbi-input-text {
+		flex: 1 1 auto;
+		width: 100% !important;
+		min-width: 0;
+		max-width: 100%;
+	}
+}
 
 .pw-filter .cbi-button {
 	margin: 0 !important;
@@ -454,6 +514,68 @@ tr.pw-row-hidden {
 	line-height: 1.5;
 	word-break: break-word;
 }
+
+	.pw-chain-flow {
+		display: inline-flex;
+		align-items: center;
+		gap: 3px;
+		padding: 1px 7px;
+		margin-right: 5px;
+		border-radius: 999px;
+		font-size: 11px;
+		font-weight: 600;
+		line-height: 1.45;
+		max-width: 190px;
+		vertical-align: middle;
+		border: 1px solid rgba(79, 70, 229, 0.32);
+		background: rgba(79, 70, 229, 0.09);
+		color: #4338ca;
+	}
+	.pw-chain-flow.is-landing {
+		border-color: rgba(13, 148, 136, 0.36);
+		background: rgba(13, 148, 136, 0.1);
+		color: #0f766e;
+	}
+	.pw-chain-flow-name {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		max-width: 122px;
+	}
+	html[data-darkmode="true"] .pw-chain-flow,
+	html[data-pw-dark="1"] .pw-chain-flow,
+	html[data-argon-mode="dark"] .pw-chain-flow {
+		color: #a5b4fc;
+		border-color: rgba(129, 140, 248, 0.38);
+		background: rgba(79, 70, 229, 0.2);
+	}
+	html[data-darkmode="true"] .pw-chain-flow.is-landing,
+	html[data-pw-dark="1"] .pw-chain-flow.is-landing,
+	html[data-argon-mode="dark"] .pw-chain-flow.is-landing {
+		color: #5eead4;
+		border-color: rgba(45, 212, 191, 0.38);
+		background: rgba(13, 148, 136, 0.22);
+	}
+	html[data-kwl-privacy="1"] .pw-node-addr,
+	html[data-kwl-privacy="1"] .pw-sub-url-host,
+	html[data-kwl-privacy="1"] .pw-priv-blur {
+		filter: blur(5px);
+		transition: filter 0.16s ease;
+		user-select: none;
+	}
+	html[data-kwl-privacy="1"] .pw-node-addr:hover,
+	html[data-kwl-privacy="1"] .pw-sub-url-host:hover,
+	html[data-kwl-privacy="1"] .pw-priv-blur:hover {
+		filter: none;
+	}
+	.pw-ul-badge-wrap {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 3px;
+		margin-left: 5px;
+		vertical-align: middle;
+	}
 </style>
 
 <script type="text/javascript">
@@ -724,6 +846,7 @@ tr.pw-row-hidden {
 	}
 
 	function checked_all_node(btn) {
+		if (typeof window.pwEnsureActiveGroupFullyMounted === "function") window.pwEnsureActiveGroupFullyMounted();
 		set_select_all_state(true);
 	}
 
@@ -805,44 +928,52 @@ tr.pw-row-hidden {
 		return { address: address, port: port };
 	}
 
+	function pwCollectLosslessGroupIds(group, rows) {
+		var ids = [];
+		var seen = {};
+		if (rows && rows.length > 0) {
+			rows.forEach(function(row) {
+				var id = (row.id || "").replace("cbi-<%=appname%>-", "");
+				if (id && !seen[id]) {
+					seen[id] = true;
+					ids.push(id);
+				}
+			});
+		}
+		if (window._pwNodeGroupsMap && Array.isArray(window._pwNodeGroupsMap[group])) {
+			window._pwNodeGroupsMap[group].forEach(function(n) {
+				var nid = n && n[".name"];
+				if (nid && window._pwNodeByIdMap && window._pwNodeByIdMap[nid] && !seen[nid]) {
+					seen[nid] = true;
+					ids.push(nid);
+				}
+			});
+		}
+		return ids;
+	}
+
 	function get_node_order(group) {
 		let table = document.getElementById("cbi-<%=appname%>-nodes-" + group + "-table");
 		if (!table) {
 			return;
 		}
 		let rows = table.querySelectorAll("tr.cbi-section-table-row");
-		if (!rows || rows.length === 0) {
-			if (window._pwNodeGroupsMap && Array.isArray(window._pwNodeGroupsMap[group])) {
-				return window._pwNodeGroupsMap[group].map(function(n) { return n[".name"]; });
-			}
-			return;
-		}
-		var ids = [];
-		rows.forEach(function(row) {
-			var id = row.id.replace("cbi-<%=appname%>-", "");
-			ids.push(id);
-		});
-		return ids;
+		var ids = pwCollectLosslessGroupIds(group, rows);
+		return ids.length > 0 ? ids : undefined;
 	}
 
 	function set_order(group) {
 		let table = document.getElementById("cbi-<%=appname%>-nodes-" + group + "-table");
 		if (!table) {
-			alert("<%:No table!%>");
 			return;
 		}
 		let rows = table.querySelectorAll("tr.cbi-section-table-row");
-		if (!rows || rows.length === 0) {
-			alert("<%:No nodes!%>");
+		let ids = pwCollectLosslessGroupIds(group, rows);
+		if (ids.length === 0) {
 			return;
 		}
-		let ids = [];
-		rows.forEach(function(row) {
-			let id = row.id.replace("cbi-<%=appname%>-", "");
-			ids.push(id);
-		});
 		const input_order = document.getElementsByName(`group.order.${group}`)[0];
-		input_order.value = ids.join(" ");
+		if (input_order) input_order.value = ids.join(" ");
 		if (typeof window.pwMarkFormDirty === "function") window.pwMarkFormDirty("group.order." + group);
 	}
 
@@ -884,7 +1015,13 @@ tr.pw-row-hidden {
 				let text = "<%:Error%>";
 				if (x && x.status == 200 && result) {
 					if (result.use_time == null || String(result.use_time).trim() == "") {
-						text = result.http_code >= 400 ? "HTTP " + result.http_code : "<%:Timeout%>";
+						text = result.error_label || (result.http_code >= 400 ? ("HTTP " + result.http_code) : "<%:Timeout%>");
+						if (result.error_raw) {
+							dom.title = text + " — " + result.error_raw;
+						}
+						if (window._pwNodeOverviewMeta && window._pwNodeOverviewMeta.delays) {
+							window._pwNodeOverviewMeta.delays[cbi_id] = { code: result.error_code || "failed", label: text, raw: result.error_raw || "", ts: result.tested_at || Math.floor(Date.now() / 1000) };
+						}
 					} else {
 						let use_time = parseInt(result.use_time);
 						if (use_time < 1000)
@@ -897,9 +1034,13 @@ tr.pw-row-hidden {
 						} else if (result.unified_delay) {
 							dom.title += "\n<%:Unified Delay (RTT without handshake)%>";
 						}
+						if (window._pwNodeOverviewMeta && window._pwNodeOverviewMeta.delays) {
+							window._pwNodeOverviewMeta.delays[cbi_id] = { ms: use_time, code: "ok", ts: result.tested_at || Math.floor(Date.now() / 1000) };
+						}
 					}
 				}
 				pwSetLatencyPill(dom, text, state);
+				dom.style.opacity = "";
 				dom.dataset.busy = "0";
 				if (typeof onDone === "function") onDone();
 			}
@@ -912,6 +1053,7 @@ tr.pw-row-hidden {
 			_batchUrlTestState.stop = true;
 			return;
 		}
+		if (typeof window.pwEnsureActiveGroupFullyMounted === "function") window.pwEnsureActiveGroupFullyMounted();
 		const visibleContainer = document.querySelector('#cbi-<%=appname%>-nodes > .cbi-tabcontainer[style*="display:block"], #cbi-<%=appname%>-nodes > .cbi-tabcontainer[style*="display: block"]');
 		if (!visibleContainer) return;
 		const rows = Array.from(visibleContainer.querySelectorAll("tr.cbi-section-table-row")).filter(r => !r.classList.contains("pw-row-hidden"));
@@ -992,11 +1134,20 @@ tr.pw-row-hidden {
 			if (typeof onDone === "function") onDone();
 			return;
 		}
+		if (type === "tcping" && dom.dataset.udpDelegate === "1") {
+			var trRow = dom.closest && dom.closest("tr");
+			var uDom = trRow && trRow.querySelector("td.pw-urltest a.pw-lat-link");
+			return urltest_node(cbi_id, uDom || dom, onDone);
+		}
 		const full = get_address_full(cbi_id);
-		if ((type == "icmp" && full.address != "" ) || (type == "tcping" && full.address != "" && full.port != "")) {
+		const nObj = window._pwNodeByIdMap && window._pwNodeByIdMap[cbi_id];
+		const hasNodeRef = !!(nObj && (nObj.address || nObj.protocol === "warp" || nObj.protocol === "masque"));
+		if ((type == "icmp" && full.address != "") || (type == "tcping" && ((full.address != "" && full.port != "") || hasNodeRef))) {
 			dom.dataset.busy = "1";
+			dom.style.opacity = "";
 			pwSetLatencyPill(dom, "<%:Check...%>", "");
 			XHR.get('<%=api.url("ping_node")%>', {
+					id: cbi_id,
 					address: full.address,
 					port: full.port,
 					type: type
@@ -1005,17 +1156,48 @@ tr.pw-row-hidden {
 					let state = "is-err";
 					let text = "<%:Error%>";
 					if (x && x.status == 200 && result) {
-						if (result.ping == null || String(result.ping).trim() == "") {
-							text = "<%:Timeout%>";
-							saveCachedPing(type, full.address, full.port, -1);
+						var pmode = result.probe_mode || (type === "icmp" ? "ICMP" : "TCP");
+						if (result.udp_only && (result.ping == null || String(result.ping).trim() === "")) {
+							state = "is-mid";
+							text = "UDP · <%:URL Test%>";
+							dom.dataset.udpDelegate = "1";
+							dom.title = "<%:UDP/QUIC protocol (no TCP port); click to run real tunnel URL test%>";
+						} else if (result.ping == null || String(result.ping).trim() == "") {
+							dom.dataset.udpDelegate = "0";
+							if (result.cdn_error) {
+								text = "CDN " + result.cdn_error;
+								dom.title = "<%:CDN edge reachable, but origin backend returned HTTP%> " + result.cdn_error;
+							} else if (result.error_label) {
+								text = result.error_label;
+							} else {
+								text = "<%:Timeout%>";
+							}
+							if (full.address) saveCachedPing(type, full.address, full.port, -1);
+							if (window._pwNodeOverviewMeta && window._pwNodeOverviewMeta.detects) {
+								window._pwNodeOverviewMeta.detects[cbi_id] = { ping: -1, mode: pmode, err: result.cdn_error ? ("CDN " + result.cdn_error) : "", ts: Math.floor(Date.now() / 1000) };
+							}
 						} else {
+							dom.dataset.udpDelegate = "0";
 							var ping = parseInt(result.ping, 10);
-							if (ping < 100)
+							var isL7Mode = (pmode === "WS" || pmode === "XHTTP" || pmode === "HTTP" || pmode === "TLS" || pmode === "QUIC" || pmode === "CORE");
+							var fastCeil = isL7Mode ? 220 : 100;
+							var midCeil = isL7Mode ? 450 : 200;
+							if (ping < fastCeil)
 								state = "is-fast";
-							else if (ping < 200)
+							else if (ping < midCeil)
 								state = "is-mid";
-							text = result.ping + " ms";
-							saveCachedPing(type, full.address, full.port, ping);
+							text = ping + " ms";
+							if (result.ws_upgraded) {
+								dom.title = "WS HTTP 101 <%:origin protocol upgrade verified%> · " + ping + " ms · <%:Click to retest%>";
+							} else if (result.http_code && result.http_code !== 101 && (nObj && (nObj.transport === "ws" || nObj.transport === "httpupgrade"))) {
+								dom.title = pmode + " <%:handshake latency%> (HTTP " + result.http_code + " · <%:non-101 response, click URL Test to verify tunnel%>)";
+							} else {
+								dom.title = pmode + " <%:handshake latency%> · <%:Click to retest%>";
+							}
+							if (full.address) saveCachedPing(type, full.address, full.port, ping);
+							if (window._pwNodeOverviewMeta && window._pwNodeOverviewMeta.detects) {
+								window._pwNodeOverviewMeta.detects[cbi_id] = { ping: ping, mode: pmode, ok: true, ts: Math.floor(Date.now() / 1000) };
+							}
 						}
 					}
 					pwSetLatencyPill(dom, text, state);
@@ -1034,6 +1216,7 @@ tr.pw-row-hidden {
 			_batchTcpingState.stop = true;
 			return;
 		}
+		if (typeof window.pwEnsureActiveGroupFullyMounted === "function") window.pwEnsureActiveGroupFullyMounted();
 		const visibleContainer = document.querySelector('#cbi-<%=appname%>-nodes > .cbi-tabcontainer[style*="display:block"], #cbi-<%=appname%>-nodes > .cbi-tabcontainer[style*="display: block"]');
 		if (!visibleContainer) return;
 		const rows = Array.from(visibleContainer.querySelectorAll("tr.cbi-section-table-row")).filter(r => !r.classList.contains("pw-row-hidden"));
@@ -1710,7 +1893,7 @@ tr.pw-row-hidden {
 					btn.value = "<%:Merge & Remove Duplicates%>" + " (" + res.drop_count + ")";
 				}
 				let html = '<div style="font-size:12.5px;margin-bottom:8px;opacity:0.86;">'
-					+ '<%:Nodes with identical protocol, address, port, credentials, and TLS/transport parameters are grouped below. Active or manual nodes are kept first, and all shunt/group references are rebound automatically.%>'
+					+ '<%:Nodes with identical protocol, address, port, credentials, and TLS/transport parameters are grouped below. Subscription nodes are kept first so provider updates continue seamlessly, a local safety snapshot is saved automatically, and all shunt/group references are migrated.%>'
 					+ '</div><div style="max-height:320px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;">';
 				res.sets.forEach(function(s) {
 					const drops = (s.drop || []).map(function(d) {
@@ -1747,25 +1930,160 @@ tr.pw-row-hidden {
 		}
 	};
 
+	window._pwShuntModalState = <%=shunt_modal_json%>;
+	function pwShowNodeToast(msg, isWarn) {
+		let el = document.getElementById("pw_nl_toast");
+		if (!el) {
+			el = document.createElement("div");
+			el.id = "pw_nl_toast";
+			el.style.cssText = "position:fixed;bottom:22px;right:22px;z-index:10050;padding:9px 15px;border-radius:9px;font-size:13px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,0.22);transition:opacity 0.2s ease;pointer-events:none;";
+			document.body.appendChild(el);
+		}
+		el.style.background = isWarn ? "#d97706" : "#16a34a";
+		el.style.color = "#ffffff";
+		el.textContent = msg;
+		el.style.opacity = "1";
+		el.style.display = "block";
+		clearTimeout(window._pwNlToastTimer);
+		window._pwNlToastTimer = setTimeout(function() { el.style.opacity = "0"; setTimeout(function(){ el.style.display = "none"; }, 220); }, 3400);
+	}
+	function pwEscHtml(s) {
+		return String(s == null ? "" : s).replace(/[&<>"']/g, function(c) {
+			return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c];
+		});
+	}
+
 	const set_node_div = {
 		section: '',
+		protocol: '',
+		node_name: '',
+		renderSlots() {
+			const st = window._pwShuntModalState || {};
+			const isShuntNodeSelf = (this.protocol === "_shunt");
+			const titleEl = document.getElementById("set_node_modal_title");
+			const shuntBox = document.getElementById("set_node_shunt_box");
+			const primaryGlobalFooter = document.getElementById("set_node_global_footer");
+			const secondaryGlobalWrap = document.getElementById("set_node_exit_shunt_wrap");
+			if (!shuntBox) return;
+
+			if (isShuntNodeSelf) {
+				if (titleEl) titleEl.textContent = "<%:Set as the main proxy node:%>";
+				shuntBox.style.display = "none";
+				if (primaryGlobalFooter) primaryGlobalFooter.style.display = "";
+				if (secondaryGlobalWrap) secondaryGlobalWrap.style.display = "none";
+				return;
+			}
+
+			const slots = Array.isArray(st.slots) ? st.slots : [];
+			const buildGridHtml = () => {
+				let h = '<div class="pw-set-slot-grid">';
+				const isCurDef = (st.default_node === this.section);
+				h += '<button type="button" class="pw-bare-btn pw-slot-pick-btn is-def' + (isCurDef ? ' is-current' : '') + '" data-scope="shunt_default" data-rid="" data-lbl="<%:Default Outbound%>" onclick="set_node_div.assignSlotBtn(this)">'
+					+ '<div class="pw-spb-top"><span>🛡 <%:Default Outbound%></span>' + (isCurDef ? '<span class="pw-spb-tag"><%:Current%></span>' : '') + '</div>'
+					+ '<div class="pw-spb-sub"><%:Current%>: ' + pwEscHtml(st.default_label || st.default_node || "-") + '</div>'
+					+ '</button>';
+				slots.forEach((sl) => {
+					const isCur = (sl.node === this.section);
+					h += '<button type="button" class="pw-bare-btn pw-slot-pick-btn' + (isCur ? ' is-current' : '') + '" data-scope="shunt_rule" data-rid="' + pwEscHtml(sl.id) + '" data-lbl="' + pwEscHtml(sl.remarks) + '" onclick="set_node_div.assignSlotBtn(this)">'
+						+ '<div class="pw-spb-top"><span>🔀 ' + pwEscHtml(sl.remarks) + '</span>' + (isCur ? '<span class="pw-spb-tag"><%:Current%></span>' : '') + '</div>'
+						+ '<div class="pw-spb-sub"><%:Current%>: ' + pwEscHtml(sl.node_label || sl.node || "-") + '</div>'
+						+ '</button>';
+				});
+				h += '</div>';
+				return h;
+			};
+
+			if (st.is_shunt_active) {
+				if (titleEl) titleEl.textContent = "<%:Assign node to Simple Shunt slot:%>";
+				shuntBox.innerHTML = '<div style="font-size:12px;opacity:0.78;margin-bottom:8px;"><%:Simple Shunt is active. Pick a shunt slot below for zero-interruption hot-switching without exiting shunt mode:%></div>' + buildGridHtml();
+				shuntBox.style.display = "block";
+				if (primaryGlobalFooter) primaryGlobalFooter.style.display = "none";
+				if (secondaryGlobalWrap) secondaryGlobalWrap.style.display = "flex";
+			} else {
+				if (titleEl) titleEl.textContent = "<%:Set as the main proxy node:%>";
+				if (primaryGlobalFooter) primaryGlobalFooter.style.display = "";
+				if (secondaryGlobalWrap) secondaryGlobalWrap.style.display = "none";
+				if (slots.length > 0) {
+					shuntBox.innerHTML = '<details class="pw-slot-fold"><summary><%:Or pre-assign to a Simple Shunt slot...%></summary><div style="margin-top:8px;">' + buildGridHtml() + '</div></details>';
+					shuntBox.style.display = "block";
+				} else {
+					shuntBox.style.display = "none";
+				}
+			}
+		},
 		open(cbi_id, protocol) {
 			this.section = cbi_id;
+			this.protocol = protocol || "";
 			if (typeof window.pwSyncNativeTheme === "function") window.pwSyncNativeTheme();
 			const wrap = document.getElementById("set_node_modal_mask");
 			if (wrap) wrap.classList.add("is-open");
-			const node_name = document.getElementById("cbid.<%=appname%>." + cbi_id + ".remarks").value;
+			const rmkEl = document.getElementById("cbid.<%=appname%>." + cbi_id + ".remarks");
+			const node_name = rmkEl ? rmkEl.value : cbi_id;
+			this.node_name = node_name;
 			document.getElementById("set_node_name").textContent = node_name;
 
 			const autoEnableWrap = document.getElementById("set_node_enable_wrap");
 			if (autoEnableWrap) {
 				autoEnableWrap.style.display = window._pwNodeListGlobalEnabled ? "none" : "";
 			}
+			this.renderSlots();
 		},
 		close() {
 			const wrap = document.getElementById("set_node_modal_mask");
 			if (wrap) wrap.classList.remove("is-open");
 			document.getElementById("set_node_name").textContent = "";
+		},
+		assignSlotBtn(btnEl) {
+			if (!btnEl) return;
+			this.assignSlot(btnEl.getAttribute('data-scope') || 'shunt_rule', btnEl.getAttribute('data-rid') || '', btnEl.getAttribute('data-lbl') || '', btnEl);
+		},
+		assignSlot(scope, ruleId, slotLabel, btnEl) {
+			const st = window._pwShuntModalState || {};
+			const enableChk = document.getElementById("set_node_enable_global");
+			const wantStartGlobal = (!window._pwNodeListGlobalEnabled && enableChk && enableChk.checked);
+			if (wantStartGlobal && st.is_shunt_active) {
+				const cfgOpt = (scope === "shunt_default") ? "default_node" : "node";
+				const secTarget = (scope === "shunt_default") ? (st.shunt_id || "simpleshunt") : ruleId;
+				ajax.abortAll();
+				window.location.href = '<%=api.url("set_node")%>?type=' + encodeURIComponent(secTarget) + '&config=' + encodeURIComponent(cfgOpt) + '&section=' + encodeURIComponent(this.section) + '&enable_global=1';
+				return;
+			}
+			if (btnEl) btnEl.disabled = true;
+			const fd = new FormData();
+			fd.append("scope", scope);
+			fd.append("target", this.section);
+			if (ruleId) fd.append("rule_id", ruleId);
+			fetch('<%=api.url("live_switch_outbound")%>', { method: "POST", body: fd })
+				.then((r) => r.json())
+				.then((res) => {
+					if (btnEl) btnEl.disabled = false;
+					if (!res || !res.ok) {
+						pwShowNodeToast((res && res.message) || "<%:Error%>", true);
+						return;
+					}
+					if (scope === "shunt_default") {
+						st.default_node = this.section;
+						st.default_label = this.node_name;
+					} else if (Array.isArray(st.slots)) {
+						st.slots.forEach((sl) => {
+							if (sl.id === ruleId) {
+								sl.node = this.section;
+								sl.node_label = this.node_name;
+							}
+						});
+					}
+					if (typeof res.uci_changes_count === "number" && window.L && L.ui && L.ui.changes && typeof L.ui.changes.setIndicator === "function") {
+						try { L.ui.changes.setIndicator(res.uci_changes_count); } catch (e) {}
+					}
+					const pfx = (res.mode === "hot") ? "⚡ " : "↻ ";
+					pwShowNodeToast(pfx + slotLabel + " → " + this.node_name, false);
+					this.close();
+					if (typeof get_now_use_node === "function") get_now_use_node();
+				})
+				.catch(() => {
+					if (btnEl) btnEl.disabled = false;
+					pwShowNodeToast("<%:Network Error%>", true);
+				});
 		},
 		set(type, config) {
 			ajax.abortAll();
@@ -1814,6 +2132,13 @@ tr.pw-row-hidden {
 				</span>
 				<label for="pw_toggle_show_addr"><%:Show Address%></label>
 			</span>
+			<span class="pw-inline-check" title="<%:Toggle screenshot privacy mask (blur public IPs, ISP, and node addresses; hover to peek)%>">
+				<span class="cbi-checkbox">
+					<input class="cbi-input-checkbox" type="checkbox" id="pw_toggle_privacy_mask" onchange="pwSetNodeListPrivacyMask(this.checked)" />
+					<label for="pw_toggle_privacy_mask"></label>
+				</span>
+				<label for="pw_toggle_privacy_mask">👁 <%:Privacy Mask%></label>
+			</span>
 		</span>
 	</div>
 </<%=section_tag%>>
@@ -1823,6 +2148,16 @@ tr.pw-row-hidden {
 		var cAddr = document.getElementById("pw_toggle_show_addr");
 		if (cAuto) cAuto.checked = (auto_detection_time === "tcping");
 		if (cAddr) cAddr.checked = (show_node_info === "1");
+		var privOn = (pwReadLocalPref("kwl_privacy_mask", "0") === "1");
+		if (privOn) document.documentElement.setAttribute("data-kwl-privacy", "1");
+		else document.documentElement.removeAttribute("data-kwl-privacy");
+		var cPriv = document.getElementById("pw_toggle_privacy_mask");
+		if (cPriv) cPriv.checked = privOn;
+		window.pwSetNodeListPrivacyMask = function(on) {
+			pwWriteLocalPref("kwl_privacy_mask", on ? "1" : "0");
+			if (on) document.documentElement.setAttribute("data-kwl-privacy", "1");
+			else document.documentElement.removeAttribute("data-kwl-privacy");
+		};
 	})();
 </script>
 
@@ -1865,6 +2200,7 @@ tr.pw-row-hidden {
 		<td class="td cbi-section-table-cell nowrap cbi-section-actions pw-actions">
 			<div class="node-wrapper">
 				<input class="btn cbi-button cbi-button-apply important" type="button" value="<%:Use%>" id="apply_{{id}}" onclick="set_node_div.open('{{id}}','{{protocol}}')"/>
+				<input class="btn cbi-button cbi-button-neutral pw-ul-probe-btn" type="button" value="🎬 <%:Unlock%>" onclick="pwProbeNodeUnlock('{{id}}', this)" title="<%:Probe streaming & AI regional unlock on this node without switching global proxy%>"/>
 				<input class="btn cbi-button cbi-button-edit" type="button" value="<%:Edit%>" onclick="node_action('edit', '{{id}}')" alt="<%:Edit%>" title="<%:Edit%>">
 				<input class="btn cbi-button cbi-button-neutral" type="button" value="<%:To Top%>" onclick="node_action('row_top', null, {btn:this, group:'{{group}}'})" title="<%:To Top%>"/>
 				<input class="btn cbi-button cbi-button-neutral" type="button" value="<%:Copy%>" onclick="node_action('copy', '{{id}}')"/>
@@ -1963,13 +2299,15 @@ tr.pw-row-hidden {
 		var chainIconSvg = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1.5px;margin-right:3px;flex-shrink:0;" aria-hidden="true"><path d="M6.6 9.4a3.2 3.2 0 0 0 4.5 0l2-2a3.2 3.2 0 0 0-4.5-4.5L7.5 4"/><path d="M9.4 6.6a3.2 3.2 0 0 0-4.5 0l-2 2a3.2 3.2 0 0 0 4.5 4.5L8.5 12"/></svg>';
 		if (o.chain_proxy === "1") {
 			var preObj = window._pwNodeByIdMap && window._pwNodeByIdMap[o.preproxy_node];
+			var preName = preObj ? (preObj.remarks || o.preproxy_node) : "";
 			chainHtml = preObj
-				? ('<span class="pw-proto-tag" style="opacity:0.82;font-weight:500;" title="<%:Preproxy Node%>: ' + escape_html(preObj.remarks || o.preproxy_node) + '">' + chainIconSvg + '<%:Preproxy%></span>')
+				? ('<span class="pw-chain-flow" title="<%:Chain Flow%>: ' + escape_html(preName) + ' ⇒ ' + remarks + '">' + chainIconSvg + '<span class="pw-chain-flow-name">' + escape_html(preName) + '</span><span>⇒</span></span>')
 				: '<span class="pw-pill pw-pill-amber" style="font-size:10.5px;">⚠ <%:Preproxy Missing%></span>';
 		} else if (o.chain_proxy === "2") {
 			var toObj = window._pwNodeByIdMap && window._pwNodeByIdMap[o.to_node];
+			var toName = toObj ? (toObj.remarks || o.to_node) : "";
 			chainHtml = toObj
-				? ('<span class="pw-proto-tag" style="opacity:0.82;font-weight:500;" title="<%:Landing Node%>: ' + escape_html(toObj.remarks || o.to_node) + '">' + chainIconSvg + '<%:Landing%></span>')
+				? ('<span class="pw-chain-flow is-landing" title="<%:Chain Flow%>: ' + remarks + ' ⇒ ' + escape_html(toName) + '">' + chainIconSvg + '<span>⇒</span><span class="pw-chain-flow-name">' + escape_html(toName) + '</span></span>')
 				: '<span class="pw-pill pw-pill-amber" style="font-size:10.5px;">⚠ <%:Landing Missing%></span>';
 		}
 		str += '<div class="pw-remark-main"><span class="pw-proto-tag">' + tagLabel + '<span class="pw-proto-sep">：</span></span>' + transHtml + chainHtml + '<span class="pw-node-name">' + remarks + '</span></div>';
@@ -2026,10 +2364,15 @@ tr.pw-row-hidden {
 			var default_group = null
 			window._pwRenderedGroups = {};
 
-			function buildGroupRowsHtml(group) {
+			var PW_NODE_CHUNK_SIZE = 80;
+			window._pwGroupMountCursor = {};
+
+			function buildGroupRowsHtml(group, startIdx, endIdx) {
 				var arr = group_nodes[group] || [];
+				var sIdx = (typeof startIdx === "number" && startIdx >= 0) ? startIdx : 0;
+				var eIdx = (typeof endIdx === "number" && endIdx <= arr.length) ? endIdx : arr.length;
 				var node_tr_html = "";
-				for (var i = 0; i < arr.length; i++) {
+				for (var i = sIdx; i < eIdx; i++) {
 					let o = arr[i];
 					let _port = o["port"] || o["hysteria_hop"] || o["hysteria2_hop"] || o["mieru_port_range"];
 					var innerHTML = node_template.innerHTML.replace(
@@ -2086,16 +2429,244 @@ tr.pw-row-hidden {
 				return node_tr_html;
 			}
 
+			window.pwHydrateNodeMetaBadges = function(scopeRoot) {
+				var meta = window._pwNodeOverviewMeta;
+				if (!meta) return;
+				var root = scopeRoot || document.getElementById("cbi-<%=appname%>-nodes");
+				if (!root) return;
+				var nowSec = meta.now || Math.floor(Date.now() / 1000);
+				var rows = root.querySelectorAll("tr.cbi-section-table-row");
+				for (var i = 0; i < rows.length; i++) {
+					var row = rows[i];
+					var nid = (row.id || "").replace("cbi-<%=appname%>-", "");
+					if (!nid) continue;
+					var detRec = meta.detects && meta.detects[nid];
+					if (detRec) {
+						var tLink = row.querySelector("td.pw-tcping a.pw-lat-link");
+						if (tLink && tLink.dataset.busy !== "1" && (tLink.textContent.trim() === "<%:Test%>" || tLink.textContent.trim() === "---")) {
+							var detAge = Math.max(0, nowSec - (Number(detRec.ts) || 0));
+							var detMode = detRec.mode || "TCP";
+							if (detRec.udp_only || detRec.ping === -2) {
+								pwSetLatencyPill(tLink, "UDP · <%:URL Test%>", "is-mid");
+								tLink.dataset.udpDelegate = "1";
+								tLink.title = "<%:UDP/QUIC protocol (no TCP port); click to run real tunnel URL test%>";
+							} else if (Number(detRec.ping) > 0) {
+								var dms = Number(detRec.ping);
+								var fCeil = (detMode === "WS" || detMode === "TLS" || detMode === "QUIC" || detMode === "CORE") ? 220 : 100;
+								var mCeil = (detMode === "WS" || detMode === "TLS" || detMode === "QUIC" || detMode === "CORE") ? 450 : 200;
+								var dst = dms < fCeil ? "is-fast" : (dms < mCeil ? "is-mid" : "is-err");
+								pwSetLatencyPill(tLink, dms + " ms", dst);
+								tLink.title = detMode + " <%:handshake latency%> · <%:Click to retest%>";
+								if (detAge > 21600) tLink.style.opacity = "0.58";
+							} else if (detRec.ping === -1) {
+								pwSetLatencyPill(tLink, detRec.err || "<%:Timeout%>", "is-err");
+								if (detAge > 21600) tLink.style.opacity = "0.58";
+							}
+						}
+						if (typeof detRec.icmp === "number") {
+							var pLink = row.querySelector("td.pw-ping a.pw-lat-link");
+							if (pLink && pLink.dataset.busy !== "1" && pLink.textContent.trim() === "<%:Test%>") {
+								if (detRec.icmp > 0) {
+									pwSetLatencyPill(pLink, detRec.icmp + " ms", detRec.icmp < 100 ? "is-fast" : (detRec.icmp < 200 ? "is-mid" : "is-err"));
+								} else if (detRec.icmp === -1) {
+									pwSetLatencyPill(pLink, "<%:Timeout%>", "is-err");
+								}
+							}
+						}
+					}
+					var drec = meta.delays && meta.delays[nid];
+					if (drec) {
+						var uLink = row.querySelector("td.pw-urltest a.pw-lat-link");
+						if (uLink && uLink.dataset.busy !== "1" && uLink.textContent.trim() === "<%:Test%>") {
+							var ageSec = Math.max(0, nowSec - (Number(drec.ts) || 0));
+							var isStale = ageSec > 21600;
+							var ageTxt = window.pwFmtRelAge ? window.pwFmtRelAge(drec.ts, nowSec) : "";
+							if (drec.code === "ok" && drec.ms > 0) {
+								var st = drec.ms < 1000 ? "is-fast" : (drec.ms < 2000 ? "is-mid" : "is-err");
+								pwSetLatencyPill(uLink, drec.ms + " ms", st);
+								uLink.title = "<%:Cached test result%>" + (ageTxt ? (" (" + ageTxt + ")") : "") + " · <%:Click to retest%>";
+							} else if (drec.label) {
+								pwSetLatencyPill(uLink, drec.label, "is-err");
+								uLink.title = drec.label + (drec.raw ? (" — " + drec.raw) : "") + (ageTxt ? (" (" + ageTxt + ")") : "");
+							}
+							if (isStale) uLink.style.opacity = "0.58";
+						}
+					}
+					var mainRow = row.querySelector(".pw-remark-main");
+					if (!mainRow) continue;
+					var lockFields = meta.locked && meta.locked[nid];
+					var oldLock = mainRow.querySelector(".pw-lock-pill");
+					if (lockFields) {
+						if (!oldLock) {
+							var lp = document.createElement("span");
+							lp.className = "pw-pill pw-pill-slate pw-lock-pill";
+							lp.style.fontSize = "10.5px";
+							lp.title = "<%:Local edits locked across subscription updates%>: " + lockFields;
+							lp.textContent = "🔒 <%:Locked%>";
+							mainRow.appendChild(lp);
+						}
+					} else if (oldLock) {
+						oldLock.remove();
+					}
+					var locInfo = meta.loc && meta.loc[nid];
+					var oldGeo = mainRow.querySelector(".pw-geo-mismatch-pill");
+					if (locInfo && locInfo.mismatch && locInfo.cc) {
+						if (!oldGeo) {
+							var gp = document.createElement("span");
+							gp.className = "pw-pill " + (locInfo.ai_restricted ? "pw-pill-amber" : "pw-pill-slate") + " pw-geo-mismatch-pill";
+							gp.style.fontSize = "10.5px";
+							gp.title = "<%:Measured exit region differs from node remark%>" + (locInfo.ip ? (" (" + locInfo.ip + ")") : "");
+							gp.textContent = (locInfo.ai_restricted ? "⚠ " : "🌐 ") + "<%:Exit%>: " + locInfo.cc;
+							mainRow.appendChild(gp);
+						}
+					} else if (oldGeo) {
+						oldGeo.remove();
+					}
+					var ulRec = meta.unlocks && meta.unlocks[nid];
+					window.pwRenderRowUnlockBadges(row, ulRec);
+				}
+			};
+
+			window.pwRenderRowUnlockBadges = function(row, ulRec) {
+				if (!row) return;
+				var mainRow = row.querySelector(".pw-remark-main");
+				if (!mainRow) return;
+				var oldWrap = mainRow.querySelector(".pw-ul-badge-wrap");
+				if (!ulRec || !Array.isArray(ulRec.badges)) {
+					if (oldWrap) oldWrap.remove();
+					return;
+				}
+				if (!oldWrap) {
+					oldWrap = document.createElement("span");
+					oldWrap.className = "pw-ul-badge-wrap";
+					mainRow.appendChild(oldWrap);
+				}
+				if (ulRec.badges.length === 0) {
+					oldWrap.innerHTML = '<span class="pw-pill pw-pill-red" style="font-size:10px;padding:0 5px;" title="' + escape_html(ulRec.summary || "") + '">🎬 <%:Restricted%></span>';
+					return;
+				}
+				var tip = ulRec.summary || "";
+				oldWrap.innerHTML = ulRec.badges.map(function(b) {
+					var cls = (b.state === "partial") ? "pw-pill-amber" : "pw-pill-green";
+					return '<span class="pw-pill ' + cls + '" style="font-size:10px;padding:0 5.5px;cursor:help;" title="' + escape_html(tip) + '">' + escape_html(b.text) + '</span>';
+				}).join("");
+			};
+
+			window.pwProbeNodeUnlock = function(nodeId, btn) {
+				if (!nodeId || (btn && btn.disabled)) return;
+				var origVal = btn ? btn.value : "";
+				if (btn) {
+					btn.disabled = true;
+					btn.value = "⏳ ...";
+				}
+				XHR.get('<%=api.url("unlock_probe")%>', { node_id: nodeId, force: "1" }, function(x, res) {
+					if (btn) {
+						btn.disabled = false;
+						btn.value = origVal;
+					}
+					if (!x || x.status !== 200 || !res || !res.ok) {
+						if (window.pwToast) window.pwToast((res && res.message) || "<%:Unlock check failed%>", "warn");
+						return;
+					}
+					if (!window._pwNodeOverviewMeta) window._pwNodeOverviewMeta = { unlocks: {} };
+					if (!window._pwNodeOverviewMeta.unlocks) window._pwNodeOverviewMeta.unlocks = {};
+					var rec = { ts: res.ts, badges: res.badges || [], summary: res.summary || "" };
+					window._pwNodeOverviewMeta.unlocks[nodeId] = rec;
+					var row = document.getElementById("cbi-<%=appname%>-" + nodeId);
+					if (row) window.pwRenderRowUnlockBadges(row, rec);
+					if (window.pwToast) {
+						var unlockedCnt = (res.badges || []).length;
+						window.pwToast("🎬 " + (res.node_remark || nodeId) + ": " + (unlockedCnt > 0 ? ((res.badges || []).map(function(b){ return b.text; }).join(" · ")) : "<%:No platform unlocked / Timed out%>"), unlockedCnt > 0 ? "ok" : "warn");
+					}
+				});
+			};
+
+			function syncChunkFooterBar(group) {
+				var table = document.getElementById("cbi-<%=appname%>-nodes-" + group + "-table");
+				if (!table || !table.parentElement) return;
+				var total = (group_nodes[group] || []).length;
+				var cur = window._pwGroupMountCursor[group] || 0;
+				var barId = "pw-chunk-bar-" + group;
+				var bar = document.getElementById(barId);
+				if (cur >= total) {
+					if (bar) bar.remove();
+					return;
+				}
+				var rem = total - cur;
+				var nextStep = Math.min(PW_NODE_CHUNK_SIZE, rem);
+				if (!bar) {
+					bar = document.createElement("div");
+					bar.id = barId;
+					bar.className = "pw-chunk-more-bar";
+					bar.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:10px;padding:10px 12px;margin:6px 0 8px;border-radius:8px;border:1px dashed rgba(127,127,127,0.3);background:rgba(127,127,127,0.04);font-size:12.5px;";
+					table.insertAdjacentElement("afterend", bar);
+					if (window.IntersectionObserver) {
+						var io = new IntersectionObserver(function(entries) {
+							entries.forEach(function(ent) {
+								if (ent.isIntersecting) {
+									window.pwMountMoreGroupRows(group, PW_NODE_CHUNK_SIZE);
+								}
+							});
+						}, { rootMargin: "220px" });
+						io.observe(bar);
+					}
+				}
+				bar.innerHTML = '<span style="opacity:0.82;"><%:Showing%> <b>' + cur + '</b> / <b>' + total + '</b> <%:nodes%></span>'
+					+ '<button type="button" class="btn cbi-button cbi-button-neutral" style="margin:0 !important;" data-grp="' + escape_html(group) + '" onclick="window.pwMountMoreGroupRows(this.getAttribute(\'data-grp\'), ' + nextStep + ')">+ <%:Load%> ' + nextStep + '</button>'
+					+ '<button type="button" class="btn cbi-button cbi-button-action" style="margin:0 !important;" data-grp="' + escape_html(group) + '" onclick="window.pwMountMoreGroupRows(this.getAttribute(\'data-grp\'), 999999)"><%:Show All%> (' + total + ')</button>';
+			}
+
+			window.pwMountMoreGroupRows = function(group, count) {
+				if (!group || !group_nodes[group]) return;
+				var arr = group_nodes[group];
+				var cur = window._pwGroupMountCursor[group] || 0;
+				if (cur >= arr.length) {
+					syncChunkFooterBar(group);
+					return;
+				}
+				var table = document.getElementById("cbi-<%=appname%>-nodes-" + group + "-table");
+				if (!table) return;
+				var tbody = table.querySelector("tbody") || table;
+				var nextEnd = Math.min(arr.length, cur + (Number(count) || PW_NODE_CHUNK_SIZE));
+				tbody.insertAdjacentHTML("beforeend", buildGroupRowsHtml(group, cur, nextEnd));
+				window._pwGroupMountCursor[group] = nextEnd;
+				syncChunkFooterBar(group);
+				initSortableForTable(table);
+				get_now_use_node();
+				if (window.pwHydrateNodeMetaBadges) window.pwHydrateNodeMetaBadges(table);
+			};
+
+			window.pwEnsureActiveGroupFullyMounted = function() {
+				var vc = document.querySelector('#cbi-<%=appname%>-nodes > .cbi-tabcontainer[style*="display:block"], #cbi-<%=appname%>-nodes > .cbi-tabcontainer[style*="display: block"]');
+				if (!vc || !vc.id) return;
+				var pfx = "container.<%=appname%>.nodes.";
+				if (vc.id.indexOf(pfx) === 0) {
+					var grp = vc.id.slice(pfx.length);
+					window.pwMountMoreGroupRows(grp, 999999);
+				}
+			};
+
 			window.pwHydrateNodeGroup = function(group) {
 				if (!group || window._pwRenderedGroups[group] || !group_nodes[group]) return;
 				var table = document.getElementById("cbi-<%=appname%>-nodes-" + group + "-table");
 				if (!table) return;
 				var tbody = table.querySelector("tbody") || table;
-				tbody.insertAdjacentHTML("beforeend", buildGroupRowsHtml(group));
+				var arr = group_nodes[group];
+				var initEnd = (arr.length > PW_NODE_CHUNK_SIZE) ? PW_NODE_CHUNK_SIZE : arr.length;
+				tbody.insertAdjacentHTML("beforeend", buildGroupRowsHtml(group, 0, initEnd));
+				window._pwGroupMountCursor[group] = initEnd;
 				window._pwRenderedGroups[group] = true;
+				syncChunkFooterBar(group);
 				initSortableForTable(table);
 				if (window.pwNodeSort) pwNodeSort.enhanceAll();
+				var fInp = table.parentElement && table.parentElement.querySelector(".pw-filter input");
+				if (fInp && !fInp.dataset.chunkBound) {
+					fInp.dataset.chunkBound = "1";
+					fInp.addEventListener("focus", function() { window.pwMountMoreGroupRows(group, 999999); });
+					fInp.addEventListener("input", function() { window.pwMountMoreGroupRows(group, 999999); });
+				}
 				get_now_use_node();
+				if (window.pwHydrateNodeMetaBadges) window.pwHydrateNodeMetaBadges(table);
 				pingAllNodes(group);
 			};
 
@@ -2273,6 +2844,9 @@ tr.pw-row-hidden {
 
 	if (window.pwNodeMgrActiveTab === "list") {
 		window.pwEnsureNodeListLoaded();
+		if (typeof window.pwLoadNodeOverview === "function" && !window._pwNodeOverviewMeta) {
+			setTimeout(function() { window.pwLoadNodeOverview(false); }, 120);
+		}
 	}
 
 	document.addEventListener("DOMContentLoaded", function () {
@@ -2351,9 +2925,23 @@ tr.pw-row-hidden {
 	</div>
 </div>
 
+<style>
+	#set_node_div.pw-set-node-card { width: min(520px, 94vw) !important; max-width: 520px !important; }
+	.pw-set-slot-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 7px; margin: 4px 0 8px; max-height: 46vh; overflow-y: auto; padding-right: 2px; }
+	.pw-slot-pick-btn { text-align: left; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--pw-sub-border, rgba(127,127,127,0.28)); background: var(--pw-sub-surface, rgba(127,127,127,0.05)); color: inherit; cursor: pointer; transition: border-color 0.14s ease, background-color 0.14s ease; }
+	.pw-slot-pick-btn:hover { border-color: var(--pw-accent, #2563eb); background: color-mix(in srgb, var(--pw-accent, #2563eb) 9%, transparent); }
+	.pw-slot-pick-btn.is-def { border-color: rgba(37,99,235,0.38); }
+	.pw-slot-pick-btn.is-current { border-color: #16a34a; background: rgba(22,163,74,0.10); }
+	.pw-spb-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-weight: 700; font-size: 12.5px; }
+	.pw-spb-tag { font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: rgba(22,163,74,0.18); color: #15803d; }
+	html[data-darkmode="true"] .pw-spb-tag, html[data-pw-dark="1"] .pw-spb-tag { color: #4ade80; }
+	.pw-spb-sub { margin-top: 3px; font-size: 11px; opacity: 0.76; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+	.pw-slot-fold { margin-top: 10px; padding-top: 8px; border-top: 1px dashed rgba(127,127,127,0.25); font-size: 12px; }
+	.pw-slot-fold > summary { cursor: pointer; font-weight: 600; opacity: 0.85; user-select: none; }
+</style>
 <div id="set_node_modal_mask" class="pw-modal-mask" onclick="if(event.target===this)set_node_div.close();">
 	<div id="set_node_div" class="cbi-section pw-modal-card pw-set-node-card" role="dialog" aria-modal="true">
-		<h3><%:Set as the main proxy node:%></h3>
+		<h3 id="set_node_modal_title"><%:Set as the main proxy node:%></h3>
 		<div class="cbi-section-node pw-pad-node">
 			<div class="pw-set-node-target">
 				<span style="opacity:0.75;"><%:You choose node is:%></span>
@@ -2368,9 +2956,14 @@ tr.pw-row-hidden {
 					<label for="set_node_enable_global"><%:Also enable main switch & start KWall immediately%></label>
 				</span>
 			</div>
-			<div class="pw-modal-footer">
+			<div id="set_node_shunt_box" style="display:none;margin-bottom:8px;"></div>
+			<div id="set_node_global_footer" class="pw-modal-footer">
 				<input class="btn cbi-button cbi-button-neutral" type="button" onclick="set_node_div.close()" value="<%:Close%>" />
 				<input class="btn cbi-button cbi-button-apply" type="button" onclick="set_node_div.set('@global[0]', 'node')" value="<%:OK%>" />
+			</div>
+			<div id="set_node_exit_shunt_wrap" class="pw-modal-footer" style="display:none;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding-top:8px;border-top:1px dashed rgba(127,127,127,0.24);">
+				<button type="button" class="btn cbi-button cbi-button-neutral" style="font-size:12px;" onclick="set_node_div.set('@global[0]', 'node')" title="<%:Switch global mode from Simple Shunt to this single node%>"><%:Exit Shunt & Set as Single Global Node%></button>
+				<input class="btn cbi-button cbi-button-neutral" type="button" onclick="set_node_div.close()" value="<%:Close%>" />
 			</div>
 		</div>
 	</div>
@@ -2406,7 +2999,11 @@ tr.pw-row-hidden {
 		</div>
 		<div class="pw-sd-body">
 			<input type="hidden" id="pw_nqd_id" value="" />
-			<div id="pw_nqd_proto_pill" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+			<div id="pw_nqd_proto_pill" style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;"></div>
+			<div id="pw_nqd_lock_bar" style="display:none;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:7px 10px;border-radius:7px;border:1px solid rgba(217,119,6,0.35);background:rgba(217,119,6,0.08);font-size:12px;">
+				<span>🔒 <b><%:Local edits locked%></b> · <span id="pw_nqd_lock_fields" style="opacity:0.85;"></span></span>
+				<button type="button" class="btn cbi-button cbi-button-neutral" style="margin:0 !important;padding:1px 8px;font-size:11.5px;" onclick="window.pwResetNodeOverridesDrawer(this)">↺ <%:Reset to Subscription Default%></button>
+			</div>
 			<div class="pw-sd-grid2">
 				<div class="pw-sd-field">
 					<label for="pw_nqd_remarks"><%:Remarks%></label>
@@ -2522,6 +3119,16 @@ tr.pw-row-hidden {
 		if (fullLink) fullLink.href = '<%=api.url("node_config")%>/' + encodeURIComponent(nid);
 		document.getElementById("pw_nqd_title").textContent = "<%:Quick Edit Node%> · " + (obj.remarks || nid);
 		document.getElementById("pw_nqd_proto_pill").innerHTML = '<span class="pw-pill pw-pill-blue">' + escape_html((obj.type || "") + " · " + proto.toUpperCase()) + '</span>';
+		var lockBar = document.getElementById("pw_nqd_lock_bar");
+		var lockMeta = (window._pwNodeOverviewMeta && window._pwNodeOverviewMeta.locked && window._pwNodeOverviewMeta.locked[nid]) || obj.user_edited || "";
+		if (lockBar) {
+			if (String(obj.add_mode || "") === "2" && lockMeta) {
+				document.getElementById("pw_nqd_lock_fields").textContent = "<%:Protected across updates%> (" + lockMeta + ")";
+				lockBar.style.display = "flex";
+			} else {
+				lockBar.style.display = "none";
+			}
+		}
 		document.getElementById("pw_nqd_remarks").value = obj.remarks || "";
 		document.getElementById("pw_nqd_group").value = (obj.group && obj.group !== "default") ? obj.group : "default";
 		document.getElementById("pw_nqd_address").value = obj.address || "";
@@ -2544,14 +3151,29 @@ tr.pw-row-hidden {
 			var hopSel = document.getElementById("pw_nqd_hop_node");
 			var opts = ['<option value="">-- <%:Please choose%> --</option>'];
 			var curHop = (obj.chain_proxy === "1") ? (obj.preproxy_node || "") : ((obj.chain_proxy === "2") ? (obj.to_node || "") : "");
+			var referencedAsHopBy = null;
+			Object.keys(window._pwNodeByIdMap || {}).forEach(function(oid) {
+				if (oid === nid) return;
+				var on = window._pwNodeByIdMap[oid];
+				if (!on) return;
+				var oref = (on.chain_proxy === "1") ? on.preproxy_node : ((on.chain_proxy === "2") ? on.to_node : "");
+				if (oref === nid) referencedAsHopBy = on.remarks || oid;
+			});
 			Object.keys(window._pwNodeByIdMap || {}).forEach(function(cid) {
 				if (cid === nid) return;
 				var cn = window._pwNodeByIdMap[cid];
 				if (!cn || String(cn.protocol || "").indexOf("_") === 0) return;
 				if (String(cn.type || "") !== coreType && cid !== curHop) return;
 				var gLbl = (cn.group && cn.group !== "") ? ("[" + cn.group + "] ") : "";
+				var cnHop = (cn.chain_proxy === "1") ? cn.preproxy_node : ((cn.chain_proxy === "2") ? cn.to_node : "");
+				var isBlocked = (cnHop && cnHop !== "") || (referencedAsHopBy !== null);
+				var suffixWarn = "";
+				if (cnHop === nid) suffixWarn = " (⚠ <%:Cycle%>)";
+				else if (cnHop) suffixWarn = " (⚠ <%:Already Chained%>)";
+				else if (referencedAsHopBy) suffixWarn = " (⚠ <%:Used as Hop%>)";
 				var selAttr = (cid === curHop) ? ' selected="selected"' : '';
-				opts.push('<option value="' + escape_html(cid) + '"' + selAttr + '>' + escape_html(gLbl + (cn.remarks || cid)) + '</option>');
+				var disAttr = (isBlocked && cid !== curHop) ? ' disabled="disabled"' : '';
+				opts.push('<option value="' + escape_html(cid) + '"' + selAttr + disAttr + '>' + escape_html(gLbl + (cn.remarks || cid) + suffixWarn) + '</option>');
 			});
 			hopSel.innerHTML = opts.join("");
 			var cmSel = document.getElementById("pw_nqd_chain_mode");
@@ -2635,6 +3257,30 @@ tr.pw-row-hidden {
 			.finally(function() { if (btn) btn.disabled = false; });
 	};
 
+	window.pwResetNodeOverridesDrawer = function(btn) {
+		var nid = document.getElementById("pw_nqd_id").value;
+		if (!nid) return;
+		if (btn) btn.disabled = true;
+		var fd = new FormData();
+		fd.append("id", nid);
+		fetch('<%=api.url("reset_node_overrides")%>', { method: "POST", body: fd })
+			.then(function(r) { return r.json(); })
+			.then(function(res) {
+				if (!res || !res.ok) throw new Error((res && res.message) || "<%:Error%>");
+				if (window._pwNodeOverviewMeta && window._pwNodeOverviewMeta.locked) {
+					delete window._pwNodeOverviewMeta.locked[nid];
+				}
+				window.pwCloseNodeQuickDrawer();
+				if (window.pwToast) window.pwToast("<%:Restored subscription default parameters.%>", "ok");
+				window.pwRefreshNodeListInPlace();
+				if (window.pwLoadNodeOverview) window.pwLoadNodeOverview(true);
+			})
+			.catch(function(e) {
+				if (window.pwToast) window.pwToast(e.message || "<%:Error%>", "err");
+			})
+			.finally(function() { if (btn) btn.disabled = false; });
+	};
+
 	window.pwSaveNodeQuickDrawer = function(btn) {
 		var nid = document.getElementById("pw_nqd_id").value;
 		if (!nid) return;
@@ -2657,6 +3303,9 @@ tr.pw-row-hidden {
 					var msg = (res && res.message) || "<%:Error%>";
 					if (window.pwToast) window.pwToast(msg, "err"); else alert(msg);
 					return;
+				}
+				if (res.user_edited && window._pwNodeOverviewMeta && window._pwNodeOverviewMeta.locked) {
+					window._pwNodeOverviewMeta.locked[nid] = res.user_edited;
 				}
 				if (typeof res.uci_changes_count === "number" && window.L && L.ui && L.ui.changes && L.ui.changes.setIndicator) {
 					try { L.ui.changes.setIndicator(res.uci_changes_count); } catch (e) {}

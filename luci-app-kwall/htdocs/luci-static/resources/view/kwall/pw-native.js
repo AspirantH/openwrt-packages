@@ -88,12 +88,13 @@
 		probe.remove();
 	}
 
-	function probeThemeSelectAndHeader() {
-		var root = document.documentElement;
-		if (!document.body) return;
+	var selectArrowProbed = false;
+	var accentProbed = false;
 
-		var hadAttr = root.hasAttribute('data-pw-select-arrow');
-		if (hadAttr) root.removeAttribute('data-pw-select-arrow');
+	function probeThemeSelectArrowOnce() {
+		if (selectArrowProbed || !document.body) return;
+		selectArrowProbed = true;
+		var root = document.documentElement;
 		var probeSel = document.createElement('select');
 		probeSel.className = 'cbi-input-select';
 		probeSel.style.cssText = 'position:fixed!important;left:-9999px!important;top:-9999px!important;visibility:hidden!important;pointer-events:none!important;';
@@ -105,9 +106,17 @@
 		} catch (e) {}
 		probeSel.remove();
 		if (needSelectArrow) {
-			root.setAttribute('data-pw-select-arrow', '1');
+			if (root.getAttribute('data-pw-select-arrow') !== '1') {
+				root.setAttribute('data-pw-select-arrow', '1');
+			}
+		} else if (root.hasAttribute('data-pw-select-arrow')) {
+			root.removeAttribute('data-pw-select-arrow');
 		}
+	}
 
+	function measureStickyHeaderTop() {
+		var root = document.documentElement;
+		if (!document.body) return;
 		var stickyTop = 0;
 		try {
 			var hdrs = document.querySelectorAll('body > header, .main-right > header, header');
@@ -123,7 +132,10 @@
 				}
 			}
 		} catch (e) {}
-		root.style.setProperty('--pw-sticky-top', stickyTop + 'px');
+		var nextSticky = stickyTop + 'px';
+		if (root.style.getPropertyValue('--pw-sticky-top') !== nextSticky) {
+			root.style.setProperty('--pw-sticky-top', nextSticky);
+		}
 	}
 
 	function syncThemeMetrics() {
@@ -141,17 +153,19 @@
 
 		var prevDark = root.getAttribute('data-pw-dark') === '1';
 		if (isDark) {
-			root.setAttribute('data-pw-dark', '1');
-		} else {
+			if (!prevDark) root.setAttribute('data-pw-dark', '1');
+		} else if (prevDark) {
 			root.removeAttribute('data-pw-dark');
 		}
 
 		var nextCardBg = 'rgb(' + bg.r + ', ' + bg.g + ', ' + bg.b + ')';
 		var prevCardBg = root.style.getPropertyValue('--pw-card-bg');
-		root.style.setProperty('--pw-card-bg', nextCardBg);
+		if (prevCardBg !== nextCardBg) {
+			root.style.setProperty('--pw-card-bg', nextCardBg);
+		}
 		var fgEl = sampleSec || document.body;
 		var fgColor = window.getComputedStyle(fgEl).color;
-		if (fgColor) {
+		if (fgColor && root.style.getPropertyValue('--pw-card-fg') !== fgColor) {
 			root.style.setProperty('--pw-card-fg', fgColor);
 		}
 
@@ -160,17 +174,26 @@
 			var scs = window.getComputedStyle(realSec);
 			var padL = parseFloat(scs.paddingLeft) || 0;
 			if (padL < 4) {
-				root.setAttribute('data-pw-zeropad', '1');
+				if (root.getAttribute('data-pw-zeropad') !== '1') {
+					root.setAttribute('data-pw-zeropad', '1');
+				}
 				var refChild = realSec.querySelector('h3, .cbi-section-descr, .cbi-value');
 				var childPadX = refChild ? (parseFloat(window.getComputedStyle(refChild).paddingLeft) || 16) : 16;
-				root.style.setProperty('--pw-sec-pad-x', Math.max(12, Math.min(28, Math.round(childPadX))) + 'px');
-			} else {
+				var nextPadX = Math.max(12, Math.min(28, Math.round(childPadX))) + 'px';
+				if (root.style.getPropertyValue('--pw-sec-pad-x') !== nextPadX) {
+					root.style.setProperty('--pw-sec-pad-x', nextPadX);
+				}
+			} else if (root.hasAttribute('data-pw-zeropad')) {
 				root.removeAttribute('data-pw-zeropad');
 			}
 		}
 
-		probeThemeAccent();
-		probeThemeSelectAndHeader();
+		if (!accentProbed || prevDark !== isDark) {
+			accentProbed = true;
+			probeThemeAccent();
+		}
+		probeThemeSelectArrowOnce();
+		measureStickyHeaderTop();
 		if ((prevDark !== isDark || prevCardBg !== nextCardBg) && typeof window.npRefreshAllAdaptive === 'function') {
 			requestAnimationFrame(window.npRefreshAllAdaptive);
 		}
@@ -192,8 +215,7 @@
 	function boot() {
 		syncThemeMetrics();
 		scrollActiveTabsIntoView();
-		setTimeout(function () { syncThemeMetrics(); scrollActiveTabsIntoView(); }, 120);
-		setTimeout(function () { syncThemeMetrics(); scrollActiveTabsIntoView(); }, 600);
+		setTimeout(function () { syncThemeMetrics(); scrollActiveTabsIntoView(); }, 180);
 
 		try {
 			var syncing = false;
@@ -203,6 +225,18 @@
 				requestAnimationFrame(function () {
 					syncing = false;
 					syncThemeMetrics();
+					if (typeof window.npRefreshAllAdaptive === 'function') {
+						window.npRefreshAllAdaptive();
+					}
+				});
+			};
+			var resizeSyncing = false;
+			var scheduleResizeSync = function () {
+				if (resizeSyncing) return;
+				resizeSyncing = true;
+				requestAnimationFrame(function () {
+					resizeSyncing = false;
+					measureStickyHeaderTop();
 					if (typeof window.npRefreshAllAdaptive === 'function') {
 						window.npRefreshAllAdaptive();
 					}
@@ -224,7 +258,7 @@
 				if (mq.addEventListener) mq.addEventListener('change', scheduleThemeSync);
 				else if (mq.addListener) mq.addListener(scheduleThemeSync);
 			}
-			window.addEventListener('resize', scheduleThemeSync, { passive: true });
+			window.addEventListener('resize', scheduleResizeSync, { passive: true });
 		} catch (e) {}
 	}
 
@@ -233,7 +267,65 @@
 	 * Non-Blocking Toast Notifications, Inline Confirm & Form State Guards
 	 * ====================================================================== */
 	var toastStack = null;
-	window.pwToast = function (msg, type, durationMs) {
+	var TOAST_KW_RE = /(查看日志|核心日志|故障定责|一键自检|日志|诊断|Check logs|Diagnostics|Diagnose)/gi;
+	function resolveKwallServiceBase() {
+		var p = (window.location && window.location.pathname) || '';
+		var m = p.match(/^(.*\/services\/[^/]+)/);
+		return m ? m[1] : '/cgi-bin/luci/admin/services/kwall';
+	}
+	function buildSmartToastContent(container, rawMsg, opts) {
+		var str = String(rawMsg == null ? '' : rawMsg);
+		var baseSvc = resolveKwallServiceBase();
+		var lastIdx = 0;
+		var hasAutoLink = false;
+		TOAST_KW_RE.lastIndex = 0;
+		var match;
+		while ((match = TOAST_KW_RE.exec(str)) !== null) {
+			if (match.index > lastIdx) {
+				container.appendChild(document.createTextNode(str.slice(lastIdx, match.index)));
+			}
+			var kw = match[0];
+			var kwLow = kw.toLowerCase();
+			var isDiag = (kw.indexOf('定责') !== -1 || kw.indexOf('自检') !== -1 || kw.indexOf('诊断') !== -1 || kwLow.indexOf('diagnos') === 0);
+			var isCore = (kw.indexOf('核心日志') !== -1);
+			var a = document.createElement('a');
+			a.className = 'pw-toast-link';
+			a.href = baseSvc + (isDiag ? '/log?type=diag' : (isCore ? '/log?type=node' : '/log?type=main'));
+			a.textContent = kw;
+			a.addEventListener('click', function (ev) { ev.stopPropagation(); });
+			container.appendChild(a);
+			hasAutoLink = true;
+			lastIdx = match.index + kw.length;
+		}
+		if (lastIdx < str.length) {
+			container.appendChild(document.createTextNode(str.slice(lastIdx)));
+		}
+		if (opts && opts.actionText && (opts.actionHref || typeof opts.onAction === 'function')) {
+			container.appendChild(document.createTextNode(' '));
+			var actA = document.createElement('a');
+			actA.className = 'pw-toast-link';
+			actA.href = opts.actionHref || 'javascript:void(0)';
+			actA.textContent = opts.actionText;
+			actA.addEventListener('click', function (ev) {
+				ev.stopPropagation();
+				if (typeof opts.onAction === 'function') {
+					ev.preventDefault();
+					opts.onAction();
+				}
+			});
+			container.appendChild(actA);
+		} else if (!hasAutoLink && opts && opts.autoLogOnErr) {
+			container.appendChild(document.createTextNode(' · '));
+			var logA = document.createElement('a');
+			logA.className = 'pw-toast-link';
+			logA.href = baseSvc + '/log?type=main';
+			logA.textContent = '查看日志 →';
+			logA.addEventListener('click', function (ev) { ev.stopPropagation(); });
+			container.appendChild(logA);
+		}
+	}
+
+	window.pwToast = function (msg, type, durationMs, opts) {
 		if (!msg || !document.body) return;
 		if (!toastStack) {
 			toastStack = document.createElement('div');
@@ -250,7 +342,7 @@
 		icSpan.textContent = icon;
 		var txtSpan = document.createElement('span');
 		txtSpan.style.flex = '1';
-		txtSpan.textContent = String(msg);
+		buildSmartToastContent(txtSpan, msg, opts);
 		item.appendChild(icSpan);
 		item.appendChild(txtSpan);
 		toastStack.appendChild(item);
@@ -259,10 +351,26 @@
 		var close = function () {
 			if (removed) return;
 			removed = true;
+			if (timerId) clearTimeout(timerId);
 			if (item.parentNode) item.parentNode.removeChild(item);
 		};
 		item.onclick = close;
-		setTimeout(close, durationMs || (kind === 'err' ? 4800 : 3000));
+		var remaining = durationMs || (kind === 'err' ? 5200 : (kind === 'warn' ? 3800 : 3000));
+		var startedAt = Date.now();
+		var timerId = setTimeout(close, remaining);
+		item.addEventListener('mouseenter', function () {
+			if (removed) return;
+			if (timerId) {
+				clearTimeout(timerId);
+				timerId = null;
+			}
+			remaining = Math.max(1400, remaining - (Date.now() - startedAt));
+		});
+		item.addEventListener('mouseleave', function () {
+			if (removed || timerId) return;
+			startedAt = Date.now();
+			timerId = setTimeout(close, remaining);
+		});
 	};
 
 	window.pwConfirmInline = function (btn, confirmLabel, onConfirm) {
@@ -466,9 +574,88 @@
 		});
 	};
 
+	// Unicode-codepoint-safe middle ellipsis: preserves flag/region prefix & trailing sequence numbers (01, 02, IEPL-03)
+	window.pwMidEllipsis = function (str, maxLen, headLen, tailLen) {
+		var s = String(str == null ? '' : str).trim();
+		if (!s) return '';
+		var cps = Array.from(s);
+		var limit = Number(maxLen) || 26;
+		if (cps.length <= limit) return s;
+		var h = Number(headLen) || Math.max(10, Math.floor(limit * 0.58));
+		var t = Number(tailLen) || Math.max(6, limit - h - 1);
+		if (h + t + 1 >= cps.length) return s;
+		return cps.slice(0, h).join('') + ' … ' + cps.slice(cps.length - t).join('');
+	};
+
+	window.pwFmtRelAge = function (tsSec, nowSec) {
+		var ts = Number(tsSec) || 0;
+		if (ts <= 0) return '';
+		var now = (Number(nowSec) > 0) ? Number(nowSec) : Math.floor(Date.now() / 1000);
+		var diff = Math.max(0, now - ts);
+		if (diff < 60) return '1m';
+		var m = Math.floor(diff / 60);
+		if (m < 60) return m + 'm';
+		var h = Math.floor(m / 60);
+		if (h < 48) return h + 'h';
+		return Math.floor(h / 24) + 'd';
+	};
+
+	// ReasonButton delegate: elements with data-pw-reason explain how to unlock disabled actions on click/tap
+	document.addEventListener('click', function (ev) {
+		var t = ev.target && ev.target.closest ? ev.target.closest('[data-pw-reason]') : null;
+		if (!t) return;
+		var reason = t.getAttribute('data-pw-reason') || '';
+		if (reason && (t.getAttribute('aria-disabled') === 'true' || t.classList.contains('is-reason-off'))) {
+			ev.preventDefault();
+			ev.stopPropagation();
+			if (typeof window.pwToast === 'function') {
+				window.pwToast(reason, 'warn');
+			}
+		}
+	}, true);
+
+
+	function pwInitCompactFieldRows() {
+		var groups = [
+			["failover_testing_time", "failover_connect_timeout", "failover_retry_num"],
+			["update_week_mode", "update_time_mode", "update_interval_mode"]
+		];
+		groups.forEach(function (sfxList) {
+			var rows = [];
+			sfxList.forEach(function (sfx) {
+				var el = document.querySelector('[name$=".' + sfx + '"]');
+				var r = el && el.closest ? el.closest('.cbi-value') : null;
+				if (r && rows.indexOf(r) === -1) rows.push(r);
+			});
+			if (rows.length < 2) return;
+			var parent = rows[0].parentNode;
+			if (!parent || (parent.classList && parent.classList.contains('pw-cbi-inline-trio'))) return;
+			for (var i = 1; i < rows.length; i++) {
+				if (rows[i].parentNode !== parent) return;
+			}
+			var wrap = document.createElement('div');
+			wrap.className = 'pw-cbi-inline-trio';
+			parent.insertBefore(wrap, rows[0]);
+			rows.forEach(function (r) { wrap.appendChild(r); });
+			var syncWrapVis = function () {
+				var anyVis = rows.some(function (r) {
+					return r.style.display !== 'none' && !r.hasAttribute('hidden');
+				});
+				wrap.style.display = anyVis ? '' : 'none';
+			};
+			syncWrapVis();
+			if (window.MutationObserver) {
+				var mo = new MutationObserver(syncWrapVis);
+				rows.forEach(function (r) { mo.observe(r, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] }); });
+			}
+		});
+	}
+
 	if (document.readyState === 'loading') {
+		document.addEventListener('DOMContentLoaded', function() { setTimeout(pwInitCompactFieldRows, 40); });
 		document.addEventListener('DOMContentLoaded', boot);
 	} else {
 		boot();
+		setTimeout(pwInitCompactFieldRows, 40);
 	}
 })();

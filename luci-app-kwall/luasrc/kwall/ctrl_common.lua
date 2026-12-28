@@ -14,7 +14,7 @@ local i18n = require "luci.i18n"
 local jsonc = require "luci.jsonc"
 local jsonStringify = jsonc.stringify
 local jsonParse = jsonc.parse
-local luci = luci or { sys = require("luci.sys"), jsonc = jsonc, http = http, util = util, i18n = i18n }
+local luci = luci or {}; luci.sys = luci.sys or require("luci.sys")
 local nixio = nixio or require("nixio")
 
 local M = {}
@@ -57,6 +57,94 @@ local function read_tail_text(filepath, max_bytes)
 	return txt
 end
 
+local NEIGHBOR_NFT_MAP = {
+	openclash = "OpenClash",
+	clashoo = "Clashoo",
+	nikki = "Nikki",
+	mihomo = "Nikki (Mihomo)",
+	homeproxy = "HomeProxy",
+	momo = "Momo",
+	passwall = "PassWall",
+	passwall2 = "PassWall 2",
+	shadowsocksr = "SSR-Plus",
+	v2raya = "v2rayA",
+	dae = "dae",
+}
+
+local function is_netdev_up(ifname)
+	local fl = api.trim(fs.readfile("/sys/class/net/" .. ifname .. "/flags") or "")
+	local n = tonumber(fl)
+	return (n ~= nil) and (n % 2 == 1)
+end
+
+local function detect_neighbor_proxy_conflict(force_refresh)
+	local cache_f = api.TMP_PATH .. "/.neighbor_conflict.json"
+	local now_ts = os.time()
+	if not force_refresh and fs.access(cache_f) then
+		local mt = fs.stat(cache_f, "mtime") or 0
+		if mt > 0 and (now_ts - mt) >= 0 and (now_ts - mt) < 15 then
+			local cached = jsonParse(fs.readfile(cache_f) or "")
+			if type(cached) == "table" then
+				return cached.conflict
+			end
+		end
+	end
+
+	local found, seen = {}, {}
+	local function add_hit(label)
+		if label and not seen[label] then
+			seen[label] = true
+			found[#found + 1] = label
+		end
+	end
+
+	local nft_out = luci.sys.exec("nft list tables 2>/dev/null") or ""
+	for line in nft_out:gmatch("[^\r\n]+") do
+		local tbl = line:match("^table%s+%S+%s+(%S+)")
+		if tbl then
+			local tlow = tbl:lower()
+			if tlow ~= appname and NEIGHBOR_NFT_MAP[tlow] then
+				add_hit(NEIGHBOR_NFT_MAP[tlow])
+			end
+		end
+	end
+
+	-- Detect TUN-only takeover modes (e.g. utun / Meta / nikki / singtun0) that may not create a dedicated nft table name
+	if is_netdev_up("utun") or is_netdev_up("Meta") then
+		if not seen["OpenClash"] and not seen["Clashoo"] then
+			local oc_on = (luci.sys.call("uci -q get openclash.config.enable 2>/dev/null | grep -q '^1$'") == 0)
+			local co_on = (luci.sys.call("uci -q get clashoo.config.enable 2>/dev/null | grep -q '^1$'") == 0)
+			if co_on and not oc_on then
+				add_hit("Clashoo")
+			elseif oc_on then
+				add_hit("OpenClash")
+			end
+		end
+	end
+	if is_netdev_up("nikki") and not seen["Nikki"] and not seen["Nikki (Mihomo)"] then
+		add_hit("Nikki")
+	end
+	if is_netdev_up("singtun0") and not seen["HomeProxy"] then
+		add_hit("HomeProxy")
+	end
+
+	local conflict = nil
+	if #found > 0 then
+		local names = table.concat(found, " / ")
+		conflict = {
+			code = "KW-CONF-CONFLICT",
+			plugin = names,
+			title = i18n.translatef("Concurrent Transparent Proxy Conflict (%s)", names),
+			advice = i18n.translatef("Detected active firewall/TUN hijacking from %s running alongside KWall. Dual transparent proxies cause routing loops, DNS pollution, and connection drops — please stop the other plugin.", names),
+		}
+	end
+	pcall(function()
+		fs.mkdirr(api.TMP_PATH)
+		fs.writefile(cache_f, jsonStringify({ ts = now_ts, conflict = conflict }))
+	end)
+	return conflict
+end
+
 local function detect_runtime_fault()
 	if uci_get("@global[0]", "enabled") ~= "1" then
 		return nil
@@ -67,6 +155,14 @@ local function detect_runtime_fault()
 	end
 	if luci.sys.call("busybox pgrep -af '%s/bin/' 2>/dev/null | grep 'default' | grep -q 'global'" % api.TMP_PATH) == 0 then
 		return nil
+	end
+
+	if fs.access(api.TMP_PATH .. "/core_emergency_fallback") then
+		return {
+			code = "KW-SAFE-001",
+			title = i18n.translate("Core Crashed Repeatedly · Emergency Direct Network Restored"),
+			advice = i18n.translate("KWall automatically bypassed DNS and firewall hijacking after 10 consecutive core crashes so LAN internet stays online. Check logs and click 'Restart Service' to resume proxy."),
+		}
 	end
 
 	local g_node = uci_get("@global[0]", "node") or ""
@@ -99,6 +195,10 @@ local function detect_runtime_fault()
 
 	local raw_log_blob = read_tail_text("/tmp/etc/kwall/acl/default/global.log", 6144) .. "\n" .. read_tail_text("/tmp/log/kwall.log", 6144)
 	local log_blob = raw_log_blob:lower()
+	local nb_conflict = detect_neighbor_proxy_conflict(false)
+	if nb_conflict and (log_blob:find("address already in use", 1, true) or log_blob:find("bind: address", 1, true) or log_blob:find("device or resource busy", 1, true)) then
+		return nb_conflict
+	end
 	if log_blob:find("address already in use", 1, true) or log_blob:find("bind: address", 1, true) then
 		return {
 			code = "KW-NET-001",
@@ -215,10 +315,12 @@ local function clash_api_request(method, path, body_tbl, timeout_sec)
 		return nil, 0
 	end
 	local code = tonumber(code_s) or 0
+	local parsed_body = (body and body ~= "") and jsonParse(body) or nil
 	if code >= 200 and code < 300 then
-		return (body and body ~= "" and jsonParse(body) or nil), code
+		return parsed_body, code
 	end
-	return nil, code
+	local err_msg = (type(parsed_body) == "table" and tostring(parsed_body.message or parsed_body.error or "")) or tostring(body or "")
+	return nil, code, err_msg
 end
 
 local function build_node_remark_map()
@@ -320,24 +422,234 @@ local function domain_matches_suffix(host, sfx)
 	return host == sfx or (host:sub(-(#sfx + 1)) == ("." .. sfx))
 end
 
-local function domain_in_list_file(host, filepath)
-	if not host or host == "" or not fs.access(filepath) then return false end
+local function ipv6_to_words(ip6)
+	ip6 = api.trim(tostring(ip6 or "")):lower()
+	if ip6 == "" or not ip6:find(":", 1, true) then return nil end
+	local v4_tail = ip6:match(":(%d+%.%d+%.%d+%.%d+)$")
+	if v4_tail then
+		local u32 = ipv4_to_u32(v4_tail)
+		if not u32 then return nil end
+		local hi = math.floor(u32 / 65536)
+		local lo = u32 % 65536
+		ip6 = ip6:gsub(":%d+%.%d+%.%d+%.%d+$", string.format(":%x:%x", hi, lo))
+	end
+	local left, right = ip6:match("^(.-)::(.-)$")
+	local words = {}
+	if left ~= nil then
+		if ip6:sub(1, -1):gsub("::", "", 1):find("::", 1, true) then return nil end
+		local lw, rw = {}, {}
+		for w in left:gmatch("[^:]+") do
+			local n = tonumber(w, 16)
+			if not n or #w > 4 then return nil end
+			lw[#lw + 1] = n
+		end
+		for w in right:gmatch("[^:]+") do
+			local n = tonumber(w, 16)
+			if not n or #w > 4 then return nil end
+			rw[#rw + 1] = n
+		end
+		local zeros = 8 - (#lw + #rw)
+		if zeros < 1 then return nil end
+		for _, v in ipairs(lw) do words[#words + 1] = v end
+		for _ = 1, zeros do words[#words + 1] = 0 end
+		for _, v in ipairs(rw) do words[#words + 1] = v end
+	else
+		for w in ip6:gmatch("[^:]+") do
+			local n = tonumber(w, 16)
+			if not n or #w > 4 then return nil end
+			words[#words + 1] = n
+		end
+	end
+	return (#words == 8) and words or nil
+end
+
+local function ipv6_in_cidr(ip_words, cidr_str)
+	if not ip_words or not cidr_str then return false end
+	local net_ip, pfx = tostring(cidr_str):match("^([^/]+)/(%d+)$")
+	local bits = 128
+	if net_ip then
+		bits = tonumber(pfx)
+		if not bits or bits < 0 or bits > 128 then return false end
+	else
+		net_ip = tostring(cidr_str)
+	end
+	local net_words = ipv6_to_words(net_ip)
+	if not net_words then return false end
+	local full = math.floor(bits / 16)
+	for i = 1, full do
+		if ip_words[i] ~= net_words[i] then return false end
+	end
+	local rem = bits % 16
+	if rem > 0 then
+		local div = 2 ^ (16 - rem)
+		if math.floor(ip_words[full + 1] / div) ~= math.floor(net_words[full + 1] / div) then
+			return false
+		end
+	end
+	return true
+end
+
+local function ip_matches_cidr_list(ip_str, cidr_list)
+	if not ip_str or ip_str == "" or not cidr_list or #cidr_list == 0 then return nil end
+	local u32 = ipv4_to_u32(ip_str)
+	local w6 = (not u32) and ipv6_to_words(ip_str) or nil
+	if not u32 and not w6 then return nil end
+	for _, c in ipairs(cidr_list) do
+		if u32 and not c:find(":", 1, true) then
+			if ipv4_in_cidr(u32, c) then return c end
+		elseif w6 and c:find(":", 1, true) then
+			if ipv6_in_cidr(w6, c) then return c end
+		end
+	end
+	return nil
+end
+
+local function domain_matches_token_list(host, tok_list, cache_basename)
+	if not host or host == "" or not tok_list or #tok_list == 0 then return nil end
 	local hlow = host:lower()
-	for raw in io.lines(filepath) do
-		local line = api.trim((raw or ""):gsub("#.*$", "")):lower()
-		if line ~= "" and not line:find("^geosite") then
-			if line:find("^full:") then
-				if hlow == api.trim(line:sub(6)) then return true end
+	local geosite_tags = {}
+	for _, raw in ipairs(tok_list) do
+		local raw_t = api.trim(tostring(raw or ""))
+		if raw_t ~= "" then
+			if raw_t:find("^regexp:") then
+				local re_pat = api.trim(raw_t:sub(8))
+				local ok, m = pcall(function() return hlow:find(re_pat) ~= nil end)
+				if ok and m then return raw_t end
 			else
-				line = line:gsub("^domain:", "")
-				local std = api.get_std_domain(line)
-				if std ~= "" and domain_matches_suffix(hlow, std) then
-					return true
+				local line = raw_t:lower()
+				if line:find("^geosite[/:]") then
+					geosite_tags[#geosite_tags + 1] = "geosite/" .. api.trim(line:sub(9))
+				elseif line:find("^full:") then
+					if hlow == api.trim(line:sub(6)) then return raw_t end
+				elseif line:find("^keyword:") then
+					local kw = api.trim(line:sub(9))
+					if kw ~= "" and hlow:find(kw, 1, true) then return raw_t end
+				else
+					local std = api.get_std_domain(line:gsub("^domain:", ""):gsub("^%*%.", ""))
+					if std ~= "" and domain_matches_suffix(hlow, std) then
+						return std
+					end
 				end
 			end
 		end
 	end
-	return false
+	if #geosite_tags > 0 then
+		for _, rs in ipairs(geosite_tags) do
+			local hints = BUILTIN_GEOSITE_HINTS[rs]
+			if hints then
+				for _, sfx in ipairs(hints) do
+					if domain_matches_suffix(hlow, sfx) then return rs end
+				end
+			end
+			if rs == "geosite/cn" or rs == "geosite/geolocation-cn" then
+				if hlow:match("%.cn$") then return rs end
+			end
+		end
+		if cache_basename then
+			local compiled_f = api.CACHE_PATH .. "/user_rules/" .. cache_basename
+			if fs.access(compiled_f) then
+				for line in io.lines(compiled_f) do
+					local std = api.trim(line or ""):lower()
+					if std ~= "" and domain_matches_suffix(hlow, std) then
+						return geosite_tags[1]
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function domain_in_list_file(host, filepath)
+	if not host or host == "" or not fs.access(filepath) then return false end
+	local toks = {}
+	for raw in io.lines(filepath) do
+		local line = api.trim((raw or ""):gsub("#.*$", ""))
+		if line ~= "" then toks[#toks + 1] = line end
+	end
+	local bname = filepath:match("/etc/[^/]+/rules/([^/]+)$")
+	return domain_matches_token_list(host, toks, bname) ~= nil
+end
+
+local function match_custom_rule_lists(clean_target, is_ip_target, resolved_ips, opts)
+	opts = opts or {}
+	local ok_su, simple_util = pcall(require, "luci.kwall.util_simple_shunt")
+	if not ok_su or not simple_util or not simple_util.load_custom_rule_lists then
+		return nil
+	end
+	local is_rh = (opts.is_returnhome ~= nil) and opts.is_returnhome or api.is_returnhome_mode()
+	local use_blk = (opts.use_block ~= false)
+	local use_dir = (opts.use_direct ~= false)
+	local use_prx = (opts.use_proxy ~= false)
+	local phase = opts.phase or "all"
+	local crl = simple_util.load_custom_rule_lists(is_rh)
+
+	local ip_cands = {}
+	if is_ip_target and clean_target and clean_target ~= "" then
+		ip_cands[1] = clean_target
+	elseif type(resolved_ips) == "table" then
+		for _, rip in ipairs(resolved_ips) do
+			if rip and rip ~= "" and not rip:find("^198%.18%.") and not rip:find("^198%.19%.") then
+				ip_cands[#ip_cands + 1] = rip
+			end
+		end
+	end
+
+	local function check_ips(cidr_list)
+		for _, cand in ipairs(ip_cands) do
+			local hit = ip_matches_cidr_list(cand, cidr_list)
+			if hit then return hit end
+		end
+		return nil
+	end
+
+	if phase == "block" or phase == "pre_shunt" or phase == "all" then
+		if use_blk and crl.has_block then
+			if not is_ip_target then
+				local dh = domain_matches_token_list(clean_target, crl.block_domains, "block_host")
+				if dh then return { rule = "block_host", detail = dh, verdict = "block" } end
+			end
+			local ih = check_ips(crl.block_ips)
+			if ih then return { rule = "block_ip", detail = ih, verdict = "block" } end
+		end
+		if phase == "block" then return nil end
+	end
+
+	if phase == "pre_shunt" or phase == "all" then
+		if use_prx and use_dir and crl.has_promoted_proxy and not is_ip_target then
+			local ph = domain_matches_token_list(clean_target, crl.promoted_proxy_domains, nil)
+			if ph then return { rule = "proxy_host", detail = ph, verdict = "proxy" } end
+		end
+		if use_dir and crl.has_direct then
+			if not is_ip_target then
+				local dh = domain_matches_token_list(clean_target, crl.direct_domains, "direct_host")
+				if dh then return { rule = "direct_host", detail = dh, verdict = "direct" } end
+			end
+			local ih = check_ips(crl.direct_ips)
+			if ih then return { rule = "direct_ip", detail = ih, verdict = "direct" } end
+		end
+		if use_prx and crl.has_user_proxy then
+			if not is_ip_target then
+				local uh = domain_matches_token_list(clean_target, crl.user_proxy_domains, "proxy_host")
+				if uh then return { rule = "proxy_host", detail = uh, verdict = "proxy" } end
+			end
+			local ih = check_ips(crl.user_proxy_ips)
+			if ih then return { rule = "proxy_ip", detail = ih, verdict = "proxy" } end
+		end
+	end
+
+	if phase == "post_shunt" or phase == "all" then
+		if use_prx and crl.has_stock_proxy then
+			if not is_ip_target then
+				local sh = domain_matches_token_list(clean_target, crl.stock_proxy_domains, "proxy_host")
+				if sh then return { rule = "proxy_host", detail = sh, verdict = "proxy" } end
+			end
+			local ih = check_ips(crl.stock_proxy_ips)
+			if ih then return { rule = "proxy_ip", detail = ih, verdict = "proxy" } end
+		end
+	end
+
+	return nil
 end
 
 local function match_simple_rule_for_target(r, host, ip_u32)
@@ -411,6 +723,7 @@ M.http_write_json_ok = http_write_json_ok
 M.http_write_json_error = http_write_json_error
 M.get_node_short_remark = get_node_short_remark
 M.read_tail_text = read_tail_text
+M.detect_neighbor_proxy_conflict = detect_neighbor_proxy_conflict
 M.detect_runtime_fault = detect_runtime_fault
 M.probe_sub_rule_lock = probe_sub_rule_lock
 M.ensure_normal_dns_mode = ensure_normal_dns_mode
@@ -424,6 +737,7 @@ M.is_ip_in_chnroute = is_ip_in_chnroute
 M.BUILTIN_GEOSITE_HINTS = BUILTIN_GEOSITE_HINTS
 M.domain_matches_suffix = domain_matches_suffix
 M.domain_in_list_file = domain_in_list_file
+M.match_custom_rule_lists = match_custom_rule_lists
 M.match_simple_rule_for_target = match_simple_rule_for_target
 
 return M

@@ -60,9 +60,610 @@ DEFAULT_FAKEIP_FILTER_SUFFIX = {
 	"mcdn.bilivideo.cn", "cm.bilibili.com",
 }
 
-function collect_fakeip_filter_domains()
-	local exact, suffix, keyword = {}, {}, {}
-	local seen_e, seen_s, seen_k = {}, {}, {}
+local STOCK_RULES_DIR = "/usr/share/kwall/rules"
+
+local function canon_domain_rule_token(raw_line)
+	local s = api.trim(tostring(raw_line or ""):gsub("#.*$", ""))
+	if s == "" then return "" end
+	if s:find("^regexp:") then
+		local r = api.trim(s:sub(8))
+		return (r ~= "") and ("regexp:" .. r) or ""
+	end
+	s = api.sanitize_domain_entry(s):lower()
+	if s == "" or s:sub(1, 1) == "#" then return "" end
+	if s:find("^domain:") then
+		s = api.trim(s:sub(8)):gsub("^%.+", "")
+	end
+	return s
+end
+
+local function canon_ip_rule_token(raw_line)
+	local s = api.trim(tostring(raw_line or ""):gsub("#.*$", ""))
+	if s == "" then return nil, nil end
+	local ip, mask = s:match("^([^/]+)/(%d+)$")
+	if ip and mask then
+		local m = tonumber(mask)
+		if datatypes.ip4addr(ip) and m and m >= 0 and m <= 32 then
+			local key = (m == 32) and ip:lower() or (ip:lower() .. "/" .. tostring(m))
+			return s, key
+		elseif datatypes.ip6addr(ip) and m and m >= 0 and m <= 128 then
+			local key = (m == 128) and ip:lower() or (ip:lower() .. "/" .. tostring(m))
+			return s, key
+		end
+		return nil, nil
+	elseif datatypes.ip4addr(s) then
+		return s .. "/32", s:lower()
+	elseif datatypes.ip6addr(s) then
+		return s .. "/128", s:lower()
+	end
+	return nil, nil
+end
+
+-- In-program built-in custom rule baseline (kept separate from /etc/kwall/rules/* edit boxes so edit boxes hold ONLY user custom entries)
+BUILTIN_CUSTOM_RULES = {
+	direct_host = {
+		{
+			group = "KWall Probes, NTP & Domestic Rule Feeds",
+			items = {
+				"connect.rom.miui.com", "connectivitycheck.platform.hicloud.com", "ipw.cn", "ispip.clang.cn",
+				"speedtest.cn", "ntp.ntsc.ac.cn", "cn.ntp.org.cn", "ntp.aliyun.com",
+				"ntp.tencent.com",
+			},
+		},
+		{
+			group = "Apple & Microsoft Captive / Domestic Update CDNs",
+			items = {
+				"captive.apple.com", "mesu.apple.com", "swcdn.apple.com", "swdist.apple.com",
+				"windowsupdate.microsoft.com", "windowsupdate.com", "delivery.mp.microsoft.com",
+			},
+		},
+		{
+			group = "Domestic Live & Game Download CDNs",
+			items = {
+				"douyucdn.cn", "douyucdn2.cn", "steamcontent.com", "steamchina.com",
+				"steamserver.net", "xboxlive.cn", "dl.steam.clngaa.com", "dl.steam.ksyna.com",
+				"st.dl.bscstorage.net", "st.dl.eccdnx.com", "st.dl.pinyuncloud.com", "cdn.mileweb.cs.steampowered.com.8686c.com",
+				"epicgames-download1-1251447533.file.myqcloud.com",
+			},
+		},
+		{
+			group = "Domestic DoH / DoT & GitHub Mirrors",
+			items = {
+				"dns.alidns.com", "doh.pub", "dot.pub", "doh.360.cn",
+				"dot.360.cn", "gh-proxy.org", "gh-proxy.com", "ghfast.top",
+			},
+		},
+	},
+	direct_ip = {
+		{
+			group = "Domestic Public DNS & NTP Servers",
+			items = {
+				"223.5.5.5", "223.6.6.6", "119.29.29.29", "119.28.28.28",
+				"1.12.12.12", "120.53.53.53", "114.114.114.114", "114.114.115.115",
+				"180.184.1.1", "180.184.2.2", "180.76.76.76", "101.226.4.6",
+				"218.30.118.6", "203.107.6.88", "2400:3200::1", "2400:3200:baba::1",
+				"2402:4e00::",
+			},
+		},
+	},
+	proxy_host = {
+		{
+			group = "KWall Program Probes, Exit-IP & Overseas DoH",
+			items = {
+				"ip-api.com", "ipwho.is", "ipinfo.io", "ip.sb",
+				"ipapi.co", "ifconfig.me", "ifconfig.co", "icanhazip.com",
+				"ident.me", "ping0.cc", "ip.skk.moe", "dnsleaktest.com",
+				"dnsleak.com", "ipleak.net", "browserleaks.com", "browserleaks.org",
+				"whoer.net", "whrq.net", "cloudflare-dns.com", "one.one.one.one",
+				"dns.google", "quad9.net", "adguard-dns.com", "opendns.com",
+				"cloudflareclient.com", "cp.cloudflare.com", "cp4.cloudflare.com", "challenges.cloudflare.com",
+				"apple-relay.apple.com", "apple-relay.cloudflare.com", "apple-relay.fastly-edge.com",
+			},
+		},
+		{
+			group = "GitHub, Rule-Set CDNs & Package Registries",
+			items = {
+				"github.com", "githubusercontent.com", "githubassets.com", "github.io",
+				"jsdelivr.net", "ghcr.io", "docker.io", "docker.com",
+				"dockerstatic.com", "quay.io", "k8s.io", "gcr.io",
+			},
+		},
+		{
+			group = "Google, GMS & Search Services",
+			items = {
+				"google.com", "google.com.hk", "google.com.tw", "googleapis.com",
+				"googleapis.cn", "googleusercontent.com", "gstatic.com", "1e100.net",
+				"gvt1.com", "gvt2.com", "xn--ngstr-lra8j.com", "bing.com",
+				"gemini.google", "notebooklm.google", "deepmind.google", "labs.google",
+				"ai.google.dev",
+			},
+		},
+		{
+			group = "AI & Developer Platforms",
+			items = {
+				"openai.com", "chatgpt.com", "sora.com", "oaistatic.com",
+				"oaiusercontent.com", "featuregates.org", "statsigapi.net", "anthropic.com",
+				"claude.ai", "claudeusercontent.com", "grok.com", "x.ai",
+				"perplexity.ai", "pplx.ai", "poe.com", "groq.com",
+				"mistral.ai", "cohere.com", "fireworks.ai", "cursor.com",
+				"cursor.sh", "windsurf.com", "codeium.com", "githubcopilot.com",
+				"copilot.microsoft.com", "v0.dev", "bolt.new", "openrouter.ai",
+				"together.ai", "replicate.com", "huggingface.co", "hf.co",
+				"civitai.com", "midjourney.com",
+			},
+		},
+		{
+			group = "Overseas Streaming & Messaging CDNs",
+			items = {
+				"nflxvideo.net", "nflxso.net", "nflxext.com", "nflximg.net",
+				"disneyplus.com", "bamgrid.com", "dssott.com", "scdn.co",
+				"spotifycdn.com", "byteoversea.com", "ibytedtos.com", "ibyteimg.com",
+				"muscdn.com", "tiktokcdn.com", "tiktokv.com", "telegram.org",
+				"t.me", "tdesktop.com", "telegra.ph", "cdn-telegram.org",
+				"telegram-cdn.org", "stel.com", "discord.com", "discordapp.com",
+				"discordapp.net", "discord.gg", "discord.media",
+			},
+		},
+	},
+	proxy_ip = {
+		{
+			group = "Telegram Official MTProto DC Subnets",
+			items = {
+				"149.154.160.0/20", "95.161.64.0/20", "91.108.0.0/22", "91.108.4.0/22",
+				"91.108.8.0/22", "91.108.12.0/22", "91.108.16.0/22", "91.108.20.0/22",
+				"91.108.56.0/22", "91.105.192.0/23", "185.76.151.0/24", "109.239.140.0/24",
+				"67.198.55.0/24", "2001:67c:4e8::/48", "2001:b28:f23c::/47", "2001:b28:f23f::/48",
+				"2001:b28:f242::/48", "2a0a:f280::/32",
+			},
+		},
+		{
+			group = "Overseas Public DNS / DoH Bootstrap IPs",
+			items = {
+				"1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2",
+				"8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
+				"208.67.222.222", "208.67.220.220", "146.112.41.2", "94.140.14.14",
+				"94.140.15.15", "94.140.14.140", "94.140.14.141", "2606:4700:4700::1111",
+				"2606:4700:4700::1001", "2606:4700:4700::1112", "2606:4700:4700::1002", "2001:4860:4860::8888",
+				"2001:4860:4860::8844", "2620:fe::fe", "2620:fe::9",
+			},
+		},
+	},
+}
+
+local LEGACY_STOCK_COMMENTS = {
+	["# Apple & Microsoft Captive / Domestic Update CDNs (avoid root domain direct override)"] = true,
+	["# Apple & Microsoft Captive / Domestic Update CDNs"] = true,
+	["# KWall Probes, NTP & Domestic Rule Feeds"] = true,
+	["# Domestic Live & Media CDNs"] = true,
+	["# Domestic Live & Game Download CDNs"] = true,
+	["# Steam & Epic Domestic Download CDNs"] = true,
+	["# Domestic DoT / DoH"] = true,
+	["# Domestic DoH / DoT & GitHub Mirrors"] = true,
+	["# Domestic Public DNS & NTP Servers"] = true,
+	["# GitHub Mirrors"] = true,
+	["# KWall Program Probes, Exit-IP & Overseas DoH"] = true,
+	["# Core Relay, Package & Container Registries"] = true,
+	["# GitHub, Rule-Set CDNs & Package Registries"] = true,
+	["# Google & .google Services"] = true,
+	["# Google, GMS & Search Services"] = true,
+	["# AI & Developer Services (Region-Restricted / Static Assets Missing from GFWList)"] = true,
+	["# AI & Developer Platforms"] = true,
+	["# Streaming & Social Media CDNs"] = true,
+	["# Overseas Streaming & Messaging CDNs"] = true,
+	["# DNS & IP Leak Test"] = true,
+	["# Telegram Official IPv4 & IPv6 DC Ranges (Pure-IP MTProto)"] = true,
+	["# Telegram Official MTProto DC Subnets"] = true,
+	["# Overseas Public DNS / DoH Bootstrap IPs"] = true,
+}
+
+local LEGACY_RETIRED_TOKENS = {
+	direct_host = {
+		["download.delivery.mp.microsoft.com"] = true,
+	},
+	proxy_host = {
+		["engage.cloudflareclient.com"] = true,
+		["registry-1.docker.io"] = true,
+		["registry.k8s.io"] = true,
+	},
+	proxy_ip = {
+		["2606:4700:4700::1101"] = true,
+	},
+}
+
+local LEGACY_TEMPLATE_MIN_MATCH = {
+	direct_host = 18,
+	direct_ip = 7,
+	proxy_host = 40,
+	proxy_ip = 22,
+}
+
+local function get_builtin_rule_list_and_set(basename, is_ip)
+	local list, set = {}, {}
+	for _, grp in ipairs(BUILTIN_CUSTOM_RULES[basename] or {}) do
+		for _, raw in ipairs(grp.items or {}) do
+			if is_ip then
+				local cidr, key = canon_ip_rule_token(raw)
+				if cidr and key and not set[key] then
+					set[key] = true
+					list[#list + 1] = cidr
+				end
+			else
+				local tok = canon_domain_rule_token(raw)
+				if tok ~= "" and not set[tok] then
+					set[tok] = true
+					list[#list + 1] = tok
+				end
+			end
+		end
+	end
+	return list, set
+end
+
+function strip_builtin_custom_rule_lines(basename, raw_text)
+	if not raw_text or raw_text == "" then return "" end
+	local is_ip = (basename:sub(-3) == "_ip")
+	local blist, bset = get_builtin_rule_list_and_set(basename, is_ip)
+	if #blist == 0 then return raw_text end
+	local retired = LEGACY_RETIRED_TOKENS[basename] or {}
+
+	local has_legacy_hdr = false
+	local matched_stock = {}
+	local matched_cnt = 0
+	local lines = {}
+	for line in tostring(raw_text):gsub("\r\n", "\n"):gmatch("[^\n]+") do
+		lines[#lines + 1] = line
+		local trimmed = api.trim(line)
+		if trimmed ~= "" then
+			if trimmed:sub(1, 1) == "#" then
+				if LEGACY_STOCK_COMMENTS[trimmed] then has_legacy_hdr = true end
+			elseif is_ip then
+				local _, key = canon_ip_rule_token(trimmed)
+				if key and (bset[key] or retired[key]) and not matched_stock[key] then
+					matched_stock[key] = true
+					matched_cnt = matched_cnt + 1
+				end
+			else
+				local tok = canon_domain_rule_token(trimmed)
+				if tok ~= "" and (bset[tok] or retired[tok]) and not matched_stock[tok] then
+					matched_stock[tok] = true
+					matched_cnt = matched_cnt + 1
+				end
+			end
+		end
+	end
+	local threshold = LEGACY_TEMPLATE_MIN_MATCH[basename] or math.max(5, math.floor(#blist * 0.8))
+	if not has_legacy_hdr and matched_cnt < threshold then
+		return raw_text
+	end
+
+	local kept = {}
+	for _, line in ipairs(lines) do
+		local trimmed = api.trim(line)
+		if trimmed ~= "" then
+			if trimmed:sub(1, 1) == "#" then
+				if not LEGACY_STOCK_COMMENTS[trimmed] then
+					kept[#kept + 1] = line
+				end
+			elseif is_ip then
+				local _, key = canon_ip_rule_token(trimmed)
+				if not (key and (bset[key] or retired[key])) then
+					kept[#kept + 1] = line
+				end
+			else
+				local tok = canon_domain_rule_token(trimmed)
+				if not (tok ~= "" and (bset[tok] or retired[tok])) then
+					kept[#kept + 1] = line
+				end
+			end
+		end
+	end
+	if #kept == 0 then return "" end
+	return table.concat(kept, "\n") .. "\n"
+end
+
+function ensure_user_rule_files_migrated(force)
+	local udir = string.format("/etc/%s/rules", api.c_config)
+	local marker = udir .. "/.builtin_migrated"
+	if not force and api.fs.access(marker) then
+		return false
+	end
+	api.fs.mkdirr(udir)
+	for _, fn in ipairs({ "direct_host", "direct_ip", "proxy_host", "proxy_ip", "block_host", "block_ip" }) do
+		local fp = udir .. "/" .. fn
+		if api.fs.access(fp) then
+			local orig = api.fs.readfile(fp) or ""
+			local cleaned = strip_builtin_custom_rule_lines(fn, orig)
+			if cleaned ~= orig then
+				api.fs.writefile(fp, cleaned)
+			end
+		else
+			api.fs.writefile(fp, "")
+		end
+	end
+	api.fs.writefile(marker, "1\n")
+	return true
+end
+
+local function extract_plain_host_from_tok(tok)
+	if not tok or tok == "" then return nil, false end
+	if tok:find("^geosite:") or tok:find("^keyword:") or tok:find("^regexp:") or tok:find("^rule%-set:") or tok:find("^rs:") then
+		return nil, false
+	end
+	if tok:find("^full:") then
+		local h = api.trim(tok:sub(6))
+		return (h ~= "" and h or nil), true
+	end
+	return tok, false
+end
+
+local function is_strict_child_of_suffix_set(host, suffix_set)
+	if not host or host == "" or not suffix_set then return nil end
+	local dot = host:find(".", 1, true)
+	while dot do
+		local parent = host:sub(dot + 1)
+		if parent ~= "" and suffix_set[parent] then
+			return parent
+		end
+		dot = host:find(".", dot + 1, true)
+	end
+	return nil
+end
+
+function load_custom_rule_lists(is_returnhome)
+	if is_returnhome == nil then
+		is_returnhome = api.is_returnhome_mode()
+	end
+	ensure_user_rule_files_migrated(false)
+	local udir = string.format("/etc/%s/rules", api.c_config)
+	local builtin_dh = get_builtin_rule_list_and_set("direct_host", false)
+	local builtin_di = get_builtin_rule_list_and_set("direct_ip", true)
+	local builtin_ph = get_builtin_rule_list_and_set("proxy_host", false)
+	local builtin_pi = get_builtin_rule_list_and_set("proxy_ip", true)
+
+	local function read_user_dom_list(fn)
+		local list, seen, suffix_set = {}, {}, {}
+		local fp = udir .. "/" .. fn
+		if api.fs.access(fp) then
+			for line in (api.fs.readfile(fp) or ""):gmatch("[^\r\n]+") do
+				local tok = canon_domain_rule_token(line)
+				if tok ~= "" and not seen[tok] then
+					seen[tok] = true
+					list[#list + 1] = tok
+					local h, is_full = extract_plain_host_from_tok(tok)
+					if h and not is_full then
+						suffix_set[h] = true
+					end
+				end
+			end
+		end
+		return list, seen, suffix_set
+	end
+
+	local function read_user_ip_list(fn)
+		local list, seen = {}, {}
+		local fp = udir .. "/" .. fn
+		if api.fs.access(fp) then
+			for line in (api.fs.readfile(fp) or ""):gmatch("[^\r\n]+") do
+				local cidr, key = canon_ip_rule_token(line)
+				if cidr and key and not seen[key] then
+					seen[key] = true
+					list[#list + 1] = cidr
+				end
+			end
+		end
+		return list, seen
+	end
+
+	-- 1) User Block (highest priority)
+	local block_doms, block_dom_seen, block_sfx = read_user_dom_list("block_host")
+	local block_ips, block_ip_seen = read_user_ip_list("block_ip")
+
+	local function is_dom_blocked(tok, h)
+		return block_dom_seen[tok] or (h and (block_sfx[h] or is_strict_child_of_suffix_set(h, block_sfx) ~= nil)) or false
+	end
+
+	-- 2) User Direct & User Proxy raw read
+	local raw_u_direct_doms = read_user_dom_list("direct_host")
+	local raw_u_direct_ips = read_user_ip_list("direct_ip")
+	local raw_u_proxy_doms, raw_u_proxy_seen = read_user_dom_list("proxy_host")
+	local raw_u_proxy_ips, raw_u_proxy_ip_seen = read_user_ip_list("proxy_ip")
+
+	local direct_doms, direct_dom_seen, direct_sfx = {}, {}, {}
+	local user_direct_dom_seen = {}
+	for _, tok in ipairs(raw_u_direct_doms) do
+		local h, is_full = extract_plain_host_from_tok(tok)
+		if not is_dom_blocked(tok, h) then
+			direct_dom_seen[tok] = true
+			user_direct_dom_seen[tok] = true
+			direct_doms[#direct_doms + 1] = tok
+			if h and not is_full then direct_sfx[h] = true end
+		end
+	end
+
+	local direct_ips, direct_ip_seen = {}, {}
+	local user_direct_ip_seen = {}
+	for _, cidr in ipairs(raw_u_direct_ips) do
+		local _, key = canon_ip_rule_token(cidr)
+		if key and not block_ip_seen[key] then
+			direct_ip_seen[key] = true
+			user_direct_ip_seen[key] = true
+			direct_ips[#direct_ips + 1] = cidr
+		end
+	end
+
+	-- 3) Built-in Direct Baseline (active outside Return-Home mode; yields to explicit User Proxy / User Block)
+	if not is_returnhome then
+		for _, tok in ipairs(builtin_dh) do
+			local h, is_full = extract_plain_host_from_tok(tok)
+			local overridden_by_uproxy = raw_u_proxy_seen[tok] or (h and raw_u_proxy_seen["full:" .. h])
+			if not is_dom_blocked(tok, h) and not direct_dom_seen[tok] and not overridden_by_uproxy then
+				direct_dom_seen[tok] = true
+				direct_doms[#direct_doms + 1] = tok
+				if h and not is_full then direct_sfx[h] = true end
+			end
+		end
+		for _, cidr in ipairs(builtin_di) do
+			local _, key = canon_ip_rule_token(cidr)
+			if key and not block_ip_seen[key] and not direct_ip_seen[key] and not raw_u_proxy_ip_seen[key] then
+				direct_ip_seen[key] = true
+				direct_ips[#direct_ips + 1] = cidr
+			end
+		end
+	end
+
+	-- 4) User Proxy (pre-shunt; promotes strict child subdomains above Direct)
+	local promoted_proxy_doms, promoted_seen = {}, {}
+	local user_proxy_doms, user_proxy_seen = {}, {}
+	for _, tok in ipairs(raw_u_proxy_doms) do
+		local h = extract_plain_host_from_tok(tok)
+		if not is_dom_blocked(tok, h) and not user_direct_dom_seen[tok] and not direct_dom_seen[tok] then
+			if h and is_strict_child_of_suffix_set(h, direct_sfx) then
+				promoted_seen[tok] = true
+				promoted_proxy_doms[#promoted_proxy_doms + 1] = tok
+			else
+				user_proxy_seen[tok] = true
+				user_proxy_doms[#user_proxy_doms + 1] = tok
+			end
+		end
+	end
+
+	local user_proxy_ips, user_proxy_ip_seen = {}, {}
+	for _, cidr in ipairs(raw_u_proxy_ips) do
+		local _, key = canon_ip_rule_token(cidr)
+		if key and not block_ip_seen[key] and not user_direct_ip_seen[key] then
+			user_proxy_ip_seen[key] = true
+			user_proxy_ips[#user_proxy_ips + 1] = cidr
+		end
+	end
+
+	-- 5) Built-in Proxy Baseline (post-shunt fallback outside Return-Home mode; promotes specific subdomains such as apple-relay.apple.com if parent domain is in Direct)
+	local stock_proxy_doms = {}
+	local stock_proxy_ips = {}
+	if not is_returnhome then
+		for _, tok in ipairs(builtin_ph) do
+			local h = extract_plain_host_from_tok(tok)
+			if not is_dom_blocked(tok, h) and not direct_dom_seen[tok] and not promoted_seen[tok] and not user_proxy_seen[tok] then
+				if h and is_strict_child_of_suffix_set(h, direct_sfx) then
+					promoted_seen[tok] = true
+					promoted_proxy_doms[#promoted_proxy_doms + 1] = tok
+				else
+					stock_proxy_doms[#stock_proxy_doms + 1] = tok
+				end
+			end
+		end
+		for _, cidr in ipairs(builtin_pi) do
+			local _, key = canon_ip_rule_token(cidr)
+			if key and not block_ip_seen[key] and not direct_ip_seen[key] and not user_proxy_ip_seen[key] then
+				stock_proxy_ips[#stock_proxy_ips + 1] = cidr
+			end
+		end
+	end
+
+	return {
+		block_domains = block_doms,
+		block_ips = block_ips,
+		has_block = (#block_doms > 0 or #block_ips > 0),
+		promoted_proxy_domains = promoted_proxy_doms,
+		has_promoted_proxy = (#promoted_proxy_doms > 0),
+		direct_domains = direct_doms,
+		direct_ips = direct_ips,
+		has_direct = (#direct_doms > 0 or #direct_ips > 0),
+		user_proxy_domains = user_proxy_doms,
+		user_proxy_ips = user_proxy_ips,
+		has_user_proxy = (#user_proxy_doms > 0 or #user_proxy_ips > 0),
+		stock_proxy_domains = stock_proxy_doms,
+		stock_proxy_ips = stock_proxy_ips,
+		has_stock_proxy = (#stock_proxy_doms > 0 or #stock_proxy_ips > 0),
+	}
+end
+
+function inspect_custom_rule_lists_ui()
+	ensure_user_rule_files_migrated(false)
+	local udir = string.format("/etc/%s/rules", api.c_config)
+	local files = {
+		{ name = "direct_host", is_ip = false },
+		{ name = "direct_ip",   is_ip = true  },
+		{ name = "proxy_host",  is_ip = false },
+		{ name = "proxy_ip",    is_ip = true  },
+		{ name = "block_host",  is_ip = false },
+		{ name = "block_ip",    is_ip = true  },
+	}
+	local counts = {}
+	local builtin_counts = {}
+	local builtin_total = 0
+	local user_total = 0
+	local seen_by_file = {}
+
+	local function canonical_user_set(fn, is_ip)
+		local fp = udir .. "/" .. fn
+		if not api.fs.access(fp) then return {}, 0 end
+		local seen, cnt = {}, 0
+		for line in (api.fs.readfile(fp) or ""):gmatch("[^\r\n]+") do
+			if is_ip then
+				local _, key = canon_ip_rule_token(line)
+				if key and not seen[key] then
+					seen[key] = true
+					cnt = cnt + 1
+				end
+			else
+				local tok = canon_domain_rule_token(line)
+				if tok ~= "" and not seen[tok] then
+					seen[tok] = true
+					cnt = cnt + 1
+				end
+			end
+		end
+		return seen, cnt
+	end
+
+	for _, f in ipairs(files) do
+		local useen, ucnt = canonical_user_set(f.name, f.is_ip)
+		local blist = get_builtin_rule_list_and_set(f.name, f.is_ip)
+		counts[f.name] = ucnt
+		user_total = user_total + ucnt
+		builtin_counts[f.name] = #blist
+		builtin_total = builtin_total + #blist
+		seen_by_file[f.name] = useen
+	end
+
+	local dup_conflicts = {}
+	local function check_dups(hi_fn, lo_fn)
+		local hi, lo = seen_by_file[hi_fn] or {}, seen_by_file[lo_fn] or {}
+		for k in pairs(lo) do
+			if hi[k] then
+				dup_conflicts[#dup_conflicts + 1] = { item = k, winner = hi_fn, shadowed = lo_fn }
+			end
+		end
+	end
+	check_dups("block_host", "direct_host")
+	check_dups("block_host", "proxy_host")
+	check_dups("direct_host", "proxy_host")
+	check_dups("block_ip", "direct_ip")
+	check_dups("block_ip", "proxy_ip")
+	check_dups("direct_ip", "proxy_ip")
+	table.sort(dup_conflicts, function(a, b) return a.item < b.item end)
+
+	local is_rh = api.is_returnhome_mode()
+	local crl = load_custom_rule_lists(is_rh)
+	local total_active = #crl.block_domains + #crl.block_ips + #crl.promoted_proxy_domains
+		+ #crl.direct_domains + #crl.direct_ips + #crl.user_proxy_domains + #crl.user_proxy_ips
+		+ #crl.stock_proxy_domains + #crl.stock_proxy_ips
+
+	return {
+		counts = counts,
+		user_total = user_total,
+		builtin_counts = builtin_counts,
+		builtin_total = builtin_total,
+		builtin_active = (not is_rh),
+		total_active = total_active,
+		is_customized = (user_total > 0),
+		dup_conflicts = dup_conflicts,
+	}
+end
+
+function collect_fakeip_filter_domains(skip_direct_host)
+	local exact, suffix, keyword, regex = {}, {}, {}, {}
+	local seen_e, seen_s, seen_k, seen_r = {}, {}, {}, {}
 	local function add_e(d)
 		d = api.trim(tostring(d or "")):lower():gsub("^%.", "")
 		if d ~= "" and not seen_e[d] then seen_e[d] = true; exact[#exact + 1] = d end
@@ -75,35 +676,54 @@ function collect_fakeip_filter_domains()
 		d = api.trim(tostring(d or "")):lower()
 		if d ~= "" and not seen_k[d] then seen_k[d] = true; keyword[#keyword + 1] = d end
 	end
+	local function add_r(d)
+		d = api.trim(tostring(d or ""))
+		if d ~= "" and not seen_r[d] then seen_r[d] = true; regex[#regex + 1] = d end
+	end
 	for _, d in ipairs(DEFAULT_FAKEIP_FILTER_EXACT) do add_e(d) end
 	for _, d in ipairs(COMMON_NTP_DOMAINS) do add_e(d) end
 	for _, d in ipairs(DEFAULT_FAKEIP_FILTER_SUFFIX) do add_s(d) end
-	-- Automatically merge user's existing domains_excluded and direct_host so zero extra FakeIP exclusion box is needed
-	for _, fpath in ipairs({
-		string.format("/etc/%s/rules/domains_excluded", api.c_config),
-		string.format("/etc/%s/rules/direct_host", api.c_config),
-	}) do
-		if api.fs.access(fpath) then
-			local raw = api.fs.readfile(fpath) or ""
-			for line in raw:gmatch("[^\r\n]+") do
-				local s = api.trim(line:gsub("#.*$", ""))
-				if s ~= "" and not s:find("^geosite:") and not s:find("^regexp:") then
-					if s:find("^full:") then
-						add_e(s:sub(6))
-					elseif s:find("^domain:") then
-						add_s(s:sub(8))
-					elseif s:find("^keyword:") then
-						add_k(s:sub(9))
-					elseif s:find("^%*%.") then
-						add_s(s:sub(3))
-					elseif api.datatypes.hostname(s) then
-						add_s(s)
-					end
+
+	local excl_path = string.format("/etc/%s/rules/domains_excluded", api.c_config)
+	if api.fs.access(excl_path) then
+		for line in (api.fs.readfile(excl_path) or ""):gmatch("[^\r\n]+") do
+			local s = api.trim(line:gsub("#.*$", ""))
+			if s ~= "" and not s:find("^geosite[/:]") then
+				if s:find("^regexp:") then
+					add_r(s:sub(8))
+				elseif s:find("^full:") then
+					add_e(s:sub(6))
+				elseif s:find("^domain:") then
+					add_s(s:sub(8))
+				elseif s:find("^keyword:") then
+					add_k(s:sub(9))
+				elseif s:find("^%*%.") then
+					add_s(s:sub(3))
+				elseif api.datatypes.hostname(s) then
+					add_s(s)
 				end
 			end
 		end
 	end
-	return { exact = exact, suffix = suffix, keyword = keyword }
+
+	if not skip_direct_host then
+		local crl = load_custom_rule_lists(api.is_returnhome_mode())
+		for _, tok in ipairs(crl.direct_domains) do
+			if not tok:find("^geosite:") then
+				if tok:find("^regexp:") then
+					add_r(tok:sub(8))
+				elseif tok:find("^full:") then
+					add_e(tok:sub(6))
+				elseif tok:find("^keyword:") then
+					add_k(tok:sub(9))
+				elseif api.datatypes.hostname(tok) then
+					add_s(tok)
+				end
+			end
+		end
+	end
+
+	return { exact = exact, suffix = suffix, keyword = keyword, regex = regex }
 end
 
 RULESET_URL_BASES = {
@@ -325,7 +945,25 @@ function ensure_clash_ruleset_cached(raw_url, fetch_url, no_run, force_refresh)
 	api.fs.mkdirr(CLASH_RULESET_CACHE_DIR)
 	local tmp_dl = "/tmp/kwl_clash_rs_" .. digest:sub(1, 12) .. ".tmp"
 	local dl_u = (fetch_url and fetch_url ~= "") and fetch_url or clean_u
-	local rc = api.curl_auto(dl_u, tmp_dl, { "-skfL", "--connect-timeout 3", "--max-time 6" })
+	local target_existing = has_srs and srs_path or (exists and cache_path or nil)
+	local dl_args = { "-skfL", "--connect-timeout 3", "--max-time 8", "--dump-header -", "-w '\n%{http_code}'" }
+	if target_existing and api.build_conditional_curl_headers then
+		for _, ch in ipairs(api.build_conditional_curl_headers(dl_u, target_existing, false)) do
+			dl_args[#dl_args + 1] = ch
+		end
+	end
+	local rc, raw_hdr_out = api.curl_auto(dl_u, tmp_dl, dl_args)
+	local rs_http_code = (type(raw_hdr_out) == "string") and tonumber(raw_hdr_out:match("(%d%d%d)%s*$")) or nil
+	if rc == 0 and rs_http_code == 304 and target_existing then
+		api.remove(tmp_dl)
+		if api.record_etag_304_ram_hit then
+			pcall(api.record_etag_304_ram_hit, "clash_rs:" .. digest:sub(1, 10), dl_u)
+		end
+		if has_srs then
+			return srs_path, meta_cat, "binary"
+		end
+		return cache_path, meta_cat, "source"
+	end
 	local ok_conv = false
 	if rc == 0 and api.fs.access(tmp_dl) then
 		local body = api.fs.readfile(tmp_dl)
@@ -341,6 +979,9 @@ function ensure_clash_ruleset_cached(raw_url, fetch_url, no_run, force_refresh)
 				updated = os.time(),
 			}
 			api.fs.writefile(CLASH_RULESET_MANIFEST, api.jsonc.stringify(manifest))
+			if api.save_http_etag_from_headers and type(raw_hdr_out) == "string" then
+				pcall(api.save_http_etag_from_headers, dl_u, raw_hdr_out)
+			end
 			ok_conv = true
 		elseif err == "mrs_unsupported" then
 			api.log(" * 简洁分流规则源跳过：" .. clean_u .. "（不支持二进制 .mrs 格式，请改用 .srs / .json / .yaml / .list）")
@@ -606,6 +1247,85 @@ RETURNHOME_PRESETS = {
 		node = "_default",
 	},
 }
+
+
+GAMING_SPLIT_PRESETS = {
+	{
+		id = "spl_game_dl",
+		remarks = "游戏下载 CDN 直连",
+		enabled = "1",
+		rule_sets = { "geosite/category-games@cn" },
+		domains = {
+			"steamcontent.com",
+			"steamserver.net",
+			"dl.steam.clngaa.com",
+			"st.dl.eccdnx.com",
+			"st.dl.bscstorage.net",
+			"st.dl.pinyuncloud.com",
+			"cdn-ws.content.steamchina.com",
+			"cdn-qc.content.steamchina.com",
+			"cdn-ali.content.steamchina.com",
+			"steampipe.steamcontent.tnkjmec.com",
+			"alibaba.cdn.steampipe.steamcontent.com",
+			"assets1.xboxlive.cn",
+			"assets2.xboxlive.cn",
+			"dlassets.xboxlive.cn",
+			"gst.prod.dl.playstation.net",
+		},
+		ip_cidrs = {
+			"45.121.184.0/24",
+			"103.10.124.0/23",
+			"103.28.54.0/24",
+			"146.66.152.0/24",
+			"146.66.155.0/24",
+			"153.254.86.0/24",
+			"155.133.224.0/22",
+			"155.133.230.0/24",
+			"155.133.232.0/23",
+			"155.133.234.0/24",
+			"155.133.236.0/22",
+			"155.133.240.0/23",
+			"155.133.244.0/23",
+			"155.133.246.0/24",
+			"155.133.248.0/21",
+			"162.254.192.0/21",
+			"185.25.182.0/23",
+			"190.217.32.0/22",
+			"192.69.96.0/22",
+			"205.185.194.0/24",
+			"205.196.6.0/24",
+			"208.64.200.0/22",
+			"208.78.164.0/22",
+		},
+		node = "_direct",
+	},
+	{
+		id = "spl_game_proxy",
+		remarks = "游戏商店与联机",
+		enabled = "1",
+		rule_sets = {
+			"geosite/steam",
+			"geosite/epicgames",
+			"geosite/playstation",
+			"geosite/xbox",
+			"geosite/nintendo",
+			"geosite/ea",
+			"geosite/blizzard",
+		},
+		node = "_default",
+	},
+}
+
+function has_gaming_split_presets()
+	local has_dl, has_px = false, false
+	api.uci_foreach_c("simple_shunt_rule", function(r)
+		local id = r[".name"] or ""
+		local rmk = r.remarks or ""
+		if id == "spl_game_dl" or rmk == "游戏下载 CDN 直连" then has_dl = true end
+		if id == "spl_game_proxy" or rmk == "游戏商店与联机" then has_px = true end
+	end)
+	return has_dl and has_px
+end
 
 SINGLETON_ID = "simpleshunt"
 
@@ -1553,9 +2273,12 @@ function build_singbox_simple(ctx)
 		end
 
 		local spoof = api.trim(singbox_settings.tls_spoof or "")
+		local fb_delay = api.normalize_fragment_fallback_delay and api.normalize_fragment_fallback_delay(singbox_settings.fragment_fallback_delay) or nil
+		if fb_delay == "" then fb_delay = nil end
 		local proxy_table = {
 			fragment = singbox_settings.fragment == "1",
 			record_fragment = singbox_settings.record_fragment == "1",
+			fragment_fallback_delay = (singbox_settings.fragment == "1" and fb_delay) or nil,
 			tls_spoof = (spoof ~= "") and spoof or nil,
 		}
 		if preproxy_id and preproxy_id ~= "" and preproxy_id ~= nid and get_node_by_id(preproxy_id) then
@@ -1910,9 +2633,13 @@ function build_singbox_simple(ctx)
 	end
 
 	local row_idx = 0
+	local device_phase_rules = {}
+	local device_deferred_rules = {}
 	local primary_phase_rules = {}
 	local deferred_geoip_rules = {}
 	local covered_dns_geosite = {}
+	local is_takeover_mode = ((node.simple_takeover or "1") ~= "0")
+	local takeover_lists = is_takeover_mode and load_custom_rule_lists(is_returnhome) or nil
 
 	local tcp_drop_ivs = ctx.redir_port and parse_port_intervals(ctx.tcp_proxy_drop_ports) or nil
 	local udp_drop_ivs = ctx.redir_port and parse_port_intervals(ctx.udp_proxy_drop_ports) or nil
@@ -2334,17 +3061,19 @@ function build_singbox_simple(ctx)
 
 		local row_port_ivs = r.port and parse_port_intervals(r.port) or nil
 		local is_proxy_target = (out_tag ~= "direct" and out_tag ~= "block")
+		local target_primary_tbl = has_source and device_phase_rules or primary_phase_rules
+		local target_deferred_tbl = has_source and device_deferred_rules or deferred_geoip_rules
 		row_idx = row_idx + 1
 		if #primary_conds > 0 then
-			append_phase_route_rule(primary_phase_rules, primary_conds, src_cond, has_filter, inbound_tags, protocols, network, port_list, port_ranges, row_port_ivs, route_out_tag, is_invert, is_proxy_target)
+			append_phase_route_rule(target_primary_tbl, primary_conds, src_cond, has_filter, inbound_tags, protocols, network, port_list, port_ranges, row_port_ivs, route_out_tag, is_invert, is_proxy_target)
 		end
 		if #deferred_conds > 0 then
-			append_phase_route_rule(deferred_geoip_rules, deferred_conds, src_cond, has_filter, inbound_tags, protocols, network, port_list, port_ranges, row_port_ivs, route_out_tag, false, is_proxy_target)
+			append_phase_route_rule(target_deferred_tbl, deferred_conds, src_cond, has_filter, inbound_tags, protocols, network, port_list, port_ranges, row_port_ivs, route_out_tag, false, is_proxy_target)
 		end
 		if #primary_conds == 0 and #deferred_conds == 0 and (has_filter or has_source) then
-			append_phase_route_rule(primary_phase_rules, {}, src_cond, has_filter, inbound_tags, protocols, network, port_list, port_ranges, row_port_ivs, route_out_tag, is_invert, is_proxy_target)
+			append_phase_route_rule(target_primary_tbl, {}, src_cond, has_filter, inbound_tags, protocols, network, port_list, port_ranges, row_port_ivs, route_out_tag, is_invert, is_proxy_target)
 			if protocols and api.is_exist(protocols, "bittorrent") and not is_invert then
-				append_phase_route_rule(primary_phase_rules, { { domain_suffix = PUBLIC_BT_TRACKER_SUFFIXES } }, src_cond, false, inbound_tags, nil, network, port_list, port_ranges, row_port_ivs, route_out_tag, false, is_proxy_target)
+				append_phase_route_rule(target_primary_tbl, { { domain_suffix = PUBLIC_BT_TRACKER_SUFFIXES } }, src_cond, false, inbound_tags, nil, network, port_list, port_ranges, row_port_ivs, route_out_tag, false, is_proxy_target)
 			end
 		end
 
@@ -2394,6 +3123,130 @@ function build_singbox_simple(ctx)
 		end
 	end)
 
+
+
+	-- Compile Custom Rule Lists natively in Full Takeover mode:
+	-- Route order: 1) block_host/ip -> 2) device policies -> 3) promoted specific proxy_host -> 4) direct_host/ip -> 5) user proxy_host/ip -> 6) general shunt rules -> 7) stock proxy_host/ip -> 8) deferred geoip
+	-- DNS order:   1) block_host -> 2) promoted specific proxy_host -> 3) direct_host -> 4) user proxy_host -> 5) shunt rules -> 6) stock proxy_host
+	local pre_block_route, pre_promoted_route, pre_direct_route, pre_uproxy_route, post_sproxy_route = {}, {}, {}, {}, {}
+	if takeover_lists then
+		local scene_sel_added = {}
+		local function get_scene_out_tag(step_tag, target_out)
+			if not enable_live_selectors or target_out == "block" then
+				return target_out
+			end
+			if not scene_sel_added[step_tag] then
+				scene_sel_added[step_tag] = true
+				table.insert(outbounds, {
+					type = "selector",
+					tag = step_tag,
+					outbounds = { target_out },
+					default = target_out,
+					interrupt_exist_connections = false,
+				})
+			end
+			return step_tag
+		end
+
+		local function compile_custom_tier(dom_lines, ip_cidrs, out_tag, route_out_tag, dns_bucket, tag_prefix, allow_fakedns)
+			local doms = collect_domains(dom_lines)
+			local rs_tags = {}
+			for _, inline_drs in ipairs(doms.rulesets) do
+				local spec = parse_ruleset_spec(base, inline_drs, gh_proxy, false)
+				local tag, cat = register_ruleset(inline_drs)
+				if tag and tag ~= "__ip_is_private__" and cat ~= "geoip" then
+					rs_tags[#rs_tags + 1] = tag
+					if spec and spec.category == "geosite" and spec.name and out_tag ~= "block" then
+						covered_dns_geosite[spec.name] = true
+					end
+				end
+			end
+			local conds = {}
+			if ip_cidrs and #ip_cidrs > 0 then
+				conds[#conds + 1] = { ip_cidr = ip_cidrs }
+			end
+			if #rs_tags > 0 then
+				conds[#conds + 1] = { rule_set = rs_tags }
+			end
+			if #doms.exact > 0 then
+				conds[#conds + 1] = { domain = doms.exact }
+			end
+			if #doms.suffix > 0 then
+				conds[#conds + 1] = { domain_suffix = doms.suffix }
+			end
+			if #doms.keyword > 0 then
+				conds[#conds + 1] = { domain_keyword = doms.keyword }
+			end
+			if #doms.regex > 0 then
+				conds[#conds + 1] = { domain_regex = doms.regex }
+			end
+			local out_rules = {}
+			if #conds > 0 then
+				local is_proxy_t = (out_tag ~= "direct" and out_tag ~= "block")
+				append_phase_route_rule(out_rules, conds, nil, false, nil, nil, nil, nil, nil, nil, route_out_tag, false, is_proxy_t)
+			end
+			if dns_bucket then
+				local use_fake = (allow_fakedns and out_tag ~= "direct" and out_tag ~= "block") and true or nil
+				local function push_d(field, arr, sfx)
+					if arr and #arr > 0 then
+						local e = {
+							shunt_tag = tag_prefix .. "_" .. sfx,
+							outboundTag = out_tag,
+							fakedns = use_fake,
+						}
+						e[field] = api.clone(arr)
+						dns_bucket[#dns_bucket + 1] = e
+					end
+				end
+				push_d("rule_set", rs_tags, "rs")
+				push_d("domain", doms.exact, "dom")
+				push_d("domain_suffix", doms.suffix, "sfx")
+				push_d("domain_keyword", doms.keyword, "kw")
+				push_d("domain_regex", doms.regex, "re")
+			end
+			return out_rules
+		end
+
+		local pre_dns_rules = {}
+		local post_dns_rules = {}
+		local has_proxy_def = (default_outbound_tag and default_outbound_tag ~= "direct" and default_outbound_tag ~= "block")
+
+		if takeover_lists.has_block then
+			pre_block_route = compile_custom_tier(takeover_lists.block_domains, takeover_lists.block_ips, "block", "block", pre_dns_rules, "spl_cl_blk", false)
+		end
+		if takeover_lists.has_promoted_proxy and has_proxy_def then
+			local p_out = get_scene_out_tag("kwl-step:scene:proxy_list", default_outbound_tag)
+			pre_promoted_route = compile_custom_tier(takeover_lists.promoted_proxy_domains, nil, default_outbound_tag, p_out, pre_dns_rules, "spl_cl_ppx", default_fakedns)
+		end
+		if takeover_lists.has_direct then
+			local d_out = get_scene_out_tag("kwl-step:scene:direct_list", "direct")
+			pre_direct_route = compile_custom_tier(takeover_lists.direct_domains, takeover_lists.direct_ips, "direct", d_out, pre_dns_rules, "spl_cl_dir", false)
+		end
+		if takeover_lists.has_user_proxy and has_proxy_def then
+			local p_out = get_scene_out_tag("kwl-step:scene:proxy_list", default_outbound_tag)
+			pre_uproxy_route = compile_custom_tier(takeover_lists.user_proxy_domains, takeover_lists.user_proxy_ips, default_outbound_tag, p_out, pre_dns_rules, "spl_cl_upx", default_fakedns)
+		end
+		if takeover_lists.has_stock_proxy and not is_returnhome and has_proxy_def then
+			local p_out = get_scene_out_tag("kwl-step:scene:proxy_list", default_outbound_tag)
+			post_sproxy_route = compile_custom_tier(takeover_lists.stock_proxy_domains, takeover_lists.stock_proxy_ips, default_outbound_tag, p_out, post_dns_rules, "spl_cl_spx", default_fakedns)
+		end
+
+		if #pre_dns_rules > 0 then
+			local merged_dns = {}
+			for _, dr in ipairs(pre_dns_rules) do merged_dns[#merged_dns + 1] = dr end
+			for _, dr in ipairs(dns_domain_rules) do merged_dns[#merged_dns + 1] = dr end
+			for _, dr in ipairs(post_dns_rules) do merged_dns[#merged_dns + 1] = dr end
+			for i = #dns_domain_rules, 1, -1 do dns_domain_rules[i] = nil end
+			for i, dr in ipairs(merged_dns) do dns_domain_rules[i] = dr end
+		elseif #post_dns_rules > 0 then
+			for _, dr in ipairs(post_dns_rules) do
+				dns_domain_rules[#dns_domain_rules + 1] = dr
+			end
+		end
+	end
+
+	for _, r0 in ipairs(pre_block_route) do table.insert(rules, r0) end
+
 	-- Prevent overseas pages from harvesting real China WAN IPv4 via domestic public STUN (3478/5349) while keeping WebRTC calls intact
 	if not is_returnhome and (api.uci_get_c("@global_forwarding[0]", "webrtc_leak_guard") or "1") == "1"
 		and default_outbound_tag and default_outbound_tag ~= "direct" and default_outbound_tag ~= "block" then
@@ -2415,13 +3268,14 @@ function build_singbox_simple(ctx)
 			outbound = webrtc_out_tag,
 		})
 	end
-
-	for _, pr in ipairs(primary_phase_rules) do
-		table.insert(rules, pr)
-	end
-	for _, dr in ipairs(deferred_geoip_rules) do
-		table.insert(rules, dr)
-	end
+	for _, dr0 in ipairs(device_phase_rules) do table.insert(rules, dr0) end
+	for _, ddr0 in ipairs(device_deferred_rules) do table.insert(rules, ddr0) end
+	for _, rp0 in ipairs(pre_promoted_route) do table.insert(rules, rp0) end
+	for _, rd0 in ipairs(pre_direct_route) do table.insert(rules, rd0) end
+	for _, ru0 in ipairs(pre_uproxy_route) do table.insert(rules, ru0) end
+	for _, pr in ipairs(primary_phase_rules) do table.insert(rules, pr) end
+	for _, rs0 in ipairs(post_sproxy_route) do table.insert(rules, rs0) end
+	for _, dr in ipairs(deferred_geoip_rules) do table.insert(rules, dr) end
 
 	-- Built-in zero-config BitTorrent / Tracker anti-ban protection when no explicit bittorrent rule row was defined
 	if not ctx._has_explicit_bt_rule and not is_returnhome and default_outbound_tag ~= "direct" and default_outbound_tag ~= "block" then
@@ -2956,13 +3810,14 @@ function build_dns_query_path(map_or_uci)
 	if is_shunt then
 		local takeover = (nsec.simple_takeover or "1") ~= "0"
 		local global_fake = (nsec.fakedns == "1")
-		if not takeover then
+		local crl = load_custom_rule_lists(is_rh)
+		if (not takeover) or crl.has_block or crl.has_direct or crl.has_user_proxy or crl.has_promoted_proxy then
 			steps[#steps + 1] = {
 				kind = "list",
 				badge = i18n.translate("Pre-Match Lists"),
 				scope = "block_host / direct_host / proxy_host",
 				server = "NOERROR / " .. direct_addr .. " / " .. remote_addr,
-				note = i18n.translate("Hybrid custom list priority"),
+				note = takeover and i18n.translate("Highest-priority user domain overrides") or i18n.translate("Hybrid custom list priority"),
 			}
 		end
 
