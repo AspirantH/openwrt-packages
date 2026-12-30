@@ -1588,7 +1588,9 @@ end
 
 function write_preset_rule(uci, cfg, uid, p)
 	uci:section(cfg, "simple_shunt_rule", uid)
-	uci:set(cfg, uid, "enabled", p.enabled or "1")
+	if p.enabled and p.enabled ~= "1" then
+		uci:set(cfg, uid, "enabled", p.enabled)
+	end
 	uci:set(cfg, uid, "remarks", p.remarks)
 	if p.rule_sets and #p.rule_sets > 0 then
 		uci:set_list(cfg, uid, "rule_sets", p.rule_sets)
@@ -3643,12 +3645,6 @@ function ensure_singleton_shunt()
 		uci:set(cfg, SINGLETON_ID, "type", fallback_core)
 		uci:set(cfg, SINGLETON_ID, "protocol", "_shunt")
 		uci:set(cfg, SINGLETON_ID, "shunt_mode", "simple")
-		uci:set(cfg, SINGLETON_ID, "simple_takeover", "1")
-		uci:set(cfg, SINGLETON_ID, "simple_kernel_bypass", "auto")
-		uci:set(cfg, SINGLETON_ID, "health_check_interval", DEFAULT_HEALTH_INTERVAL)
-		uci:set(cfg, SINGLETON_ID, "failback_tolerance", tostring(DEFAULT_FAILBACK_TOLERANCE))
-		uci:set(cfg, SINGLETON_ID, "ruleset_url_base", DEFAULT_RULESET_BASE)
-		uci:set(cfg, SINGLETON_ID, "ruleset_update_interval", DEFAULT_UPDATE_INTERVAL)
 		changed = true
 	else
 		if spl.protocol ~= "_shunt" then uci:set(cfg, SINGLETON_ID, "protocol", "_shunt"); changed = true end
@@ -3991,7 +3987,7 @@ function build_dns_query_path(map_or_uci)
 	local remote_addr
 	if dns_m ~= "tcp" and dns_m ~= "udp" then
 		if v2_m == "doh" or v2_m == "http3" then
-			local raw_doh = api.trim((get_g("remote_dns_doh") or (is_rh and "https://223.5.5.5/dns-query" or "https://1.1.1.1/dns-query")):match("^([^,%s]+)") or "")
+			local raw_doh = api.trim((get_g("remote_dns_doh") or (is_rh and "https://223.5.5.5/dns-query" or "https://cloudflare-dns.com/dns-query,1.1.1.1")):match("^([^,%s]+)") or "")
 			remote_addr = ((v2_m == "http3") and "H3 " or "") .. raw_doh
 		elseif v2_m == "tls" or v2_m == "quic" then
 			local raw_dot = api.trim((get_g("remote_dns_dot") or "1.1.1.1"):match("^([^,%s]+)") or "")

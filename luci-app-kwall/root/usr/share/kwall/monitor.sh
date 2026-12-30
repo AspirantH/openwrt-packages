@@ -10,7 +10,7 @@ RESTART_STATS_DIR="${TMP_PATH}/script_rstats"
 mkdir -p "$RESTART_STATS_DIR"
 
 [ "$(get_cache_var "ENABLED_DEFAULT_ACL")" != 1 ] && [ "$(get_cache_var "SOCKS_ENABLED")" != 1 ] && exit 1
-ENABLED=$(config_n_get @global_delay[0] start_daemon 0)
+ENABLED=$(config_n_get @global_delay[0] start_daemon 1)
 [ "$ENABLED" != 1 ] && exit 1
 exec 9>"$LOCK_FILE"
 flock -n 9 || exit 0
@@ -75,7 +75,7 @@ while [ "$ENABLED" -eq 1 ]; do
 	if [ "$(get_cache_var "ENABLED_DEFAULT_ACL")" != "1" ] && [ "$(get_cache_var "SOCKS_ENABLED")" != "1" ]; then
 		break
 	fi
-	if [ "$(config_n_get @global_delay[0] start_daemon 0)" != "1" ]; then
+	if [ "$(config_n_get @global_delay[0] start_daemon 1)" != "1" ]; then
 		break
 	fi
 	if [ "$_in_fast_verify" -eq 0 ]; then

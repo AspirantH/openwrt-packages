@@ -940,7 +940,7 @@ start_failover() {
 	fi
 
 	local log_file="socks_failover.log"
-	[ "$(config_n_get @global[0] log_node 0)" = "0" ] && log_file=""
+	[ "$(config_n_get @global[0] log_node 1)" = "0" ] && log_file=""
 	local strat_txt="主备容灾"
 	[ "$fo_strategy" = "optimal" ] && strat_txt="延迟优选 + 故障自愈"
 
@@ -1036,7 +1036,7 @@ socks_node_switch() {
 						busybox pgrep -af "$TMP_BIN_PATH" | awk -v P1="socks_failover" 'BEGIN{IGNORECASE=1}$0~P1 && !/acl\/|acl_/{print $1}' | xargs -r kill -9 >/dev/null 2>&1
 						rm -rf "$TMP_PATH/socks_failover"*.json "$TMP_PATH/socks_failover"*.log 2>/dev/null
 						local fo_log="socks_failover.log"
-						[ "$(config_n_get @global[0] log_node 0)" = "0" ] && fo_log=""
+						[ "$(config_n_get @global[0] log_node 1)" = "0" ] && fo_log=""
 						( LOG_FILE="/dev/null"; run_socks flag=socks_failover node=$new_node bind=127.0.0.1 socks_port=$fo_port config_file=socks_failover.json log_file=$fo_log ) 7>&-
 						local w_ext=0
 						while [ "$w_ext" -lt 10 ]; do
@@ -1330,7 +1330,7 @@ start_crontab() {
 	command -v setsid >/dev/null 2>&1 && setsid_cmd="setsid "
 
 	if [ "$ENABLED_DEFAULT_ACL" = "1" ] || [ "$SOCKS_ENABLED" = "1" ]; then
-		local start_daemon=$(config_n_get @global_delay[0] start_daemon 0)
+		local start_daemon=$(config_n_get @global_delay[0] start_daemon 1)
 		[ "$start_daemon" = "1" ] && { $APP_PATH/monitor.sh </dev/null >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&- & }
 	fi
 
@@ -2176,7 +2176,7 @@ get_config() {
 	fi
 	set_cache_var "IPV6_LEAK_GUARD" "$IPV6_LEAK_GUARD"
 	set_cache_var "WEBRTC_LEAK_GUARD" "$WEBRTC_LEAK_GUARD"
-	TCP_REDIR_PORTS=$(config_n_get @global_forwarding[0] tcp_redir_ports '80,443')
+	TCP_REDIR_PORTS=$(config_n_get @global_forwarding[0] tcp_redir_ports '22,25,53,80,143,443,853,873,5222,8080,8443,9418')
 	UDP_REDIR_PORTS=$(config_n_get @global_forwarding[0] udp_redir_ports '1:65535')
 	TCP_NO_REDIR_PORTS=$(config_n_get @global_forwarding[0] tcp_no_redir_ports 'disable')
 	UDP_NO_REDIR_PORTS=$(config_n_get @global_forwarding[0] udp_no_redir_ports 'disable')
@@ -2256,7 +2256,7 @@ get_config() {
 		REMOTE_DNS=$(normalize_dns "$_raw_rdns")
 		local _raw_rdot=$(config_n_get @global[0] remote_dns_dot "${REMOTE_DNS}")
 		EFFECTIVE_REMOTE_DOT=$(resolve_effective_dot_doq "$_raw_rdot" "0" "$_init_v2_proto")
-		EFFECTIVE_REMOTE_DOH=$(resolve_effective_doh "$(config_n_get @global[0] remote_dns_doh "https://1.1.1.1/dns-query")" "0" "$_init_v2_proto")
+		EFFECTIVE_REMOTE_DOH=$(resolve_effective_doh "$(config_n_get @global[0] remote_dns_doh "https://cloudflare-dns.com/dns-query,1.1.1.1")" "0" "$_init_v2_proto")
 	fi
 	if [ -n "$MODE_OVERRIDE_ACTIVE" ]; then
 		case "$MODE_OVERRIDE_ACTIVE" in

@@ -108,7 +108,7 @@ local function set_node()
 					uci_set(type, "v2ray_dns_mode", "doh")
 				end
 				if not uci_get(type, "remote_dns_doh") then
-					uci_set(type, "remote_dns_doh", api.is_returnhome_mode() and "https://223.5.5.5/dns-query" or "https://1.1.1.1/dns-query")
+					uci_set(type, "remote_dns_doh", api.is_returnhome_mode() and "https://223.5.5.5/dns-query" or "https://cloudflare-dns.com/dns-query,1.1.1.1")
 				end
 			end
 		elseif uci_get(type, "dns_mode_auto") ~= "0" then

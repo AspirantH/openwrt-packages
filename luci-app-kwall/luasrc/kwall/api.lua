@@ -1762,6 +1762,12 @@ local function format_singbox_proto_label(e)
 end
 
 function get_valid_nodes()
+	if finded_com("sing-box") and not uci_get_c("simpleshunt") then
+		local ok_su, su = pcall(require, "luci.kwall.util_simple_shunt")
+		if ok_su and su and su.ensure_singleton_shunt then
+			pcall(su.ensure_singleton_shunt)
+		end
+	end
 	local nodes = {}
 	local default_nodes = {}
 	local other_nodes = {}
@@ -2879,6 +2885,12 @@ function set_default_cbi()
 		local default_del = Map.del
 		function Map.__init__(self, config, ...)
 			if not config then config = c_config end
+			if config == c_config and finded_com("sing-box") and not uci_get_c("simpleshunt") then
+				local ok_su, su = pcall(require, "luci.kwall.util_simple_shunt")
+				if ok_su and su and su.ensure_singleton_shunt then
+					pcall(su.ensure_singleton_shunt)
+				end
+			end
 			default_init(self, config, ...)
 			self.api = require "luci.kwall.api"
 			if is_js_luci() == true then
@@ -9480,7 +9492,7 @@ function audit_dns_topology(custom_cfg)
 	local d_val = (d_mode == "doh" or d_mode == "http3")
 		and ((custom_cfg and custom_cfg.direct_dns_doh) or uci_get_c("@global[0]", "direct_dns_doh") or "")
 		or ((custom_cfg and custom_cfg.direct_dns) or uci_get_c("@global[0]", "direct_dns") or "")
-	local r_mode = (custom_cfg and custom_cfg.v2ray_dns_mode) or uci_get_c("@global[0]", "v2ray_dns_mode") or "tcp"
+	local r_mode = (custom_cfg and custom_cfg.v2ray_dns_mode) or uci_get_c("@global[0]", "v2ray_dns_mode") or "doh"
 	local r_val = (r_mode == "doh" or r_mode == "http3")
 		and ((custom_cfg and custom_cfg.remote_dns_doh) or uci_get_c("@global[0]", "remote_dns_doh") or "")
 		or ((custom_cfg and custom_cfg.remote_dns) or uci_get_c("@global[0]", "remote_dns") or "")

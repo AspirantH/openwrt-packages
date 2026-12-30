@@ -2958,7 +2958,7 @@ nft_enter_reload_guard() {
 	local g_guard_dns=0
 	[ "$g_dredir" = "1" ] && [ "$g_dcoop" != "1" ] && g_guard_dns=1
 
-	local g_tcp_redir="$(config_n_get @global_forwarding[0] tcp_redir_ports '80,443')"
+	local g_tcp_redir="$(config_n_get @global_forwarding[0] tcp_redir_ports '22,25,53,80,143,443,853,873,5222,8080,8443,9418')"
 	local g_udp_redir="$(config_n_get @global_forwarding[0] udp_redir_ports '1:65535')"
 	local g_tcp_no_redir="$(config_n_get @global_forwarding[0] tcp_no_redir_ports 'disable')"
 	local g_udp_no_redir="$(config_n_get @global_forwarding[0] udp_no_redir_ports 'disable')"

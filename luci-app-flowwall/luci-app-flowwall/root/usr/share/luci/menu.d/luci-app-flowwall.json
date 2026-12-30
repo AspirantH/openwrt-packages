@@ -1,0 +1,13 @@
+{
+	"admin/services/flowwall": {
+		"title": "流控防火墙",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "flowwall/index"
+		},
+		"depends": {
+			"acl": [ "luci-app-flowwall" ]
+		}
+	}
+}

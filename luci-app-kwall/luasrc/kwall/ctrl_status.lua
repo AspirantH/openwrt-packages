@@ -435,7 +435,7 @@ end
 
 local function log_center_data()
 	local ltype = http.formvalue("type") or "main"
-	local node_on = (uci_get("@global[0]", "log_node") == "1")
+	local node_on = (uci_get("@global[0]", "log_node") ~= "0")
 	local dns_on = (uci_get("@global[0]", "log_chinadns_ng") == "1")
 	local loglevel = uci_get("@global[0]", "loglevel") or "warn"
 	local target = "/tmp/log/kwall.log"

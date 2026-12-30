@@ -206,7 +206,7 @@ config_n_get() {
 			http_port|mixed|enable_auth) ret="0" ;;
 			port) ret=$(get_cache_var "FAILOVER_PORT") ;;
 			node) ret=$(get_cache_var "FAILOVER_MAIN_NODE") ;;
-			log) ret=$(uci -q get "${CONFIG}.@global[0].log_node" 2>/dev/null); ret=${ret:-0} ;;
+			log) ret=$(uci -q get "${CONFIG}.@global[0].log_node" 2>/dev/null); ret=${ret:-1} ;;
 			autoswitch_strategy) ret=$(uci -q get "${CONFIG}.@global[0].failover_strategy" 2>/dev/null); ret=${ret:-optimal} ;;
 			autoswitch_opt_interval) ret=$(uci -q get "${CONFIG}.@global[0].failover_opt_interval" 2>/dev/null); ret=${ret:-600} ;;
 			autoswitch_comfort_rtt) ret=$(uci -q get "${CONFIG}.@global[0].failover_comfort_rtt" 2>/dev/null); ret=${ret:-130} ;;

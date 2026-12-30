@@ -6,9 +6,11 @@
 module("luci.controller.kwall", package.seeall)
 
 function index()
+	local fresh_cfg = false
 	if not nixio.fs.access("/etc/config/kwall") then
 		if nixio.fs.access("/usr/share/kwall/0_default_config") then
 			luci.sys.call('cp -f /usr/share/kwall/0_default_config /etc/config/kwall')
+			fresh_cfg = true
 		else return end
 	end
 	if not nixio.fs.access("/etc/kwall/rules") then
@@ -17,6 +19,12 @@ function index()
 	local api = require "luci.kwall.api"
 	local appname = api.appname		-- global definitions not available
 	local has_singbox = api.finded_com("sing-box")
+	if fresh_cfg and has_singbox then
+		pcall(function()
+			api.uci:unload(appname)
+			require("luci.kwall.util_simple_shunt").ensure_singleton_shunt()
+		end)
+	end
 	entry({"admin", "services", appname, "show"}, call("show_menu")).leaf = true
 	entry({"admin", "services", appname, "hide"}, call("hide_menu")).leaf = true
 	entry({"admin", "services", appname, "flush_menu_cache"}, call("flush_menu_cache")).leaf = true

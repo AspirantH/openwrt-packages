@@ -382,7 +382,7 @@ function m.on_before_save(self)
 		end
 		local r_doh = trim_doh(self:get(gsec, "remote_dns_doh") or "")
 		if r_doh == "" or is_domestic_doh(r_doh) or (v2p == "http3" and is_doh3_unsupported(r_doh)) then
-			self:set(gsec, "remote_dns_doh", "https://1.1.1.1/dns-query")
+			self:set(gsec, "remote_dns_doh", "https://cloudflare-dns.com/dns-query,1.1.1.1")
 		end
 		local d_dns = (self:get(gsec, "direct_dns") or ""):match("^([^,:#]+)")
 		if d_dns and (OVERSEAS_REMOTE_DNS[d_dns] or is_overseas_endpoint(d_dns)) then
@@ -409,7 +409,7 @@ function m.on_before_save(self)
 		end
 		local r_doh = trim_doh(self:get(gsec, "remote_dns_doh") or "")
 		if r_doh == "" or is_domestic_doh(r_doh) or (v2p == "http3" and is_doh3_unsupported(r_doh)) then
-			self:set(gsec, "remote_dns_doh", "https://1.1.1.1/dns-query")
+			self:set(gsec, "remote_dns_doh", "https://cloudflare-dns.com/dns-query,1.1.1.1")
 		end
 		local d_dns = (self:get(gsec, "direct_dns") or ""):match("^([^,:#]+)")
 		if d_dns and (OVERSEAS_REMOTE_DNS[d_dns] or is_overseas_endpoint(d_dns)) then
@@ -953,7 +953,7 @@ o.cfgvalue = function(self)
 end
 o.write = function(self, section, value)
 	local fsec = ensure_fwd_sec_id()
-	if m:get(fsec, "tcp_redir_ports") ~= value then
+	if (m:get(fsec, "tcp_redir_ports") or self.default) ~= value then
 		self.map.changed = true
 	end
 	m:set(fsec, "tcp_redir_ports", value)
@@ -976,7 +976,7 @@ o.cfgvalue = function(self)
 end
 o.write = function(self, section, value)
 	local fsec = ensure_fwd_sec_id()
-	if m:get(fsec, "udp_redir_ports") ~= value then
+	if (m:get(fsec, "udp_redir_ports") or self.default) ~= value then
 		self.map.changed = true
 	end
 	m:set(fsec, "udp_redir_ports", value)

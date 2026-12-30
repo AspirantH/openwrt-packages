@@ -1,0 +1,30 @@
+#!/usr/bin/python3
+"""FlowWall daemon entrypoint (`/usr/bin/flowwalld`)."""
+
+import argparse
+import sys
+
+sys.path.insert(0, "/usr/share/flowwall")
+
+from flowwall.daemon import FlowWallDaemon  # noqa: E402
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="FlowWall Zero-OAF DPI & Unified Firewall Daemon")
+    parser.add_argument("--config-dir", default="/etc/flowwall")
+    parser.add_argument("--data-dir", default="/var/lib/flowwall")
+    parser.add_argument("--runtime-dir", default="/tmp/flowwall")
+    parser.add_argument("--dry-run", action="store_true", help="Do not execute nft commands")
+    args = parser.parse_args()
+
+    daemon = FlowWallDaemon(
+        config_dir=args.config_dir,
+        data_dir=args.data_dir,
+        runtime_dir=args.runtime_dir,
+        dry_run=args.dry_run,
+    )
+    daemon.run_forever()
+
+
+if __name__ == "__main__":
+    main()

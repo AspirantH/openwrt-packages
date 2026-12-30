@@ -3971,7 +3971,7 @@ local function leak_shield_test()
 
 		local ipv6_guard_on = (uci_get("@global_forwarding[0]", "ipv6_leak_guard") ~= "0")
 		local ipv6_tproxy_on = (uci_get("@global_forwarding[0]", "ipv6_tproxy") == "1")
-		local webrtc_guard_on = (uci_get("@global_forwarding[0]", "webrtc_leak_guard") == "1")
+		local webrtc_guard_on = (uci_get("@global_forwarding[0]", "webrtc_leak_guard") ~= "0")
 		local fakedns_on = (uci_get("@global[0]", "remote_fakedns") == "1")
 
 		-- Verdict evaluation (Hiddify LeakVerdict: safe / unsure / leak)

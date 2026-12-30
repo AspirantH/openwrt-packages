@@ -701,6 +701,7 @@ if is_sb_extended then
 
 		o = s:option(Flag, "sudoku_http_mask", "HTTP Mask")
 		o.default = "1"
+		o.rmempty = false
 		o:depends({ protocol = "sudoku" })
 
 		o = s:option(ListValue, "sudoku_http_mask_mode", translate("HTTP Mask Mode"))

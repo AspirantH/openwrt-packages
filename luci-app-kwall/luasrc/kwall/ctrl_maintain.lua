@@ -51,7 +51,7 @@ local function update_config()
 						uci_set("@global[0]", "v2ray_dns_mode", "doh")
 					end
 					if not uci_get("@global[0]", "remote_dns_doh") then
-						uci_set("@global[0]", "remote_dns_doh", api.is_returnhome_mode() and "https://223.5.5.5/dns-query" or "https://1.1.1.1/dns-query")
+						uci_set("@global[0]", "remote_dns_doh", api.is_returnhome_mode() and "https://223.5.5.5/dns-query" or "https://cloudflare-dns.com/dns-query,1.1.1.1")
 					end
 				end
 			end
@@ -704,7 +704,7 @@ local function inspect_extracted_dir(temp_dir)
 				cur_shunt[key] = lbl
 				cur_shunt_cnt = cur_shunt_cnt + 1
 			elseif b.stype == "global" then
-				cur_global.dns_mode = extract_block_opt(b, "v2ray_dns_mode") or extract_block_opt(b, "dns_mode") or ""
+				cur_global.dns_mode = extract_block_opt(b, "v2ray_dns_mode") or extract_block_opt(b, "dns_mode") or "doh"
 				cur_global.fakedns = extract_block_opt(b, "remote_fakedns") or "0"
 			elseif b.stype == "global_forwarding" then
 				cur_global.engine = extract_block_opt(b, "proxy_engine") or "standard"
@@ -721,7 +721,7 @@ local function inspect_extracted_dir(temp_dir)
 			elseif b.stype == "subscribe_list" then bk_subs[key] = lbl
 			elseif b.stype == "simple_shunt_rule" then bk_shunt[key] = lbl
 			elseif b.stype == "global" then
-				bk_global.dns_mode = extract_block_opt(b, "v2ray_dns_mode") or extract_block_opt(b, "dns_mode") or ""
+				bk_global.dns_mode = extract_block_opt(b, "v2ray_dns_mode") or extract_block_opt(b, "dns_mode") or "doh"
 				bk_global.fakedns = extract_block_opt(b, "remote_fakedns") or "0"
 			elseif b.stype == "global_forwarding" then
 				bk_global.engine = extract_block_opt(b, "proxy_engine") or "standard"
@@ -1186,6 +1186,12 @@ local function reset_config()
 		luci.sys.call('/etc/init.d/kwall stop')
 		if luci.sys.call('[ -s "/usr/share/kwall/0_default_config" ]') == 0 then
 			luci.sys.call('cp -f /usr/share/kwall/0_default_config /etc/config/kwall')
+			pcall(function()
+				uci:unload(c_config)
+				if api.finded_com("sing-box") then
+					require("luci.kwall.util_simple_shunt").ensure_singleton_shunt()
+				end
+			end)
 			fs.mkdirr("/etc/kwall/rules")
 			for _, f in ipairs({ "direct_host", "direct_ip", "proxy_host", "proxy_ip", "block_host", "block_ip" }) do
 				fs.writefile("/etc/kwall/rules/" .. f, "")

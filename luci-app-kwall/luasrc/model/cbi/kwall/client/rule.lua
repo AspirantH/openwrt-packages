@@ -1784,8 +1784,9 @@ o.parse = function(self, section, novld)
 	end
 	for _, k in ipairs({ "gfwlist", "chnroute", "chnroute6", "chnlist", "geosite" }) do
 		local opt = k .. "_update"
+		local def_chk = (k == "geosite") and "0" or "1"
 		local fval = (self.map:formvalue("cbid." .. self.config .. "." .. section .. "." .. opt) == "1") and "1" or "0"
-		local cur = tostring(self.map:get(section, opt) or "0")
+		local cur = tostring(self.map:get(section, opt) or def_chk)
 		if fval ~= cur then
 			self.map:set(section, opt, fval)
 			self.section.changed = true

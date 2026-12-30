@@ -106,7 +106,7 @@ local function sync_global_dns_for_shunt(map_obj)
 			map_obj:set("@global[0]", "v2ray_dns_mode", "doh")
 		end
 		if not map_obj:get("@global[0]", "remote_dns_doh") then
-			map_obj:set("@global[0]", "remote_dns_doh", api.is_returnhome_mode() and "https://223.5.5.5/dns-query" or "https://1.1.1.1/dns-query")
+			map_obj:set("@global[0]", "remote_dns_doh", api.is_returnhome_mode() and "https://223.5.5.5/dns-query" or "https://cloudflare-dns.com/dns-query,1.1.1.1")
 		end
 	end
 end

@@ -635,6 +635,7 @@ if is_sb_extended then
 
 		o = s:option(Flag, "sudoku_http_mask", "HTTP Mask")
 		o.default = "1"
+		o.rmempty = false
 		o:depends({ protocol = "sudoku" })
 
 		o = s:option(ListValue, "sudoku_http_mask_mode", translate("HTTP Mask Mode"))
@@ -661,6 +662,7 @@ if is_sb_extended then
 		end
 		o = s:option(Flag, "trusttunnel_health_check", translate("Health Check"))
 		o.default = "1"
+		o.rmempty = false
 		o:depends({ protocol = "trusttunnel" })
 	end
 end
@@ -1200,6 +1202,7 @@ if singbox_tags:find("with_utls") then
 		o = s:option(Flag, "reality_pq", "REALITY X25519MLKEM768",
 			translate("Enable hybrid post-quantum key exchange (X25519MLKEM768) for REALITY servers."))
 		o.default = "1"
+		o.rmempty = false
 		o:depends({ reality = true })
 	end
 end

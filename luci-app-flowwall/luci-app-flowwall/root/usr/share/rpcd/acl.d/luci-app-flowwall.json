@@ -1,0 +1,46 @@
+{
+	"luci-app-flowwall": {
+		"description": "Grant access to FlowWall Zero-OAF DPI, Action Control & Unified Firewall",
+		"read": {
+			"ubus": {
+				"luci.flowwall": [
+					"status",
+					"live",
+					"list_apps",
+					"get_logs",
+					"security_logs",
+					"nft_preview"
+				]
+			}
+		},
+		"write": {
+			"file": {
+				"/tmp/flowwall-upload.pcap": [ "write" ]
+			},
+			"ubus": {
+				"luci.flowwall": [
+					"save_config",
+					"save_user_rules",
+					"upsert_app",
+					"delete_app",
+					"rollback_sigs",
+					"learn_now",
+					"update_online",
+					"sync_user_assets",
+					"learn_pcap",
+					"toggle_block_app",
+					"save_policies",
+					"ban_ip",
+					"unban_ip",
+					"unban_auto_ip",
+					"save_device_override",
+					"classify_unknown",
+					"save_security_config",
+					"update_threat_feeds",
+					"reset_stats",
+					"restart_daemon"
+				]
+			}
+		}
+	}
+}
