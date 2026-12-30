@@ -43,40 +43,6 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 	}
 </style>
 
-<% if api.finded_com("sing-box") and api.singbox_has_clash_api() then %>
-<div class="cbi-section" id="pw_clash_webui_sec">
-	<h3><%:External Web Console (Zashboard / Clash API Panel)%></h3>
-	<div class="cbi-section-descr">
-		<%:Host Zashboard locally via Sing-Box Clash API without blocking core startup. Supports multi-mirror download, offline dist.zip upload, and automatic RAM-disk protection on small-flash routers (<25 MB free).%>
-	</div>
-	<div class="cbi-section-node">
-		<div class="cbi-value">
-			<label class="cbi-value-title"><%:Panel Status%></label>
-			<div class="cbi-value-field">
-				<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
-					<span id="pw_wui_badge" class="pw-pill pw-pill-slate"><%:Loading...%></span>
-					<span id="pw_wui_storage" class="pw-pill pw-pill-slate" style="display:none;"></span>
-					<button type="button" id="pw_wui_open_btn" class="btn cbi-button cbi-button-apply" style="margin:0 !important;display:none;" onclick="pwOpenClashWebUi()">🚀 <%:Open Web Panel%> ↗</button>
-				</div>
-			</div>
-		</div>
-		<div class="cbi-value">
-			<label class="cbi-value-title"><%:Panel Management%></label>
-			<div class="cbi-value-field">
-				<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
-					<button type="button" id="pw_wui_dl_btn" class="btn cbi-button cbi-button-action" style="margin:0 !important;" onclick="pwDownloadClashWebUi(this)">⬇ <%:Install / Update Zashboard%></button>
-					<button type="button" class="btn cbi-button cbi-button-neutral" style="margin:0 !important;" onclick="document.getElementById('pw_wui_zip_inp').click()">📁 <%:Upload Panel ZIP%></button>
-					<input type="file" id="pw_wui_zip_inp" accept=".zip" style="display:none;" onchange="pwUploadClashWebUiZip(this)" />
-					<button type="button" id="pw_wui_lan_btn" class="btn cbi-button cbi-button-neutral" style="margin:0 !important;display:none;" onclick="pwToggleClashWebUiLan()"></button>
-					<button type="button" id="pw_wui_rm_btn" class="btn cbi-button cbi-button-remove" style="margin:0 !important;display:none;" onclick="pwRemoveClashWebUi()"><%:Uninstall & Free Space%></button>
-				</div>
-				<div id="pw_wui_log" style="display:none;margin-top:8px;padding:7px 10px;border-radius:7px;background:rgba(15,23,42,0.06);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;white-space:pre-wrap;"></div>
-			</div>
-		</div>
-	</div>
-</div>
-<% end %>
-
 <div class="cbi-section" id="pw_maintain_backup_sec">
 	<h3><%:Backup and Restore%></h3>
 	<div class="cbi-section-descr">
@@ -95,7 +61,8 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 				</div>
 				<div id="pw_bk_export_opts" style="display:none;margin-top:10px;padding:10px 12px;border-radius:8px;border:1px solid rgba(127,127,127,0.22);background:rgba(127,127,127,0.04);">
 					<div class="pw-bk-checks">
-						<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="pw-exp-mod" value="nodes_subs" checked="checked" /> <%:Nodes & Subscriptions%></label>
+						<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="pw-exp-mod" value="manual_nodes" checked="checked" /> <%:Manual / Self-Built Nodes%></label>
+						<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="pw-exp-mod" value="subscriptions" checked="checked" /> <%:Subscriptions & Sub Nodes%></label>
 						<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="pw-exp-mod" value="shunt_rules" checked="checked" /> <%:Shunt & Device Rules%></label>
 						<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="pw-exp-mod" value="dns_system" checked="checked" /> <%:DNS & System Settings%></label>
 						<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="pw-exp-mod" value="server" checked="checked" /> <%:Server-Side%></label>
@@ -126,6 +93,45 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 					<span style="font-size:12px;opacity:0.75;"><%:Automatically saves up to 5 non-empty rollback points before restore, reset, or bulk clear.%></span>
 				</div>
 				<div id="pw_snap_list_box" class="pw-snap-list"></div>
+			</div>
+		</div>
+
+		<div class="cbi-value" id="_webdav_cloud_div">
+			<label class="cbi-value-title">☁ <%:WebDAV Cloud Backup & Sync%></label>
+			<div class="cbi-value-field">
+				<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+					<button type="button" class="btn cbi-button cbi-button-apply" style="margin:0 !important;" onclick="pwWebdavUploadNow(this)">☁ <%:Backup to Cloud Now%></button>
+					<button type="button" class="btn cbi-button cbi-button-action" style="margin:0 !important;" onclick="pwWebdavRefreshList(this)">📂 <%:Browse Cloud Backups%></button>
+					<button type="button" class="btn cbi-button cbi-button-neutral" style="margin:0 !important;" onclick="pwToggleWebdavCfg()">⚙ <%:WebDAV Settings%> ▾</button>
+					<span id="pw_wd_status_pill" class="pw-pill pw-pill-slate" style="display:none;font-size:11.5px;"></span>
+				</div>
+				<div class="cbi-value-description" style="margin-top:4px;">
+					<%:Sync configurations across firmware flashes or multiple OpenWrt routers via Jianguoyun, Synology/Feiniu NAS, Nextcloud, or OpenList/Alist (0600 curl-config protected, direct-first with automatic local proxy fallback).%>
+				</div>
+				<div id="pw_wd_cfg_box" style="display:none;margin-top:10px;padding:12px;border-radius:8px;border:1px solid rgba(127,127,127,0.24);background:rgba(127,127,127,0.05);">
+					<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;">
+						<div>
+							<div style="font-size:12px;font-weight:600;margin-bottom:4px;"><%:WebDAV Server URL%></div>
+							<input id="pw_wd_url" type="text" class="cbi-input-text" style="width:100% !important;" placeholder="https://dav.jianguoyun.com/dav" />
+						</div>
+						<div>
+							<div style="font-size:12px;font-weight:600;margin-bottom:4px;"><%:Remote Directory%></div>
+							<input id="pw_wd_dir" type="text" class="cbi-input-text" style="width:100% !important;" value="KWall_Backup" placeholder="KWall_Backup" />
+						</div>
+						<div>
+							<div style="font-size:12px;font-weight:600;margin-bottom:4px;"><%:Username%></div>
+							<input id="pw_wd_user" type="text" class="cbi-input-text" style="width:100% !important;" autocomplete="off" />
+						</div>
+						<div>
+							<div style="font-size:12px;font-weight:600;margin-bottom:4px;"><%:Password / App Token%></div>
+							<input id="pw_wd_pass" type="password" class="cbi-input-text" style="width:100% !important;" autocomplete="new-password" placeholder="<%:App Password%>" />
+						</div>
+					</div>
+					<div style="margin-top:10px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+						<button type="button" class="btn cbi-button cbi-button-save" style="margin:0 !important;" onclick="pwWebdavSaveAndTest(this)">✓ <%:Save & Test Read/Write%></button>
+					</div>
+				</div>
+				<div id="pw_wd_cloud_list" class="pw-snap-list" style="display:none;margin-top:10px;"></div>
 			</div>
 		</div>
 
@@ -186,7 +192,8 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 
 			<div style="font-size:12.5px;font-weight:600;margin-bottom:6px;"><%:Select Modules to Restore%>:</div>
 			<div class="pw-bk-checks" id="pw_restore_mod_checks" style="margin-bottom:8px;">
-				<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="pw-res-mod" value="nodes_subs" checked="checked" /> <%:Nodes & Subscriptions%></label>
+				<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="pw-res-mod" value="manual_nodes" checked="checked" /> <%:Manual / Self-Built Nodes%></label>
+				<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="pw-res-mod" value="subscriptions" checked="checked" /> <%:Subscriptions & Sub Nodes%></label>
 				<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="pw-res-mod" value="shunt_rules" checked="checked" /> <%:Shunt & Device Rules%></label>
 				<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="pw-res-mod" value="dns_system" checked="checked" /> <%:DNS & System Settings%></label>
 				<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="pw-res-mod" value="server" /> <%:Server-Side%></label>
@@ -241,15 +248,23 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 		if (box) box.style.display = (box.style.display === "none") ? "block" : "none";
 	}
 
+	function pwEnsureUploadModalInBody() {
+		var modal = document.getElementById("upload-modal");
+		if (modal && modal.parentNode && modal.parentNode !== document.body) {
+			document.body.appendChild(modal);
+		}
+		return modal;
+	}
+
 	function pwOpenStagedRestoreModal(titleText, stageToken, summary) {
 		if (typeof window.pwSyncNativeTheme === "function") window.pwSyncNativeTheme();
+		var modal = pwEnsureUploadModalInBody();
 		pwStagedToken = stageToken || "";
 		var ttl = document.getElementById("pw_restore_modal_title");
 		if (ttl) ttl.textContent = titleText || "<%:Restore Backup File%>";
 		var fbox = document.getElementById("pw_restore_file_box");
 		if (fbox) fbox.style.display = stageToken ? "none" : "";
 		pwRenderRestoreSummary(summary);
-		var modal = document.getElementById("upload-modal");
 		if (modal) modal.classList.add("is-open");
 	}
 
@@ -260,7 +275,9 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 		sbox.style.display = "block";
 		var badges = [];
 		if (s.version) badges.push('<span class="pw-pill pw-pill-slate">v' + pwBkEsc(s.version) + '</span>');
-		badges.push('<span class="pw-pill pw-pill-blue"><%:Nodes%>: ' + (s.nodes_count || 0) + ' · <%:Subscriptions%>: ' + (s.subs_count || 0) + '</span>');
+		var mCnt = (typeof s.manual_nodes_count === "number") ? s.manual_nodes_count : (s.nodes_count || 0);
+		var subNCnt = (typeof s.sub_nodes_count === "number") ? s.sub_nodes_count : 0;
+		badges.push('<span class="pw-pill pw-pill-blue"><%:Manual Nodes%>: ' + mCnt + ' · <%:Subscriptions%>: ' + (s.subs_count || 0) + (subNCnt > 0 ? (' (' + subNCnt + ' <%:Nodes%>)') : '') + '</span>');
 		badges.push('<span class="pw-pill pw-pill-green"><%:Shunt Rules%>: ' + (s.shunt_rules_count || 0) + (s.acl_count ? (' · <%:Device Rules%>: ' + s.acl_count) : '') + '</span>');
 		if (s.has_server) badges.push('<span class="pw-pill pw-pill-purple"><%:Server-Side%></span>');
 		if (s.is_redacted) badges.push('<span class="pw-pill pw-pill-amber">🛡 <%:Redacted Backup%></span>');
@@ -289,6 +306,14 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 					+ dRows.join(" · ")
 					+ '</div>';
 			}
+			if (Array.isArray(s.diff_items) && s.diff_items.length > 0) {
+				var itemPills = s.diff_items.map(function(it) {
+					var pCls = (it.op === "add") ? "pw-pill-green" : ((it.op === "del") ? "pw-pill-red" : "pw-pill-amber");
+					var sym = (it.op === "add") ? "+" : ((it.op === "del") ? "−" : "~");
+					return '<span class="pw-pill ' + pCls + '" style="font-size:10.5px;">' + sym + ' ' + pwBkEsc(it.cat) + ': ' + pwBkEsc(it.label) + '</span>';
+				}).join("");
+				diffHtml += '<div style="margin-top:5px;display:flex;flex-wrap:wrap;gap:4px 6px;">' + itemPills + '</div>';
+			}
 		}
 		var redactWarn = s.is_redacted
 			? '<div style="margin-top:6px;color:#d97706;font-size:11.5px;font-weight:600;">⚠ <%:This archive is a redacted export (passwords & subscription URLs were stripped). Restore Shunt/DNS rules only, or choose Merge mode.%></div>'
@@ -301,7 +326,8 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 		if (upBtn) upBtn.disabled = (s.uci_valid === false);
 
 		document.querySelectorAll(".pw-res-mod").forEach(function(chk) {
-			if (chk.value === "nodes_subs") chk.checked = ((s.nodes_count || 0) + (s.subs_count || 0)) > 0;
+			if (chk.value === "manual_nodes") chk.checked = ((typeof s.manual_nodes_count === "number") ? s.manual_nodes_count : (s.nodes_count || 0)) > 0;
+			else if (chk.value === "subscriptions") chk.checked = ((s.subs_count || 0) + (s.sub_nodes_count || 0)) > 0;
 			else if (chk.value === "shunt_rules") chk.checked = ((s.shunt_rules_count || 0) + (s.acl_count || 0)) > 0 || !!s.has_rule_files;
 			else if (chk.value === "dns_system") chk.checked = !!s.has_dns_system;
 			else if (chk.value === "server") chk.checked = !!s.has_server;
@@ -309,6 +335,7 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 	}
 
 	function show_upload_win() {
+		var modal = pwEnsureUploadModalInBody();
 		pwStagedToken = "";
 		var ttl = document.getElementById("pw_restore_modal_title");
 		if (ttl) ttl.textContent = "<%:Restore Backup File%>";
@@ -316,7 +343,6 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 		if (fbox) fbox.style.display = "";
 		document.getElementById("pw_restore_summary_box").style.display = "none";
 		if (typeof window.pwSyncNativeTheme === "function") window.pwSyncNativeTheme();
-		var modal = document.getElementById("upload-modal");
 		if (modal) {
 			modal.classList.add("is-open");
 			var f = document.getElementById("ulfile");
@@ -412,7 +438,16 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 			.then(function(res) {
 				if (res && res.status === "success") {
 					close_upload_win();
-					if (window.pwToast) window.pwToast("<%:Backup restored successfully! KWall is reloading in the background.%>", "ok");
+					var extraNote = "";
+					if (res.report) {
+						if (Array.isArray(res.report.skipped_empty_cats) && res.report.skipped_empty_cats.length > 0) {
+							extraNote += " · <%:Preserved non-empty local modules for empty archive sections%>";
+						}
+						if (res.report.repairs && res.report.repairs.global_node) {
+							extraNote += " · <%:Auto-repaired dangling active node%> → " + res.report.repairs.global_node.to;
+						}
+					}
+					if (window.pwToast) window.pwToast("<%:Backup restored successfully! KWall is reloading in the background.%>" + extraNote, "ok");
 					window.location.href = '<%=api.url("settings")%>';
 				} else {
 					throw new Error((res && res.message) || "<%:Restore failed%>");
@@ -450,7 +485,7 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 				window.URL.revokeObjectURL(url);
 			})
 			.catch(function(err) { if (window.pwToast) window.pwToast(err.message, "err"); else alert(err.message); })
-			.finally(function() { if (btn) btn.disabled = !!(lastSummary && lastSummary.uci_valid === false); });
+			.finally(function() { if (btn) btn.disabled = false; });
 	}
 
 	function dl_redacted_diagnostics(btn) {
@@ -472,7 +507,7 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 			window.URL.revokeObjectURL(url);
 		})
 		.catch(function(err) { if (window.pwToast) window.pwToast(err.message, "err"); else alert(err.message); })
-		.finally(function() { if (btn) btn.disabled = !!(lastSummary && lastSummary.uci_valid === false); });
+		.finally(function() { if (btn) btn.disabled = false; });
 	}
 
 	function pwRenderSnapshots(list) {
@@ -505,6 +540,179 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 		}).join("");
 	}
 
+	var pwWdLoaded = false;
+	function pwAppendWdFormCreds(fd) {
+		var u = document.getElementById("pw_wd_url");
+		var d = document.getElementById("pw_wd_dir");
+		var usr = document.getElementById("pw_wd_user");
+		var pwd = document.getElementById("pw_wd_pass");
+		if (u && u.value.trim()) fd.append("webdav_url", u.value.trim());
+		if (d && d.value.trim()) fd.append("webdav_dir", d.value.trim());
+		if (usr && usr.value.trim()) fd.append("webdav_user", usr.value.trim());
+		if (pwd && pwd.value) fd.append("webdav_password", pwd.value);
+	}
+
+	function pwLoadWebdavConfig() {
+		XHR.get('<%=api.url("webdav_action")%>', { act: "get_config" }, function(x, res) {
+			if (!x || x.status !== 200 || !res || !res.ok) return;
+			pwWdLoaded = true;
+			var u = document.getElementById("pw_wd_url");
+			var d = document.getElementById("pw_wd_dir");
+			var usr = document.getElementById("pw_wd_user");
+			var pwd = document.getElementById("pw_wd_pass");
+			var pill = document.getElementById("pw_wd_status_pill");
+			if (u) u.value = res.webdav_url || "";
+			if (d) d.value = res.webdav_dir || "KWall_Backup";
+			if (usr) usr.value = res.webdav_user || "";
+			if (pwd && res.has_password) {
+				pwd.value = "";
+				pwd.placeholder = "<%:Saved (leave blank to keep existing)%>";
+			}
+			if (pill && res.webdav_url) {
+				pill.style.display = "inline-flex";
+				pill.className = "pw-pill pw-pill-green";
+				pill.textContent = "✓ " + (res.webdav_dir || "KWall_Backup");
+			}
+		});
+	}
+
+	window.pwToggleWebdavCfg = function() {
+		var box = document.getElementById("pw_wd_cfg_box");
+		if (!box) return;
+		if (!pwWdLoaded) pwLoadWebdavConfig();
+		box.style.display = (box.style.display === "none") ? "block" : "none";
+	};
+
+	window.pwRenderCloudBackups = function(list) {
+		var box = document.getElementById("pw_wd_cloud_list");
+		if (!box) return;
+		box.style.display = "flex";
+		if (!list || !list.length) {
+			box.innerHTML = '<div style="font-size:12px;opacity:0.7;"><%:No cloud backup archives found in this WebDAV directory yet.%></div>';
+			return;
+		}
+		box.innerHTML = list.map(function(it) {
+			return '<div class="pw-snap-item">'
+				+ '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:7px;">'
+				+ '<b>☁ ' + pwBkEsc(it.name) + '</b>'
+				+ (it.size > 0 ? ('<span style="opacity:0.68;font-size:11.5px;">' + pwFmtBkSize(it.size) + '</span>') : '')
+				+ (it.last_modified ? ('<span style="opacity:0.62;font-size:11px;">' + pwBkEsc(it.last_modified) + '</span>') : '')
+				+ '</div>'
+				+ '<div style="display:inline-flex;gap:6px;">'
+				+ '<button type="button" class="btn cbi-button cbi-button-apply" style="margin:0 !important;padding:1px 9px;font-size:12px;" data-cn="' + pwBkEsc(it.name) + '" onclick="pwStageCloudBackup(this.getAttribute(\'data-cn\'), this)"><%:Restore…%></button>'
+				+ '<button type="button" class="btn cbi-button cbi-button-remove" style="margin:0 !important;padding:1px 8px;font-size:12px;" data-cn="' + pwBkEsc(it.name) + '" onclick="pwDeleteCloudBackup(this.getAttribute(\'data-cn\'))">×</button>'
+				+ '</div></div>';
+		}).join("");
+	};
+
+	window.pwWebdavSaveAndTest = function(btn) {
+		if (btn) btn.disabled = true;
+		var fd = new FormData();
+		fd.append("act", "save_and_test");
+		pwAppendWdFormCreds(fd);
+		fetch('<%=api.url("webdav_action")%>', { method: "POST", body: fd })
+			.then(function(r) { return r.json(); })
+			.then(function(res) {
+				if (res && res.ok) {
+					if (window.pwToast) window.pwToast("☁ " + (res.message || "OK"), "ok");
+					pwLoadWebdavConfig();
+				} else {
+					var em = (res && res.message) || "<%:Error%>";
+					if (window.pwToast) window.pwToast(em, "err"); else alert(em);
+				}
+			})
+			.finally(function() { if (btn) btn.disabled = false; });
+	};
+
+	window.pwWebdavUploadNow = function(btn) {
+		if (btn) btn.disabled = true;
+		var fd = new FormData();
+		fd.append("act", "upload");
+		pwAppendWdFormCreds(fd);
+		fetch('<%=api.url("webdav_action")%>', { method: "POST", body: fd })
+			.then(function(r) { return r.json(); })
+			.then(function(res) {
+				if (res && res.ok) {
+					if (window.pwToast) window.pwToast("☁ <%:Uploaded to WebDAV%>: " + (res.uploaded || ""), "ok");
+					if (Array.isArray(res.list)) window.pwRenderCloudBackups(res.list);
+				} else {
+					var cfgBox = document.getElementById("pw_wd_cfg_box");
+					if (cfgBox && cfgBox.style.display === "none") cfgBox.style.display = "block";
+					var em = (res && res.message) || "<%:Error%>";
+					if (window.pwToast) window.pwToast(em, "warn"); else alert(em);
+				}
+			})
+			.finally(function() { if (btn) btn.disabled = false; });
+	};
+
+	window.pwWebdavRefreshList = function(btn) {
+		if (btn) btn.disabled = true;
+		var fd = new FormData();
+		fd.append("act", "list");
+		pwAppendWdFormCreds(fd);
+		fetch('<%=api.url("webdav_action")%>', { method: "POST", body: fd })
+			.then(function(r) { return r.json(); })
+			.then(function(res) {
+				if (res && res.ok) {
+					window.pwRenderCloudBackups(res.list || []);
+				} else {
+					var cfgBox = document.getElementById("pw_wd_cfg_box");
+					if (cfgBox && cfgBox.style.display === "none") cfgBox.style.display = "block";
+					var em = (res && res.message) || "<%:Error%>";
+					if (window.pwToast) window.pwToast(em, "warn"); else alert(em);
+				}
+			})
+			.finally(function() { if (btn) btn.disabled = false; });
+	};
+
+	window.pwStageCloudBackup = function(name, btn) {
+		if (!name) return;
+		if (btn) btn.disabled = true;
+		var fd = new FormData();
+		fd.append("act", "stage_cloud");
+		fd.append("name", name);
+		pwAppendWdFormCreds(fd);
+		fetch('<%=api.url("webdav_action")%>', { method: "POST", body: fd })
+			.then(function(r) { return r.json(); })
+			.then(function(res) {
+				if (res && res.ok && res.status === "ready") {
+					pwOpenStagedRestoreModal("☁ <%:Restore from WebDAV Cloud%> · " + name, res.stage_token, res.summary);
+				} else {
+					var em = (res && res.message) || "<%:Error%>";
+					if (window.pwToast) window.pwToast(em, "err"); else alert(em);
+				}
+			})
+			.finally(function() { if (btn) btn.disabled = false; });
+	};
+
+	window.pwDeleteCloudBackup = function(name) {
+		if (!name) return;
+		var doDel = function() {
+			var fd = new FormData();
+			fd.append("act", "delete_cloud");
+			fd.append("name", name);
+			pwAppendWdFormCreds(fd);
+			fetch('<%=api.url("webdav_action")%>', { method: "POST", body: fd })
+				.then(function(r) { return r.json(); })
+				.then(function(res) {
+					if (res && res.ok) {
+						if (window.pwToast) window.pwToast("<%:Cloud backup deleted.%>", "ok");
+						window.pwWebdavRefreshList();
+					} else {
+						var em = (res && res.message) || "<%:Error%>";
+						if (window.pwToast) window.pwToast(em, "err");
+					}
+				});
+		};
+		if (window.pwConfirmModal) {
+			window.pwConfirmModal({ title: "<%:Delete this cloud backup from WebDAV?%>", message: name, confirmText: "<%:Delete%>", cancelText: "<%:Cancel%>", danger: true, onConfirm: doDel });
+		} else if (confirm("<%:Delete this cloud backup from WebDAV?%> " + name)) {
+			doDel();
+		}
+	};
+
+	document.addEventListener("DOMContentLoaded", function() { setTimeout(pwLoadWebdavConfig, 120); });
+
 	function pwLoadSnapshots() {
 		XHR.get('<%=api.url("snapshot_action")%>', { act: "list" }, function(x, res) {
 			if (x && x.status === 200 && res && res.ok) pwRenderSnapshots(res.list);
@@ -521,7 +729,7 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 				if (res && res.ok) { pwRenderSnapshots(res.list); if (window.pwToast) window.pwToast("<%:Snapshot created.%>", "ok"); }
 				else alert((res && res.message) || "<%:Error%>");
 			})
-			.finally(function() { if (btn) btn.disabled = !!(lastSummary && lastSummary.uci_valid === false); });
+			.finally(function() { if (btn) btn.disabled = false; });
 	}
 
 	function pwDeleteSnapshot(name) {
@@ -576,6 +784,7 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 
 	var pw_show_url = '<%=api.url("show")%>';
 	document.addEventListener("DOMContentLoaded", function() {
+		pwEnsureUploadModalInBody();
 		var uEl = document.getElementById("_pw_show_url");
 		if (uEl) {
 			uEl.href = pw_show_url;
@@ -590,146 +799,6 @@ local is_hidden = (map:get("@global[0]", "hide_from_luci") == "1")
 			window.location.href = '<%=api.url("hide")%>';
 		}
 	}
-	
-	var pwWuiState = null;
-	var pwWuiPollTimer = null;
-
-	function pwLoadClashWebUiStatus() {
-		var badge = document.getElementById("pw_wui_badge");
-		if (!badge) return;
-		XHR.get('<%=api.url("clash_panel_action")%>', { act: "status" }, function(x, res) {
-			if (!x || x.status !== 200 || !res || !res.ok) return;
-			pwWuiState = res;
-			var stBadge = document.getElementById("pw_wui_storage");
-			var openBtn = document.getElementById("pw_wui_open_btn");
-			var dlBtn = document.getElementById("pw_wui_dl_btn");
-			var lanBtn = document.getElementById("pw_wui_lan_btn");
-			var rmBtn = document.getElementById("pw_wui_rm_btn");
-			var logBox = document.getElementById("pw_wui_log");
-
-			if (res.downloading) {
-				badge.className = "pw-pill pw-pill-amber";
-				badge.textContent = "⏳ <%:Downloading panel in background...%>";
-				if (dlBtn) dlBtn.disabled = true;
-				if (logBox && res.log_tail) {
-					logBox.style.display = "block";
-					logBox.textContent = res.log_tail;
-				}
-				if (!pwWuiPollTimer) {
-					pwWuiPollTimer = setInterval(function() {
-						if (!document.hidden) pwLoadClashWebUiStatus();
-					}, 2000);
-				}
-			} else {
-				if (pwWuiPollTimer) { clearInterval(pwWuiPollTimer); pwWuiPollTimer = null; }
-				if (dlBtn) dlBtn.disabled = false;
-				if (res.installed) {
-					badge.className = res.lan_enabled ? "pw-pill pw-pill-green" : "pw-pill pw-pill-amber";
-					badge.textContent = res.lan_enabled ? "✓ <%:Installed & LAN Ready%>" : "<%:Installed (LAN Access Paused)%>";
-					if (stBadge) {
-						stBadge.style.display = "";
-						var szStr = res.size_kb > 1024 ? ((res.size_kb / 1024).toFixed(1) + " MB") : (res.size_kb + " KB");
-						stBadge.textContent = (res.storage === "tmp" ? "/tmp RAM · " : "/etc Flash · ") + szStr;
-					}
-				} else {
-					badge.className = "pw-pill pw-pill-slate";
-					badge.textContent = "<%:Not Installed%>";
-					if (stBadge) stBadge.style.display = "none";
-				}
-				if (logBox && res.log_tail && res.log_tail.indexOf("ERROR:") >= 0) {
-					logBox.style.display = "block";
-					logBox.textContent = res.log_tail;
-				} else if (logBox && res.installed) {
-					logBox.style.display = "none";
-				}
-			}
-			if (openBtn) openBtn.style.display = (res.installed && res.lan_enabled && res.running && res.api_port) ? "" : "none";
-			if (lanBtn) {
-				lanBtn.style.display = res.installed ? "" : "none";
-				lanBtn.textContent = res.lan_enabled ? "<%:Pause LAN Access%>" : "<%:Enable LAN Access%>";
-			}
-			if (rmBtn) rmBtn.style.display = res.installed ? "" : "none";
-		});
-	}
-
-	window.pwOpenClashWebUi = function() {
-		if (!pwWuiState || !pwWuiState.api_port) return;
-		var host = window.location.hostname;
-		var port = pwWuiState.api_port;
-		var sec = pwWuiState.secret || "";
-		var url = "http://" + (host.indexOf(":") >= 0 ? ("[" + host + "]") : host) + ":" + port
-			+ "/ui/#/setup?http=true&hostname=" + encodeURIComponent(host)
-			+ "&port=" + encodeURIComponent(port)
-			+ (sec ? ("&secret=" + encodeURIComponent(sec)) : "");
-		window.open(url, "_blank", "noopener");
-	};
-
-	window.pwDownloadClashWebUi = function(btn) {
-		if (btn) btn.disabled = true;
-		var logBox = document.getElementById("pw_wui_log");
-		if (logBox) { logBox.style.display = "block"; logBox.textContent = "⏳ <%:Starting multi-mirror Zashboard download...%>"; }
-		var fd = new FormData();
-		fd.append("act", "download");
-		fetch('<%=api.url("clash_panel_action")%>', { method: "POST", body: fd })
-			.then(function() { pwLoadClashWebUiStatus(); })
-			.catch(function() { if (btn) btn.disabled = false; });
-	};
-
-	window.pwUploadClashWebUiZip = async function(inp) {
-		var file = inp && inp.files && inp.files[0];
-		if (!file) return;
-		if (!/\.zip$/i.test(file.name)) {
-			alert("<%:Please select a .zip panel bundle (e.g. Zashboard dist.zip).%>");
-			inp.value = "";
-			return;
-		}
-		var logBox = document.getElementById("pw_wui_log");
-		if (logBox) { logBox.style.display = "block"; logBox.textContent = "⏳ <%:Uploading & verifying ZIP archive...%>"; }
-		var chunkSize = 65536;
-		var total = Math.max(1, Math.ceil(file.size / chunkSize));
-		var uid = "";
-		try {
-			for (var i = 0; i < total; i++) {
-				var buf = await file.slice(i * chunkSize, Math.min(file.size, (i + 1) * chunkSize)).arrayBuffer();
-				var fd = new FormData();
-				fd.append("act", "upload_chunk");
-				fd.append("chunk", arrayBufferToBase64(buf));
-				fd.append("chunk_index", i);
-				fd.append("total_chunks", total);
-				if (uid) fd.append("upload_id", uid);
-				var r = await fetch('<%=api.url("clash_panel_action")%>', { method: "POST", body: fd });
-				var j = await r.json();
-				if (!j || !j.ok) throw new Error((j && j.message) || "Upload failed");
-				if (j.upload_id) uid = j.upload_id;
-			}
-			if (logBox) logBox.style.display = "none";
-			if (window.pwToast) window.pwToast("✓ <%:Web Panel installed successfully%>", "ok");
-			setTimeout(pwLoadClashWebUiStatus, 450);
-		} catch (err) {
-			if (logBox) { logBox.style.display = "block"; logBox.textContent = "ERROR: " + (err.message || err); }
-		} finally {
-			inp.value = "";
-		}
-	};
-
-	window.pwToggleClashWebUiLan = function() {
-		if (!pwWuiState) return;
-		var fd = new FormData();
-		fd.append("act", "toggle_lan");
-		fd.append("enable", pwWuiState.lan_enabled ? "0" : "1");
-		fetch('<%=api.url("clash_panel_action")%>', { method: "POST", body: fd })
-			.then(function() { setTimeout(pwLoadClashWebUiStatus, 400); });
-	};
-
-	window.pwRemoveClashWebUi = function() {
-		if (!confirm("<%:Remove locally hosted Web Panel files and disable LAN Clash API port exposure?%>")) return;
-		var fd = new FormData();
-		fd.append("act", "remove");
-		fetch('<%=api.url("clash_panel_action")%>', { method: "POST", body: fd })
-			.then(function() { setTimeout(pwLoadClashWebUiStatus, 400); });
-	};
-
-	document.addEventListener("DOMContentLoaded", pwLoadClashWebUiStatus);
 
 	//]]>
 </script>

@@ -5,8 +5,7 @@ local map = self.map
 local api = map.api
 local config = map.config
 
-local has_singbox = api.finded_com("sing-box") or ""
-local has_hysteria2 = api.finded_com("hysteria") or ""
+local has_singbox = api.finded_com("sing-box") or "1"
 
 local current_node = map:get(section) or {}
 local lsm_cfg = {
@@ -16,13 +15,13 @@ local lsm_cfg = {
 	current_type = current_node.type or "",
 	gen_url = api.url("gen_client_config"),
 	has_singbox = tostring(has_singbox),
-	has_hysteria2 = tostring(has_hysteria2),
-	ss_type = has_singbox ~= "" and "sing-box" or "",
-	trojan_type = has_singbox ~= "" and "sing-box" or "",
-	vmess_type = has_singbox ~= "" and "sing-box" or "",
-	vless_type = has_singbox ~= "" and "sing-box" or "",
-	hysteria2_type = tostring(api.get_core("hysteria2_type", {{has_hysteria2 ~= "" and has_hysteria2 or nil, "hysteria2"}, {has_singbox ~= "" and has_singbox or nil, "sing-box"}}) or ""),
-	other_type = has_singbox ~= "" and "sing-box" or "",
+	has_hysteria2 = "",
+	ss_type = "sing-box",
+	trojan_type = "sing-box",
+	vmess_type = "sing-box",
+	vless_type = "sing-box",
+	hysteria2_type = "sing-box",
+	other_type = "sing-box",
 	i18n = {
 		qr_too_long = translate("Share URL is too long to generate a QR code."),
 		fatal_get = translate("Fatal on get option, please help in debug:") .. " ",
@@ -32,12 +31,14 @@ local lsm_cfg = {
 		paste_here = translate("Paste Share URL Here"),
 		invalid_fmt = translate("Invalid Share URL Format"),
 		import_ok = translate("Import Finished"),
+		deprecated_cipher = translate("Deprecated Shadowsocks cipher rejected by Sing-Box (switch to aes-128-gcm / chacha20-ietf-poly1305 / 2022-blake3):"),
+		qr_no_code = translate("No QR code detected in this image; please try a clearer screenshot."),
 	},
 }
 -%>
 <script type="text/javascript">window.KW_LSM_CFG = <%=(json.stringify(lsm_cfg)):gsub("</", "<\/")%>;</script>
 <script type="text/javascript" src="<%=resource%>/view/<%=api.appname%>/qrcode.min.js?v=<%=pcdata(api.get_version())%>"></script>
-<script type="text/javascript" src="<%=resource%>/view/<%=api.appname%>/link-share.js?v=<%=pcdata(api.get_version())%>"></script>
+<script type="text/javascript" src="<%=resource%>/view/<%=api.appname%>/link-share.js?v=<%=pcdata(api.get_version())%>.r80"></script>
 <style>
 .share-toolbar {
 	display: inline-block;
@@ -71,6 +72,7 @@ local lsm_cfg = {
 	<div class="toolbar-buttons">
 		<% if not current_node.protocol or not current_node.protocol:find("^_") then -%>
 		<input id="fromUrlBtn" type="button" class="btn cbi-button cbi-button-apply" value='<%:From Share URL%>' onclick="return tofromUrl()" />
+		<label id="fromQrImgLbl" class="btn cbi-button cbi-button-neutral" style="display:none;cursor:pointer;margin-bottom:2px;">📷 <%:Scan QR Image%><input type="file" accept="image/*" style="display:none;" onchange="if(this.files&&this.files[0]&&window.pwScanNodeConfigQr)window.pwScanNodeConfigQr(this.files[0]);this.value='';" /></label>
 		<input id="exportUrlBtn" type="button" class="btn cbi-button cbi-button-apply" value='<%:Build Share URL%>' onclick="return exportUrl(this, '<%=self.option%>', '<%=self.value%>')" />
 		<input id="genQrcodeBtn" type="button" class="btn cbi-button cbi-button-apply" value='<%:Generate QRCode%>' onclick="return genQrcode(this, '<%=self.option%>', '<%=self.value%>')" />
 		<% end -%>
@@ -83,4 +85,24 @@ local lsm_cfg = {
 		<span id="<%=self.option%>-status" class="status-text"></span>
 	</div>
 </div>
+<script type="text/javascript">
+(function(){
+	if (window.pwHasNativeQrDecoder && window.pwHasNativeQrDecoder()) {
+		var lbl = document.getElementById("fromQrImgLbl");
+		if (lbl) lbl.style.display = "inline-block";
+	}
+	window.pwScanNodeConfigQr = function(file) {
+		if (!file || typeof window.pwDecodeQrImageFile !== "function") return;
+		window.pwDecodeQrImageFile(file, function(ok, text) {
+			if (!ok || !text) {
+				var m = (window.KW_LSM_CFG && window.KW_LSM_CFG.i18n && window.KW_LSM_CFG.i18n.qr_no_code) || "No QR code detected";
+				if (window.pwToast) window.pwToast(m, "warn"); else alert(m);
+				return;
+			}
+			var firstLine = String(text).split(/\r?\n/)[0].trim();
+			if (typeof window.fromUrl === "function") window.fromUrl(firstLine);
+		});
+	};
+})();
+</script>
 <%+cbi/valuefooter%>

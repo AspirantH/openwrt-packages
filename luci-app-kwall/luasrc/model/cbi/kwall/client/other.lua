@@ -66,11 +66,6 @@ api.ensure_singleton_sections()
 m = Map()
 m:appendTemplate("/cbi/nodes_listvalue_com")
 
-local global_sec_id = "@global[0]"
-m:foreach("global", function(gs)
-	global_sec_id = gs[".name"]
-	return false
-end)
 local gother_sec_id = "@global_other[0]"
 m:foreach("global_other", function(go)
 	gother_sec_id = go[".name"]
@@ -112,7 +107,18 @@ if has_singbox then
 end
 s_global:tab("Socks", socks_tab_title)
 s_global:tab("maintain", translate("System & Maintain"))
-s_global:tab("app_update", translate("App Update"))
+local _req_other_tab = tostring(luci.http.formvalue("tab") or ""):lower()
+if _req_other_tab == "app_update" or _req_other_tab == "maintain" then
+	s_global.selected_tab = "maintain"
+elseif _req_other_tab == "socks" then
+	s_global.selected_tab = "Socks"
+elseif _req_other_tab == "forwarding" then
+	s_global.selected_tab = "forwarding"
+elseif _req_other_tab == "core" and has_singbox then
+	s_global.selected_tab = "core"
+elseif _req_other_tab == "adv" then
+	s_global.selected_tab = "adv"
+end
 
 -- 1. Sub-Tab: Advanced DNS (adv)
 
@@ -326,10 +332,18 @@ o.rmempty = false
 
 o = s_global:taboption("adv", ListValue, "chinadns_ng_default_tag", translate("Default DNS"))
 o.default = "none"
-o:value("gfw", translate("Remote DNS"))
-o:value("chn", translate("Direct DNS"))
+o.rmempty = false
 o:value("none", translate("Smart, Do not accept no-ip reply from Direct DNS"))
 o:value("none_noip", translate("Smart, Accept no-ip reply from Direct DNS"))
+o:value("gfw", translate("Remote DNS"))
+o:value("chn", translate("Direct DNS"))
+o.cfgvalue = function(self, section)
+	local val = ListValue.cfgvalue(self, section)
+	if not val or val == "" or val == "smart" then
+		return "none"
+	end
+	return val
+end
 o.description = "<ul>"
 	.. "<li>" .. translate("When not matching any domain name list:") .. "</li>"
 	.. "<li>" .. translate("Remote DNS: Can avoid more DNS leaks, but some domestic domain names maybe to proxy!") .. "</li>"
@@ -344,6 +358,43 @@ o = s_global:taboption("adv", Flag, "dns_redirect", translate("DNS Redirect"), t
 o.default = "1"
 o.rmempty = false
 
+if has_singbox then
+	o = s_global:taboption("adv", Flag, "block_browser_doh", translate("Block LAN Browser Private DoH (Anti-Bypass)"),
+		translate("Reject LAN client browser Secure DNS (DoH/DoT on ports 443/853) with immediate TCP RST and Firefox canary NXDOMAIN so browsers fall back to router UDP 53 FakeIP/shunting without affecting router-own DoH upstreams."))
+	o.default = "0"
+	o.rmempty = false
+
+	o = s_global:taboption("adv", DynamicList, "browser_doh_domains", translate("Blocked Browser DoH Domains"),
+		translate("Exact or suffix domain list for LAN browser DoH rejection (leave default list or add custom DoH endpoints such as dns.nextdns.io)."))
+	o:depends("block_browser_doh", "1")
+	o.placeholder = "dns.nextdns.io"
+	o.cfgvalue = function(self, section)
+		local val = DynamicList.cfgvalue(self, section)
+		if type(val) == "table" and #val > 0 then return val end
+		if type(val) == "string" and api.trim(val) ~= "" then return { val } end
+		return api.DEFAULT_BROWSER_DOH_SUFFIXES
+	end
+	o.validate = function(self, value)
+		if type(value) == "table" then
+			local out = {}
+			for _, item in ipairs(value) do
+				local c = api.sanitize_browser_doh_domain(item)
+				if not c then
+					return nil, translate("Not valid domain name, please re-enter!")
+				end
+				out[#out + 1] = c
+			end
+			return out
+		end
+		local c = api.sanitize_browser_doh_domain(value)
+		if not c then
+			return nil, translate("Not valid domain name, please re-enter!")
+		end
+		return c
+	end
+	api.preserve_when_hidden(o, "block_browser_doh", "1")
+end
+
 o = s_global:taboption("adv", Flag, "dns_coop_enable", translate("External DNS Co-op Mode (AdGuardHome / MosDNS)"),
 	translate("Skip port-53 firewall hijacking and system Dnsmasq restarts, exposing KWall's clean shunted DNS on a fixed local port so AdGuardHome / MosDNS can listen on port 53 and keep real LAN client IPs."))
 o.default = "0"
@@ -357,6 +408,8 @@ o = s_global:taboption("adv", Value, "dns_coop_port", translate("Fixed Shunt DNS
 o.datatype = "port"
 o.default = "1253"
 o.placeholder = "1253"
+o:depends("dns_coop_enable", "1")
+api.preserve_when_hidden(o, "dns_coop_enable", "1")
 
 if has_singbox then
 	o = s_global:taboption("adv", Value, "remote_dns_client_ip", translate("EDNS Client Subnet"))
@@ -381,6 +434,16 @@ o.default = "0"
 
 o = s_global:taboption("adv", Flag, "flush_set_on_reboot", translate("Clear NFTSET on Reboot"), translate("Clear NFTSET on service reboot. This may increase reboot time."))
 o.default = "0"
+
+if has_singbox then
+	o = s_global:taboption("adv", MultiValue, "fakeip_bypass_presets", translate("Always-Real-IP Scene Presets (Bypass FakeIP)"),
+		translate("Force real IP DNS answers for latency/STUN/certificate-sensitive services while keeping FakeIP fast routing for everything else (zero stock rule file modification)."))
+	o.widget = "checkbox"
+	o:value("game_console", "🎮 " .. translate("Console Gaming & STUN (Switch / PS5 / Xbox / Steam)"))
+	o:value("voice_webrtc", "📞 " .. translate("Google Voice / WebRTC / Discord STUN"))
+	o:value("apple_push", "🍎 " .. translate("Apple Push / Time / GS Activation"))
+	o:value("cn_banking", "🏦 " .. translate("Domestic Banking / Payment / Gov Cert-Pinned Apps"))
+end
 
 local o_dns_ov_col = s_global:taboption("adv", DummyValue, "_dns_overrides_collapse", translate("Per-Domain DNS Overrides"))
 o_dns_ov_col.rawhtml = true
@@ -413,7 +476,7 @@ o_dns_ov_col.cfgvalue = function(self, section)
 end
 
 o = s_global:taboption("adv", TextValue, "dns_overrides", translate("DNS Override Rules"),
-	translate("One rule per line: <code>domain target [direct|proxy]</code>. Matches ahead of FakeIP and persists across subscription switches.<br />Examples: <code>netflix.com,nflxvideo.net 154.12.x.x direct</code> (Unlock DNS) · <code>nas.home.arpa 192.168.1.10</code> (Static IP) · <code>telemetry.example.com rcode://nxdomain</code>"))
+	translate("One rule per line: <code>domain target [direct|proxy]</code> or Surfboard <code>domain = server:dns / alias</code>. Matches ahead of FakeIP.<br />Examples: <code>netflix.com 154.12.x.x direct</code> · <code>*.dev = 192.168.1.10, fd00::10</code> (Multi-IP) · <code>app.home = nas.lan</code> (Local CNAME Alias) · <code>telemetry.example.com rcode://nxdomain</code>"))
 o.rows = 5
 o.wrap = "off"
 o.cfgvalue = function(self, section)
@@ -637,17 +700,6 @@ if has_tproxy_glob then
 	o.default = "1"
 	o.rmempty = false
 
-	local sr_topo = api.detect_bypass_gateway_topology and api.detect_bypass_gateway_topology() or {}
-	local bgw_desc = translate("Enable on-demand source NAT (KWL_SRCNAT masquerade) inside inet kwall strictly for LAN client packets routed back to the main router on direct/bypass paths, fixing half-open asymmetric conntrack drops on single-arm side routers while keeping main routers at zero extra NAT overhead.")
-	if sr_topo.is_side_router then
-		bgw_desc = bgw_desc .. "<br /><span class='pw-pill pw-pill-amber' style='margin-top:4px;display:inline-flex;'>⚡ "
-			.. xml.pcdata(translatef("Detected single-arm side-router topology (LAN gateway %s without dedicated WAN) — recommended to enable.", tostring(sr_topo.lan_gateway or "")))
-			.. "</span>"
-	end
-	o = s_global:taboption("forwarding", Flag, "bypass_gateway_compatible", translate("Side-Router Asymmetric Routing Compatibility"), bgw_desc)
-	o.default = "0"
-	o.rmempty = false
-
 	o = s_global:taboption("forwarding", Flag, "intranet_allowed", translate("Restrict Local Proxy Ports to LAN Only"),
 		translate("Enforce kernel input guard (KWL_INPUT_GUARD) so client transparent-proxy, local SOCKS/HTTP, internal DNS, and Clash API ports accept packets strictly from loopback and LAN private subnets, preventing public IPv6 or DMZ open-proxy exposure (server-side inbound ports are unaffected)."))
 	o.default = "1"
@@ -670,8 +722,15 @@ if has_singbox then
 end
 
 -- 4. Sub-Tab: Local Socks (Socks)
+local o_socks_div = s_global:taboption("Socks", DummyValue, "_div_socks_main", "")
+o_socks_div.template = m:template_path("/cbi/section_divider")
+o_socks_div.divider_title = translate("Local SOCKS5 / HTTP Proxy Server")
+o_socks_div.divider_desc = translate("Expose independent local proxy ports on the router for browser extensions, LAN devices, or upstream chain-proxy detours")
+o_socks_div.is_first = true
+
 o = s_global:taboption("Socks", Flag, "socks_enabled", "Socks " .. translate("Main switch"),
 	translate("Run independent local SOCKS5 / HTTP proxy ports on the router for browser extensions, LAN devices, or upstream chain-proxy detours."))
+o.default = "0"
 o.rmempty = false
 if has_active_socks and m:get("@global[0]", "socks_enabled") ~= "1" then
 	o.description = (o.description or "") .. "<br /><span class='pw-text-warn' style='font-weight:600;'>"
@@ -679,88 +738,15 @@ if has_active_socks and m:get("@global[0]", "socks_enabled") ~= "1" then
 		.. "</span>"
 end
 
--- 6. Sub-Tab: System & Maintain (maintain)
-o = s_global:taboption("maintain", DummyValue, "")
-o.template = m:template_path("/global/backup")
-
--- 7. Sub-Tab: Component Updates (app_update)
-
+-- 5. Sub-Tab: System & Maintain (maintain: Component Status + Package Updates + Backup & Snapshots)
 local com = require "luci.kwall.com"
-local app_sec_id = nil
-m:foreach("global_app", function(ga)
-	app_sec_id = ga[".name"]
-	return false
-end)
-local function ensure_app_sec()
-	if not app_sec_id then
-		app_sec_id = m.uci:add(m.config, "global_app")
-	end
-	return app_sec_id
-end
 
-o = s_global:taboption("app_update", DummyValue, "_app_version_embed")
+o = s_global:taboption("maintain", DummyValue, "_app_version_embed")
 o.template = m:template_path("/app_update/app_version")
 o.com = com
 
-local app_path_fields = {}
-local has_custom_app_path = false
-for _, k in ipairs(com.order) do
-	if k ~= "chinadns-ng" and not com[k].no_bin_path then
-		local opt_k = k:gsub("%-", "_") .. "_file"
-		app_path_fields[#app_path_fields + 1] = opt_k
-		local def_p = com[k].default_path or ("/usr/bin/" .. k)
-		local cur_p = app_sec_id and m:get(app_sec_id, opt_k)
-		if cur_p and cur_p ~= "" and cur_p ~= def_p then
-			has_custom_app_path = true
-		end
-	end
-end
-local app_path_js = '["' .. table.concat(app_path_fields, '","') .. '"]'
-
-o = s_global:taboption("app_update", DummyValue, "_app_paths_collapse", translate("Component Binary Paths"))
-o.rawhtml = true
-o.cfgvalue = function()
-	return string.format([[
-		<button type="button" class="btn cbi-button cbi-button-neutral pw-collapse-btn" id="pw_btn_app_paths"
-			onclick='window.pwToggleCollapsible("pw_btn_app_paths", %s)'
-			data-show-text="%s" data-hide-text="%s">%s ▾</button>
-		<div class="cbi-value-description">%s</div>
-		<script type="text/javascript">
-			document.addEventListener("DOMContentLoaded", function() {
-				if (window.pwInitCollapsibleGroup) {
-					window.pwInitCollapsibleGroup("pw_btn_app_paths", %s, %s);
-				}
-			});
-		</script>
-	]],
-	app_path_js,
-	translate("Customize Binary Paths (e.g. /tmp RAM Run)"),
-	translate("Hide Binary Paths"),
-	translate("Customize Binary Paths (e.g. /tmp RAM Run)"),
-	translate("if you want to run from memory, change the path, /tmp beginning then save the application and update it manually."),
-	app_path_js,
-	has_custom_app_path and "false" or "true")
-end
-
-for _, k in ipairs(com.order) do
-	if k ~= "chinadns-ng" and not com[k].no_bin_path then
-		local v = com[k]
-		local opt_k = k:gsub("%-", "_") .. "_file"
-		local def_p = v.default_path or ("/usr/bin/" .. k)
-		o = s_global:taboption("app_update", Value, opt_k, translatef("%s App Path", v.name))
-		o.default = def_p
-		o.placeholder = def_p
-		o.cfgvalue = function()
-			return (app_sec_id and m:get(app_sec_id, opt_k)) or def_p
-		end
-		o.write = function(self, section, value)
-			m:set(ensure_app_sec(), opt_k, (value and value ~= "") and value or def_p)
-		end
-		o.remove = function()
-			m:set(ensure_app_sec(), opt_k, def_p)
-		end
-	end
-end
+o = s_global:taboption("maintain", DummyValue, "_backup_embed")
+o.template = m:template_path("/global/backup")
 
 -- [[ Mounted Sections for Categorized Sub-Tabs ]] --
 
@@ -802,6 +788,15 @@ o.cfgvalue = function(self, section)
 	return (val ~= "disable" and val ~= "" and val ~= "0") and "443" or "disable"
 end
 
+if has_singbox then
+	o = s:option(ListValue, "udp_not_supported_behaviour", translate("When Active Node Lacks UDP Relay"),
+		translate("Surfboard-style fallback when the active proxy outbound is HTTP-only or explicitly marked udp-relay=false (automatically exempts port 53 DNS and LAN multicast)."))
+	o.default = "default"
+	o:value("default", translate("Keep Core Default"))
+	o:value("direct", translate("Fallback UDP to Direct (DIRECT · Prevents Game/Voice Blackhole)"))
+	o:value("reject", translate("Fast Reject UDP (REJECT · Instant QUIC->TCP Fallback)"))
+end
+
 o = s:option(Flag, "bypass_node", translate("Bypass node IPs"),
 	translate("Disable to apply routing rules to other sites sharing a node's IP address."))
 o.default = "1"
@@ -820,7 +815,7 @@ local has_tproxy, has_ipv6_tproxy = has_tproxy_glob, has_ipv6_tproxy_glob
 if has_tproxy and has_ipv6_tproxy then
 	o = s:option(Flag, "ipv6_tproxy", translate("IPv6 TProxy"),
 		translate("Experimental feature. Ensure your proxy node supports IPv6 outbound, or keep 'Advanced DNS -> Filter Proxy Host IPv6' enabled to prevent AAAA connection timeouts."))
-	o.default = 0
+	o.default = "0"
 	o.rmempty = false
 end
 
@@ -835,6 +830,11 @@ if not api.is_returnhome_mode() then
 	o.default = "1"
 	o.rmempty = false
 end
+
+o = s:option(Flag, "reload_leak_guard", translate("Reload Zero-Leak Shield"),
+	translate("Atomically shield proxied traffic in an isolated kernel guard table during full firewall/core reloads (keeping domestic & LAN direct traffic uninterrupted, rejecting QUIC UDP 443/853 for instant TCP fallback, and cushioning TUN table 106 against WAN fallthrough)."))
+o.default = "1"
+o.rmempty = false
 
 if has_singbox and fs.access("/dev/net/tun") then
 	o = s:option(ListValue, "proxy_engine", translate("Transparent Proxy Engine"),
@@ -939,78 +939,50 @@ end
 
 -- B. Mounted into `core` Tab: Sing-Box Settings
 if has_singbox then
-	local sb_preset_html = string.format([=[
-<div class="pw-sni-preset-bar" style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin:2px 0 8px;">
-	<span style="font-size:12px;font-weight:600;opacity:0.76;">%s</span>
-	<button type="button" class="pw-bare-btn pw-port-chip" data-sni-mode="off" onclick="pwApplySniPreset('off')">%s</button>
-	<button type="button" class="pw-bare-btn pw-port-chip" data-sni-mode="record" onclick="pwApplySniPreset('record')">🛡 %s</button>
-	<button type="button" class="pw-bare-btn pw-port-chip" data-sni-mode="tcp" onclick="pwApplySniPreset('tcp')">⚡ %s</button>
-</div>
-<script type="text/javascript">//<![CDATA[
-(function(){
-	function qField(opt){
-		return document.querySelector('[name="cbid.kwall.@global_singbox[0].' + opt + '"], [id="cbid.kwall.@global_singbox[0].' + opt + '"]')
-			|| document.querySelector('input[type="checkbox"][name$=".' + opt + '"], input[type="text"][name$=".' + opt + '"]');
-	}
-	function fireChange(el){
-		if (!el) return;
-		try { el.dispatchEvent(new Event('change', { bubbles: true })); } catch(e) {}
-		if (typeof window.cbi_d_update === 'function') { try { window.cbi_d_update(); } catch(e) {} }
-	}
-	window.pwSyncSniPresetChips = function(){
-		var rf = qField('record_fragment');
-		var tf = qField('fragment');
-		if (!rf || !tf) return;
-		var mode = tf.checked ? 'tcp' : (rf.checked ? 'record' : 'off');
-		document.querySelectorAll('.pw-sni-preset-bar [data-sni-mode]').forEach(function(btn){
-			btn.classList.toggle('is-active', btn.getAttribute('data-sni-mode') === mode);
-		});
-	};
-	window.pwApplySniPreset = function(mode){
-		var rf = qField('record_fragment');
-		var tf = qField('fragment');
-		if (!rf || !tf) return;
-		rf.checked = (mode === 'record');
-		tf.checked = (mode === 'tcp');
-		fireChange(rf);
-		fireChange(tf);
-		setTimeout(function(){
-			var fb = qField('fragment_fallback_delay');
-			if (mode === 'tcp' && fb && !String(fb.value || '').trim()) {
-				fb.value = '500ms';
-				fireChange(fb);
-			}
-			window.pwSyncSniPresetChips();
-		}, 20);
-	};
-	document.addEventListener('DOMContentLoaded', function(){
-		['record_fragment', 'fragment'].forEach(function(k){
-			var el = qField(k);
-			if (el) el.addEventListener('change', window.pwSyncSniPresetChips);
-		});
-		window.pwSyncSniPresetChips();
-	});
-})();
-//]]></script>]=],
-		xml.pcdata(translate("Anti-SNI Interference Preset:")),
-		xml.pcdata(translate("Standard (Off)")),
-		xml.pcdata(translate("Recommended: TLS Record Fragment")),
-		xml.pcdata(translate("Strong: TCP Segment + 500ms Auto-Fallback"))
-	)
 	s = m:section(NamedSection, "@global_singbox[0]", "global_singbox", "Sing-Box " .. translate("Settings"),
-		(api.get_singbox_version_alert_html() or "") .. sb_preset_html)
+		api.get_singbox_version_alert_html() or "")
 
-	o = s:option(Flag, "record_fragment", "TLS Record " .. translate("Fragment"),
-		translate("Split handshake data into multiple TLS records for better censorship evasion. Low overhead. Recommended to enable first."))
-	o.default = 0
-
-	o = s:option(Flag, "fragment", "TLS TCP " .. translate("Fragment"),
-		translate("Split handshake into multiple TCP segments. Enhances obfuscation but adds latency; automatically skipped on QUIC (Hysteria2/TUIC) and REALITY outbounds."))
-	o.default = 0
+	o = s:option(ListValue, "_tls_fragment_mode", translate("Anti-SNI Fragment Mode"),
+		translate("Split TLS ClientHello handshake data to bypass SNI inspection. Record Fragment adds almost zero latency; TCP Segment is stronger but adds handshake latency. Automatically skipped on REALITY and QUIC (Hysteria2/TUIC) nodes."))
+	o:value("off", translate("Standard (Off)"))
+	o:value("record", translate("TLS Record Fragment (Recommended · Low Overhead)"))
+	o:value("tcp", translate("TLS TCP Segment (Strong · Auto-Fallback)"))
+	o.default = "off"
+	o.rmempty = false
+	o.cfgvalue = function(self, section)
+		local tf = m:get(section, "fragment")
+		local rf = m:get(section, "record_fragment")
+		if tf == "1" then
+			return "tcp"
+		elseif rf == "1" then
+			return "record"
+		end
+		return "off"
+	end
+	o.write = function(self, section, value)
+		if value ~= self:cfgvalue(section) then
+			self.map.changed = true
+		end
+		if value == "tcp" then
+			m:set(section, "fragment", "1")
+			m:set(section, "record_fragment", "0")
+		elseif value == "record" then
+			m:set(section, "record_fragment", "1")
+			m:set(section, "fragment", "0")
+		else
+			m:set(section, "record_fragment", "0")
+			m:set(section, "fragment", "0")
+		end
+	end
+	o.remove = function(self, section)
+		m:set(section, "record_fragment", "0")
+		m:set(section, "fragment", "0")
+	end
 
 	o = s:option(Value, "fragment_fallback_delay", translate("TLS Fragment Fallback Delay"),
 		translate("Maximum wait before falling back when intermediate routers cannot acknowledge split TCP segments (50ms–5000ms, e.g. 500ms). Prevents TLS handshake stalls."))
-	o:depends("fragment", "1")
+	o:depends("_tls_fragment_mode", "tcp")
+	o.default = "500ms"
 	o.placeholder = "500ms"
 	o:value("", translate("Core Default"))
 	o:value("300ms", "300ms (" .. translate("Low Latency") .. ")")
@@ -1048,6 +1020,85 @@ if has_singbox then
 		end
 		return dom
 	end
+
+	o = s:option(Flag, "custom_override_enable", translate("Sing-Box Advanced JSON Merge-Patch Override"),
+		translate("Apply an RFC 7396 JSON Merge-Patch onto the generated Sing-Box config while automatically protecting TPROXY/TUN inbounds, direct/block routing marks, and Clash API bindings. Automatically bypassed if sing-box check fails."))
+	o.default = "0"
+	o.rmempty = false
+
+	o = s:option(ListValue, "custom_override_mode", translate("JSON Merge Priority Mode"),
+		translate("Choose 'Mixin Wins' to override GUI-generated fields, or 'GUI Wins (Default-Fill)' to only supply fallback defaults for fields not set by KWall UI switches."))
+	o.default = "override"
+	o:value("override", translate("Mixin Wins (Override GUI Fields - Default)"))
+	o:value("defaults", translate("GUI Wins (Fill Missing Defaults Only)"))
+	o:depends("custom_override_enable", "1")
+	api.preserve_when_hidden(o, "custom_override_enable", "1")
+
+	o = s:option(TextValue, "custom_override_json", translate("Custom JSON Merge-Patch Object"),
+		translate('Enter a valid JSON object (e.g. {"ntp":{"enabled":true,"server":"ntp.aliyun.com"}}). Outbounds/endpoints/rule_sets arrays merge cleanly by tag.'))
+	o:depends("custom_override_enable", "1")
+	o.rows = 8
+	o.wrap = "off"
+	o.validate = function(self, value)
+		local v = api.trim(tostring(value or ""))
+		if v == "" then return "" end
+		local jsonc = require "luci.jsonc"
+		local parsed = jsonc.parse(v)
+		if type(parsed) ~= "table" or (#parsed > 0) or v:sub(1, 1) ~= "{" then
+			return nil, translate("Custom Override JSON must be a valid JSON object ({ ... }).")
+		end
+		return v
+	end
+
+	local o_ov_chk = s:option(DummyValue, "_custom_override_validate_btn", " ")
+	o_ov_chk:depends("custom_override_enable", "1")
+	o_ov_chk.rawhtml = true
+	o_ov_chk.cfgvalue = function()
+		return string.format([=[
+			<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+				<button type="button" class="btn cbi-button cbi-button-action" style="margin:0 !important;" onclick="pwValidateSingboxOverrideJson(this)">✓ %s</button>
+				<span id="pw_sb_ov_chk_res" style="font-size:12px;"></span>
+			</div>
+			<script type="text/javascript">//<![CDATA[
+			window.pwValidateSingboxOverrideJson = function(btn) {
+				var ta = document.querySelector('textarea[name$=".custom_override_json"]');
+				var resEl = document.getElementById("pw_sb_ov_chk_res");
+				if (!ta || !resEl) return;
+				var raw = ta.value.trim();
+				if (!raw) {
+					resEl.innerHTML = '<span class="pw-pill pw-pill-amber">⚠ %s</span>';
+					return;
+				}
+				if (btn) btn.disabled = true;
+				resEl.innerHTML = '<span style="opacity:0.75;">⏳ %s</span>';
+				var modeSel = document.querySelector('select[name$=".custom_override_mode"]');
+				var fd = new FormData();
+				fd.append("kind", "override");
+				fd.append("override_mode", (modeSel && modeSel.value) ? modeSel.value : "override");
+				fd.append("content", raw);
+				fetch(%q, { method: "POST", body: fd })
+					.then(function(r) { return r.json(); })
+					.then(function(d) {
+						if (d && d.ok) {
+							resEl.innerHTML = '<span class="pw-pill pw-pill-green">✓ ' + (d.message || "OK") + '</span>';
+						} else {
+							var em = (d && d.message) ? String(d.message).replace(/[&<>]/g, function(c){return ({"&":"&amp;","<":"&lt;",">":"&gt;"})[c];}) : "Error";
+							resEl.innerHTML = '<span class="pw-pill pw-pill-red">✕ ' + em + '</span>';
+						}
+					})
+					.catch(function() {
+						resEl.innerHTML = '<span class="pw-pill pw-pill-red">✕ %s</span>';
+					})
+					.finally(function() { if (btn) btn.disabled = false; });
+			};
+			//]]></script>
+		]=],
+		xml.pcdata(translate("Validate with Sing-Box Core")),
+		xml.pcdata(translate("Paste a JSON object first.")),
+		xml.pcdata(translate("Checking with Sing-Box core...")),
+		api.url("validate_singbox_json"),
+		xml.pcdata(translate("Network Error")))
+	end
 end
 
 
@@ -1055,7 +1106,7 @@ end
 s = m:section(NamedSection, "@global_delay[0]", "global_delay", translate("Delay Settings"))
 
 o = s:option(Flag, "start_daemon", translate("Open and close Daemon"))
-o.default = 1
+o.default = "1"
 o.rmempty = false
 
 o = s:option(Value, "start_delay", translate("Delay Start"), translate("Units:seconds"))
@@ -1091,6 +1142,9 @@ o.default = "04:00"
 o.placeholder = "04:00"
 o.datatype = "timehhmm"
 o.forcewrite = true
+o:depends("restart_week_mode", "7")
+o:depends("restart_week_mode", "1")
+api.preserve_when_hidden(o, "restart_week_mode", { "7", "1" })
 o.cfgvalue = function(self, section)
 	local v = api.trim(tostring(self.map:get(section, self.option) or ""))
 	if v == "" then return "04:00" end
@@ -1104,6 +1158,8 @@ o:value("12", translate("Every 12 hours"))
 o:value("24", translate("Every 24 hours"))
 o.default = "12"
 o.forcewrite = true
+o:depends("restart_week_mode", "8")
+api.preserve_when_hidden(o, "restart_week_mode", "8")
 o.cfgvalue = function(self, section)
 	local v = tostring(self.map:get(section, self.option) or "")
 	return (v == "6" or v == "12" or v == "24") and v or "12"
@@ -1145,7 +1201,8 @@ o.write = function(self, section, value)
 end
 
 -- E. Mounted into `Socks` Tab: Socks Server Table
-s2 = m:section(TypedSection, "socks")
+s2 = m:section(TypedSection, "socks", translate("Local Socks Instances"))
+s2.description = translate("Each instance listens on its own local port (Mixed SOCKS5 + HTTP by default) and can bind to any proxy node, URLTest group, or Follow Current Main Node.")
 s2.template = "cbi/tblsection"
 s2.sortable = true
 s2.anonymous = true
@@ -1267,7 +1324,7 @@ function s2.remove(e, t)
 end
 
 o = s2:option(Flag, "enabled", translate("Enable"))
-o.default = 1
+o.default = "1"
 o.rmempty = false
 
 local o_socks = s2:option(ListValue, "node", translate("Socks Node"))
@@ -1281,12 +1338,7 @@ o_socks.validate = function(self, value, section)
 	end
 	return value
 end
-o_socks.write = function(self, section, value)
-	if value == "default" then
-		m:set(section, "enable_autoswitch", "0")
-	end
-	return ListValue.write(self, section, value)
-end
+
 
 o = s2:option(Value, "port", translate("Listen Port"))
 o.datatype = "range(1,65535)"
@@ -1373,7 +1425,7 @@ o.cfgvalue = function(t, n)
 				'<span class="pw-pill pw-pill-blue" style="margin-top:2px;">%s: %s</span>',
 				xml.pcdata(translate("Current Node")), xml.pcdata(eff_lbl))
 		end
-	elseif is_active == "1" and run_node and run_node ~= "" and (run_node ~= cfg_node or m:get(n, "enable_autoswitch") == "1") then
+	elseif is_active == "1" and run_node and run_node ~= "" and run_node ~= cfg_node then
 		local rn_sec = m:get(run_node)
 		if rn_sec then
 			local rmk = rn_sec.remarks or api.get_node_remarks(rn_sec) or run_node
@@ -1381,11 +1433,10 @@ o.cfgvalue = function(t, n)
 				'<span class="pw-pill pw-pill-blue" style="margin-top:2px;">%s: %s</span>',
 				xml.pcdata(translate("Current Node")), xml.pcdata(rmk))
 		end
-	elseif m:get(n, "enable_autoswitch") == "1" then
-		lines[#lines + 1] = string.format(
-			'<span class="pw-pill pw-pill-slate" style="margin-top:2px;font-weight:500;">%s</span>',
-			xml.pcdata(translate("Auto Switch")))
 	end
+	lines[#lines + 1] = string.format(
+		'<button type="button" class="btn cbi-button cbi-button-neutral" style="margin:4px 0 0 0 !important;padding:1px 8px;font-size:11.5px;" data-sid="%s" onclick="window.pwOpenLanSocksShare && window.pwOpenLanSocksShare(this.getAttribute(\'data-sid\'))">📡 %s</button>',
+		xml.pcdata(n), xml.pcdata(translate("LAN Share")))
 	return string.format('<div class="_socks_status" socks_id="%s" data-active="%s" data-has-log="%s">%s</div>',
 		xml.pcdata(n), is_active, has_log, table.concat(lines, "<br />"))
 end
@@ -1411,6 +1462,138 @@ m:appendTemplate("/global/footer", {
 })
 m:appendTemplate("/cbi/sortable", {sectiontype = s2.sectiontype})
 
+do
+	local sh_dv = s_global:taboption("Socks", DummyValue, "_pw_lan_share_modal_host", "")
+	sh_dv.template = m:template_path("/cbi/fullwidth_html")
+	sh_dv.rawhtml = true
+	sh_dv.cfgvalue = function()
+		local cfg_j = (api.jsonc.stringify({
+			api_url = api.url("lan_socks_share_info"),
+			qr_js = "/luci-static/resources/view/" .. api.appname .. "/qrcode.min.js",
+			title = translate("LAN Proxy Sharing Hub"),
+			local_warn = translate("This instance has 'Bind Local (127.0.0.1)' enabled — LAN devices cannot connect until you disable Bind Local in instance settings."),
+			no_auth_tip = translate("Listening on 0.0.0.0 without password (safe on trusted home LAN; enable Authentication if ports are forwarded to WAN)."),
+			auth_ok = translate("Password authentication enabled"),
+			stopped_tip = translate("Instance is currently stopped; start Socks service for LAN devices to connect."),
+			http_lbl = translate("HTTP / HTTPS Proxy"),
+			socks_lbl = translate("SOCKS5 Proxy"),
+			shell_lbl = translate("Terminal Environment (macOS / Linux)"),
+			tg_lbl = translate("Telegram 1-Click Proxy"),
+			copy_btn = translate("Copy"),
+			copied = translate("Copied to clipboard"),
+			close_btn = translate("Close"),
+		}) or "{}"):gsub("</", "<\\/")
+		return [===[
+		<div id="pw_lan_share_modal" class="pw-modal-mask" onclick="if(event.target===this)this.classList.remove('is-open');">
+			<div class="cbi-section pw-modal-card" role="dialog" aria-modal="true" style="width:min(520px,95vw);">
+				<h3 id="pw_lan_share_title">📡 LAN Share</h3>
+				<div class="cbi-section-node pw-pad-node" id="pw_lan_share_body" style="display:flex;flex-direction:column;gap:9px;font-size:12.5px;"></div>
+			</div>
+		</div>
+		<script type="text/javascript">
+		(function() {
+			var LC = ]===] .. cfg_j .. [===[;
+			var esc = function(s) { return String(s || "").replace(/[&<>"']/g, function(c) { return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]; }); };
+
+			function ensureQrLib(cb) {
+				if (typeof window.QRCode === "function") { cb(); return; }
+				var sc = document.createElement("script");
+				sc.src = LC.qr_js;
+				sc.onload = cb;
+				sc.onerror = cb;
+				document.head.appendChild(sc);
+			}
+
+			window.pwCopyLanShareStr = function(btn) {
+				var v = btn && btn.getAttribute("data-copy");
+				if (!v) return;
+				if (window.pwCopyTextFallback) {
+					window.pwCopyTextFallback(v, function(ok) {
+						if (ok && window.pwToast) window.pwToast("✓ " + LC.copied, "ok");
+					});
+				}
+			};
+
+			window.pwOpenLanSocksShare = function(sid) {
+				var modal = document.getElementById("pw_lan_share_modal");
+				var ttl = document.getElementById("pw_lan_share_title");
+				var body = document.getElementById("pw_lan_share_body");
+				if (!modal || !body) return;
+				if (modal.parentNode !== document.body) document.body.appendChild(modal);
+				if (typeof window.pwSyncNativeTheme === "function") window.pwSyncNativeTheme();
+				if (ttl) ttl.textContent = "📡 " + LC.title;
+				body.innerHTML = '<div style="opacity:0.75;padding:10px 0;">⏳ Loading...</div>';
+				modal.classList.add("is-open");
+
+				fetch(LC.api_url, { credentials: "same-origin" })
+					.then(function(r) { return r.json(); })
+					.then(function(res) {
+						if (!res || !res.ok || !Array.isArray(res.instances)) return;
+						var inst = null;
+						for (var i = 0; i < res.instances.length; i++) {
+							if (res.instances[i].id === sid) { inst = res.instances[i]; break; }
+						}
+						if (!inst) inst = res.instances[0];
+						if (!inst) return;
+						var host = inst.bind_local ? "127.0.0.1" : (res.lan_ip || window.location.hostname || "192.168.1.1");
+						var authPfx = inst.has_auth ? (encodeURIComponent(inst.username) + ":" + encodeURIComponent(inst.password) + "@") : "";
+						var socksUrl = "socks5h://" + authPfx + host + ":" + inst.port;
+						var httpPort = inst.is_mixed ? inst.port : (inst.http_port > 0 ? inst.http_port : 0);
+						var httpUrl = httpPort > 0 ? ("http://" + authPfx + host + ":" + httpPort) : "";
+						var shellCmd = httpUrl
+							? ("export http_proxy=" + httpUrl + " https_proxy=" + httpUrl + " all_proxy=" + socksUrl)
+							: ("export all_proxy=" + socksUrl);
+						var tgUrl = "tg://socks?server=" + encodeURIComponent(host) + "&port=" + inst.port
+							+ (inst.has_auth ? ("&user=" + encodeURIComponent(inst.username) + "&pass=" + encodeURIComponent(inst.password)) : "");
+
+						var html = '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">'
+							+ '<span class="pw-pill pw-pill-blue">:' + inst.port + ' · ' + esc(inst.node_label) + '</span>'
+							+ (inst.has_auth ? '<span class="pw-pill pw-pill-green">🔒 ' + esc(LC.auth_ok) + '</span>' : '')
+							+ '</div>';
+						if (!inst.enabled) {
+							html += '<div style="padding:6px 10px;border-radius:7px;border:1px solid rgba(245,158,11,0.38);background:rgba(245,158,11,0.09);font-size:11.5px;">⚠ ' + esc(LC.stopped_tip) + '</div>';
+						}
+						if (inst.bind_local) {
+							html += '<div style="padding:7px 10px;border-radius:7px;border:1px solid rgba(220,38,38,0.36);background:rgba(220,38,38,0.08);font-size:11.5px;">🚫 ' + esc(LC.local_warn) + '</div>';
+						} else if (!inst.has_auth) {
+							html += '<div style="padding:6px 10px;border-radius:7px;border:1px solid rgba(59,130,246,0.28);background:rgba(59,130,246,0.06);font-size:11.5px;">🛡 ' + esc(LC.no_auth_tip) + '</div>';
+						}
+
+						function mkRow(lbl, val, extraHtml) {
+							return '<div style="display:flex;flex-direction:column;gap:3px;">'
+								+ '<span style="font-size:11.5px;font-weight:600;opacity:0.82;">' + esc(lbl) + '</span>'
+								+ '<div style="display:flex;align-items:center;gap:6px;">'
+								+ '<input type="text" class="cbi-input-text" readonly="readonly" value="' + esc(val) + '" style="flex:1;margin:0 !important;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;" />'
+								+ '<button type="button" class="btn cbi-button cbi-button-action" style="margin:0 !important;padding:2px 9px;font-size:11.5px;" data-copy="' + esc(val) + '" onclick="window.pwCopyLanShareStr(this)">' + esc(LC.copy_btn) + '</button>'
+								+ (extraHtml || "")
+								+ '</div></div>';
+						}
+
+						if (httpUrl) html += mkRow(LC.http_lbl, httpUrl);
+						html += mkRow(LC.socks_lbl, socksUrl);
+						html += mkRow(LC.shell_lbl, shellCmd);
+						if (!inst.bind_local) {
+							html += mkRow(LC.tg_lbl, tgUrl, '<a class="btn cbi-button cbi-button-apply" href="' + esc(tgUrl) + '" style="margin:0 !important;padding:2px 9px;font-size:11.5px;text-decoration:none;">↗</a>');
+							html += '<div style="display:flex;justify-content:center;padding-top:4px;"><div id="pw_lan_share_qr" style="padding:10px;background:#ffffff;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,0.10);"></div></div>';
+						}
+						html += '<div class="pw-modal-footer"><input class="btn cbi-button cbi-button-neutral" type="button" onclick="document.getElementById(\'pw_lan_share_modal\').classList.remove(\'is-open\')" value="' + esc(LC.close_btn) + '" /></div>';
+						body.innerHTML = html;
+
+						if (!inst.bind_local) {
+							ensureQrLib(function() {
+								var qEl = document.getElementById("pw_lan_share_qr");
+								if (qEl && typeof window.QRCode === "function") {
+									var rawB64 = window.btoa((inst.has_auth ? (inst.username + ":" + inst.password + "@") : "") + host + ":" + inst.port);
+									new window.QRCode(qEl, { text: "socks://" + rawB64 + "#KWall-LAN", width: 156, height: 156 });
+								}
+							});
+						}
+					});
+			};
+		})();
+		</script>]===]
+	end
+end
 m:appendTemplate("/include/port_scene_chips")
 
 return api.return_map(m)

@@ -11,6 +11,8 @@ local copy_rule_url = self.copy_rule_url or ""
 local extedit_base = self.extedit_base or api.url("simple_shunt_rules")
 local from_query = self.from_query or "from=simple_shunt"
 local is_active_shunt = self.is_active_shunt and true or false
+local block_browser_doh = self.block_browser_doh and true or false
+local is_returnhome = self.is_returnhome and true or false
 local drawer_node_opts = self.drawer_node_opts or {}
 -%>
 <style>
@@ -27,6 +29,23 @@ local drawer_node_opts = self.drawer_node_opts or {}
 
 #cbi-<%=config%>-<%=section_type%> .cbi-section-table-row > .td {
 	vertical-align: middle;
+}
+.pw-shunt-sys-anchor {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px 12px;
+	padding: 7px 12px;
+	margin: 6px 0;
+	border-radius: 7px;
+	border: 1px dashed var(--pw-sub-border, rgba(127, 127, 127, 0.30));
+	background: var(--pw-sub-surface, rgba(127, 127, 127, 0.045));
+	font-size: 12px;
+	line-height: 1.45;
+}
+.pw-shunt-sys-anchor.is-post {
+	margin-top: 8px;
 }
 #cbi-<%=config%>-<%=section_type%>.pw-fakedns-off th.cbi-section-table-cell[data-field="fakedns"],
 #cbi-<%=config%>-<%=section_type%>.pw-fakedns-off .cbi-section-table-titles > .th:nth-last-child(2).pw-fakedns-col,
@@ -214,6 +233,65 @@ html[data-pw-dark="1"] .pw-drawer-panel {
 		flex: 1 1 calc(100% - 6rem);
 	}
 }
+
+.pw-row-gap-slot {
+	display: none;
+}
+@media (hover: hover) and (pointer: fine) and (min-width: 769px) {
+	#cbi-<%=config%>-<%=section_type%> .cbi-section-table-row > td:nth-child(2),
+	#cbi-<%=config%>-<%=section_type%> .cbi-section-table-row > .td[data-name="remarks"] {
+		position: relative;
+		overflow: visible !important;
+	}
+	.pw-row-gap-slot {
+		display: block;
+		position: absolute;
+		top: -11px;
+		left: 6px;
+		height: 22px;
+		z-index: 8;
+		pointer-events: none;
+	}
+	.pw-row-insert-btn {
+		pointer-events: auto;
+		display: inline-flex;
+		align-items: center;
+		gap: 3px;
+		height: 20px;
+		padding: 0 8px !important;
+		border-radius: 999px !important;
+		font-size: 11px !important;
+		font-weight: 600 !important;
+		line-height: 1 !important;
+		white-space: nowrap;
+		cursor: pointer;
+		border: 1px dashed rgba(59, 130, 246, 0.45) !important;
+		background: var(--pw-card-bg, #ffffff) !important;
+		color: var(--pw-probed-accent, #2563eb) !important;
+		box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+		opacity: 0;
+		transform: translateY(2px) scale(0.96);
+		transition: opacity 0.14s ease, transform 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
+	}
+	html[data-darkmode="true"] .pw-row-insert-btn,
+	html[data-pw-dark="1"] .pw-row-insert-btn {
+		background: #1e242e !important;
+		color: #60a5fa !important;
+		border-color: rgba(96, 165, 250, 0.45) !important;
+		box-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
+	}
+	#cbi-<%=config%>-<%=section_type%> .cbi-section-table-row:hover .pw-row-insert-btn {
+		opacity: 0.72;
+		transform: translateY(0) scale(1);
+	}
+	#cbi-<%=config%>-<%=section_type%> .cbi-section-table-row .pw-row-insert-btn:hover,
+	#cbi-<%=config%>-<%=section_type%> .cbi-section-table-row .pw-row-insert-btn:focus-visible {
+		opacity: 1 !important;
+		border-style: solid !important;
+		border-color: var(--pw-probed-accent, #2563eb) !important;
+		transform: translateY(0) scale(1.02);
+	}
+}
 </style>
 
 <div id="pw_shunt_drawer_mask" class="pw-drawer-mask" onclick="if(event.target===this)pwCloseShuntDrawer()">
@@ -250,9 +328,16 @@ html[data-pw-dark="1"] .pw-drawer-panel {
 				<label style="display:inline-flex;align-items:center;gap:5px;margin:0;cursor:pointer;" title="<%:Match traffic NOT hitting the conditions above (Sing-Box only).%>">
 					<input id="pw_dr_invert" type="checkbox" /> <span><%:Invert%></span>
 				</label>
+				<label style="display:inline-flex;align-items:center;gap:5px;margin:0;cursor:pointer;" title="<%:Wrap this channel outbound in a zero-config Cloudflare WARP landing tunnel (requires Sing-Box Extended)%>">
+					<input id="pw_dr_warp_exit" type="checkbox" /> <span style="color:#16a34a;font-weight:600;">☁ <%:WARP Clean Exit%></span>
+				</label>
 				<label id="pw_dr_top_wrap" style="display:inline-flex;align-items:center;gap:5px;margin:0;cursor:pointer;">
 					<input id="pw_dr_place_top" type="checkbox" /> <span><%:Place at Top Priority%></span>
 				</label>
+				<span id="pw_dr_insert_slot_pill" class="pw-pill pw-pill-blue" style="display:none;align-items:center;gap:5px;font-size:11.5px;padding:2px 8px;">
+					<span id="pw_dr_insert_slot_txt"></span>
+					<button type="button" class="pw-bare-btn" style="cursor:pointer;font-weight:700;opacity:0.8;padding:0 2px;" title="<%:Clear insertion slot%>" onclick="window.pwClearDrawerInsertSlot()">×</button>
+				</span>
 				<a id="pw_dr_full_link" href="#" style="margin-left:auto;font-size:12px;text-decoration:underline;display:none;"><%:Advanced Full Page (Preproxy / Fallbacks)%> →</a>
 			</div>
 
@@ -288,14 +373,37 @@ html[data-pw-dark="1"] .pw-drawer-panel {
 				<div id="pw_dr_rs_chips" class="pw-dr-chipbox"></div>
 			</div>
 
+			<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;">
+				<span style="font-size:11.5px;opacity:0.78;"><%:Supports pasting Clash rules (DOMAIN-SUFFIX / IP-CIDR), /etc/hosts lines, or full URLs%></span>
+				<span style="display:inline-flex;align-items:center;gap:6px;">
+					<span id="pw_dr_clean_hint" class="pw-pill pw-pill-green" style="display:none;font-size:11px;"></span>
+					<button type="button" class="btn cbi-button cbi-button-neutral" style="margin:0 !important;padding:2px 9px;font-size:11.5px;" onclick="window.pwSmartCleanDrawerRules()">✨ <%:Smart Clean Rules%></button>
+				</span>
+			</div>
 			<div class="pw-dr-grid2">
 				<div class="pw-dr-field">
-					<label class="pw-dr-lbl"><span><%:Custom Domains%> (<%:one per line%>)</span></label>
-					<textarea id="pw_dr_domains" class="cbi-input-textarea" rows="4" placeholder="example.com&#10;full:api.example.com&#10;keyword:claude"></textarea>
+					<label class="pw-dr-lbl" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px;">
+						<span><%:Custom Domains%> (<%:one per line%>)</span>
+						<span style="display:inline-flex;flex-wrap:wrap;gap:3px;">
+							<button type="button" class="pw-bare-btn pw-pill pw-pill-slate" style="font-size:10.5px;cursor:pointer;" onclick="pwInsertDrawerPrefix('pw_dr_domains','full:',false)">+full:</button>
+							<button type="button" class="pw-bare-btn pw-pill pw-pill-slate" style="font-size:10.5px;cursor:pointer;" onclick="pwInsertDrawerPrefix('pw_dr_domains','domain:',false)">+domain:</button>
+							<button type="button" class="pw-bare-btn pw-pill pw-pill-slate" style="font-size:10.5px;cursor:pointer;" onclick="pwInsertDrawerPrefix('pw_dr_domains','keyword:',false)">+keyword:</button>
+							<button type="button" class="pw-bare-btn pw-pill pw-pill-slate" style="font-size:10.5px;cursor:pointer;" onclick="pwInsertDrawerPrefix('pw_dr_domains','regexp:',false)">+regexp:</button>
+						</span>
+					</label>
+					<textarea id="pw_dr_domains" class="cbi-input-textarea" rows="4" oninput="pwScheduleDrawerLint()" placeholder="example.com&#10;full:api.example.com&#10;keyword:claude"></textarea>
+					<div id="pw_dr_domains_lint" style="display:none;margin-top:4px;padding:4px 8px;border-radius:6px;font-size:11px;border:1px solid rgba(217,119,6,0.36);background:rgba(245,158,11,0.09);"></div>
 				</div>
 				<div class="pw-dr-field">
-					<label class="pw-dr-lbl"><span><%:Custom IP / CIDR%> (<%:one per line%>)</span></label>
-					<textarea id="pw_dr_ips" class="cbi-input-textarea" rows="4" placeholder="91.108.4.0/22&#10;1.1.1.1/32&#10;geoip:telegram"></textarea>
+					<label class="pw-dr-lbl" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px;">
+						<span><%:Custom IP / CIDR%> (<%:one per line%>)</span>
+						<span style="display:inline-flex;flex-wrap:wrap;gap:3px;">
+							<button type="button" class="pw-bare-btn pw-pill pw-pill-slate" style="font-size:10.5px;cursor:pointer;" onclick="pwInsertDrawerPrefix('pw_dr_ips','/32',true)">+/32</button>
+							<button type="button" class="pw-bare-btn pw-pill pw-pill-slate" style="font-size:10.5px;cursor:pointer;" onclick="pwInsertDrawerPrefix('pw_dr_ips','/24',true)">+/24</button>
+						</span>
+					</label>
+					<textarea id="pw_dr_ips" class="cbi-input-textarea" rows="4" oninput="pwScheduleDrawerLint()" placeholder="91.108.4.0/22&#10;1.1.1.1/32&#10;geoip:telegram"></textarea>
+					<div id="pw_dr_ips_lint" style="display:none;margin-top:4px;padding:4px 8px;border-radius:6px;font-size:11px;border:1px solid rgba(217,119,6,0.36);background:rgba(245,158,11,0.09);"></div>
 				</div>
 			</div>
 
@@ -364,8 +472,12 @@ html[data-pw-dark="1"] .pw-drawer-panel {
 		const RULE_DEL_URL = "<%=api.url('shunt_rule_delete')%>";
 		const LAN_DEV_URL = "<%=api.url('lan_devices_list')%>";
 		const DRAWER_NODE_OPTS = <%=(json.stringify(drawer_node_opts)):gsub("</", "<\\/")%>;
+		const RULE_SHADOW_META = <%=(json.stringify(rule_shadow_meta or {})):gsub("</", "<\\/")%>;
 
 		let drCurrentId = "";
+		let drCurrentRev = "";
+		let drInsertBeforeId = "";
+		let drInsertBeforeName = "";
 		let drCatalog = [];
 		let drSelectedRs = new Set();
 		let drLanDevices = [];
@@ -526,11 +638,40 @@ html[data-pw-dark="1"] .pw-drawer-panel {
 			}
 		};
 
-		window.pwOpenShuntDrawer = function(rid, focusDevice) {
+		function syncDrawerInsertSlotUi() {
+			const topWrap = document.getElementById("pw_dr_top_wrap");
+			const slotPill = document.getElementById("pw_dr_insert_slot_pill");
+			const slotTxt = document.getElementById("pw_dr_insert_slot_txt");
+			if (drCurrentId) {
+				if (topWrap) topWrap.style.display = "none";
+				if (slotPill) slotPill.style.display = "none";
+				return;
+			}
+			if (drInsertBeforeId) {
+				if (topWrap) topWrap.style.display = "none";
+				document.getElementById("pw_dr_place_top").checked = false;
+				if (slotTxt) slotTxt.textContent = "📍 <%:Insert above%>: 「" + (drInsertBeforeName || drInsertBeforeId) + "」";
+				if (slotPill) slotPill.style.display = "inline-flex";
+			} else {
+				if (slotPill) slotPill.style.display = "none";
+				if (topWrap) topWrap.style.display = "inline-flex";
+			}
+		}
+
+		window.pwClearDrawerInsertSlot = function() {
+			drInsertBeforeId = "";
+			drInsertBeforeName = "";
+			document.getElementById("pw_dr_place_top").checked = true;
+			syncDrawerInsertSlotUi();
+		};
+
+		window.pwOpenShuntDrawer = function(rid, focusDevice, opts) {
 			const mask = document.getElementById("pw_shunt_drawer_mask");
 			if (!mask) return;
 			syncDrawerThemeSurface();
 			drCurrentId = (rid && rid !== "__new__") ? rid : "";
+			drInsertBeforeId = (!drCurrentId && opts && opts.insertBeforeId) ? String(opts.insertBeforeId) : "";
+			drInsertBeforeName = (!drCurrentId && opts && opts.insertBeforeName) ? String(opts.insertBeforeName) : "";
 			mask.classList.add("is-open");
 
 			document.getElementById("pw_dr_title").textContent = drCurrentId
@@ -542,9 +683,14 @@ html[data-pw-dark="1"] .pw-drawer-panel {
 
 			const delBtn = document.getElementById("pw_dr_del_btn");
 			if (delBtn) delBtn.style.display = drCurrentId ? "" : "none";
-			const topWrap = document.getElementById("pw_dr_top_wrap");
-			if (topWrap) topWrap.style.display = drCurrentId ? "none" : "inline-flex";
-			document.getElementById("pw_dr_place_top").checked = !!focusDevice;
+			document.getElementById("pw_dr_place_top").checked = (!drCurrentId && !drInsertBeforeId);
+			syncDrawerInsertSlotUi();
+			const rsSearchInp = document.getElementById("pw_dr_rs_search");
+			if (rsSearchInp) rsSearchInp.value = "";
+			const dLintBox = document.getElementById("pw_dr_domains_lint");
+			if (dLintBox) { dLintBox.innerHTML = ""; dLintBox.style.display = "none"; }
+			const iLintBox = document.getElementById("pw_dr_ips_lint");
+			if (iLintBox) { iLintBox.innerHTML = ""; iLintBox.style.display = "none"; }
 
 			const fullLink = document.getElementById("pw_dr_full_link");
 			if (fullLink) {
@@ -556,6 +702,7 @@ html[data-pw-dark="1"] .pw-drawer-panel {
 				}
 			}
 
+			drCurrentRev = "";
 			XHR.get(RULE_DETAIL_URL, { id: drCurrentId || "__new__" }, function(x, data) {
 				if (!x || x.status !== 200 || !data || !data.ok) {
 					if (window.pwToast) window.pwToast("<%:Failed to load rule details.%>", "warn"); else alert("<%:Failed to load rule details.%>");
@@ -564,11 +711,14 @@ html[data-pw-dark="1"] .pw-drawer-panel {
 				}
 				drCatalog = data.catalog || [];
 				const r = data.rule || {};
+				drCurrentRev = r.rev || "";
 				drSelectedRs = new Set(r.rule_sets || []);
 				document.getElementById("pw_dr_remarks").value = r.remarks || "";
 				document.getElementById("pw_dr_enabled").checked = (r.enabled !== "0");
 				document.getElementById("pw_dr_fakedns").checked = (r.fakedns === "1");
 				document.getElementById("pw_dr_invert").checked = (r.invert === "1");
+				var wChk = document.getElementById("pw_dr_warp_exit"); if (wChk) wChk.checked = (r.warp_exit === "1");
+				var cHint = document.getElementById("pw_dr_clean_hint"); if (cHint) cHint.style.display = "none";
 				document.getElementById("pw_dr_auto_kw").value = r.auto_keyword || "";
 				document.getElementById("pw_dr_domains").value = r.domains || "";
 				document.getElementById("pw_dr_ips").value = r.ip_cidrs || "";
@@ -581,6 +731,8 @@ html[data-pw-dark="1"] .pw-drawer-panel {
 				window.pwRefreshDeviceChipHighlights();
 				if (focusDevice) {
 					document.getElementById("pw_dr_sources").focus();
+				} else if (!drCurrentId) {
+					document.getElementById("pw_dr_remarks").focus();
 				}
 			});
 
@@ -597,16 +749,153 @@ html[data-pw-dark="1"] .pw-drawer-panel {
 			if (mask) mask.classList.remove("is-open");
 		};
 
+		window.pwSmartCleanDrawerRules = function() {
+			var dTa = document.getElementById("pw_dr_domains");
+			var iTa = document.getElementById("pw_dr_ips");
+			var hint = document.getElementById("pw_dr_clean_hint");
+			if (!dTa || !iTa) return;
+			var domOut = [], domSeen = {}, ipOut = [], ipSeen = {}, movedIp = 0, skipped = 0;
+			function pushDom(v) { if (v && !domSeen[v]) { domSeen[v] = 1; domOut.push(v); } }
+			function pushIp(v) { if (v && !ipSeen[v]) { ipSeen[v] = 1; ipOut.push(v); } }
+			function parseLine(raw, fromIpBox) {
+				var s = String(raw || "").replace(/\s+#.*$/, "").trim();
+				if (!s || s.indexOf("#") === 0 || s.indexOf("//") === 0 || s.indexOf(";") === 0) return;
+				s = s.replace(/^[-+]\s+/, "").replace(/^['"]|['"]$/g, "").trim();
+				var cm = /^(DOMAIN-SUFFIX|HOST-SUFFIX|DOMAIN|HOST|DOMAIN-KEYWORD|HOST-KEYWORD|IP-CIDR|IP-CIDR6)\s*,\s*([^,]+)(?:,.*)?$/i.exec(s);
+				if (cm) {
+					var kind = cm[1].toUpperCase(), val = cm[2].trim();
+					if (kind === "IP-CIDR" || kind === "IP-CIDR6") { pushIp(val); if (!fromIpBox) movedIp++; return; }
+					if (kind === "DOMAIN" || kind === "HOST") { pushDom("full:" + val.toLowerCase()); return; }
+					if (kind === "DOMAIN-KEYWORD" || kind === "HOST-KEYWORD") { pushDom("keyword:" + val.toLowerCase()); return; }
+					pushDom(val.replace(/^\.+/, "").toLowerCase()); return;
+				}
+				var hm = /^(?:0\.0\.0\.0|127\.0\.0\.1|::1|::)\s+([A-Za-z0-9._-]+)$/.exec(s);
+				if (hm) {
+					var hh = hm[1].toLowerCase();
+					if (hh !== "localhost" && hh.indexOf(".") > 0) pushDom("full:" + hh);
+					else skipped++;
+					return;
+				}
+				if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s)) {
+					var uh = s.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "").split(/[/?#:]/)[0].toLowerCase();
+					if (uh && uh.indexOf(".") > 0) { pushDom("full:" + uh); return; }
+				}
+				if (/^(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?$/.test(s) || (/^[0-9a-fA-F:]+(?:\/\d{1,3})?$/.test(s) && s.indexOf(":") >= 0 && s.indexOf("full:") !== 0 && s.indexOf("domain:") !== 0 && s.indexOf("geosite:") !== 0 && s.indexOf("geoip:") !== 0 && s.indexOf("regexp:") !== 0 && s.indexOf("keyword:") !== 0)) {
+					pushIp(s.indexOf("/") < 0 && s.indexOf(":") < 0 ? (s + "/32") : s);
+					if (!fromIpBox) movedIp++;
+					return;
+				}
+				if (s.indexOf("+.") === 0 || s.indexOf("*.") === 0) s = s.slice(2);
+				else if (s.charAt(0) === ".") s = s.slice(1);
+				if (/^(full:|domain:|keyword:|regexp:|geosite:)/i.test(s) || /^[A-Za-z0-9._-]+\.[A-Za-z0-9._-]+$/.test(s)) {
+					pushDom(s);
+				} else if (fromIpBox && /^geoip:/i.test(s)) {
+					pushIp(s.toLowerCase());
+				} else {
+					skipped++;
+				}
+			}
+			(dTa.value || "").split(/\r?\n/).forEach(function(l) { parseLine(l, false); });
+			(iTa.value || "").split(/\r?\n/).forEach(function(l) { parseLine(l, true); });
+			dTa.value = domOut.join("\n");
+			iTa.value = ipOut.join("\n");
+			if (hint) {
+				hint.style.display = "inline-flex";
+				hint.className = "pw-pill " + (skipped > 0 ? "pw-pill-amber" : "pw-pill-green");
+				hint.textContent = "✓ " + (domOut.length + ipOut.length) + " <%:cleaned%>" + (movedIp > 0 ? (" · " + movedIp + " IP→CIDR") : "") + (skipped > 0 ? (" · ⚠ " + skipped + " <%:skipped%>") : "");
+			}
+		};
+
+		window.pwToggleShuntRowWarp = function(rid, btn, ev) {
+			if (ev) { ev.preventDefault(); ev.stopPropagation(); }
+			if (!rid) return;
+			var fd = new FormData();
+			fd.append("scope", "rule:" + rid);
+			fetch("<%=api.url('toggle_warp_clean_exit')%>", { method: "POST", body: fd })
+				.then(function(r) { return r.json(); })
+				.then(function(res) {
+					if (res && res.ok) {
+						if (!res.warp_active && btn && btn.parentNode) btn.parentNode.removeChild(btn);
+						var m = res.warp_active ? "<%:Enabled channel WARP Clean Exit%>" : "<%:Disabled channel WARP Clean Exit%>";
+						if (window.pwToast) window.pwToast(window.pwFormatReloadTierMsg ? window.pwFormatReloadTierMsg(res.reload_tier || "core", m) : m, "ok");
+					}
+				});
+		};
+
+		window.pwInsertDrawerPrefix = function(taId, pfx, isSuffix) {
+			const ta = document.getElementById(taId);
+			if (!ta) return;
+			const val = ta.value || "";
+			const s = ta.selectionStart || 0;
+			const e = ta.selectionEnd || 0;
+			const ls = val.lastIndexOf("\n", Math.max(0, s - 1)) + 1;
+			let le = val.indexOf("\n", e);
+			if (le === -1) le = val.length;
+			const chunk = val.slice(ls, le);
+			const next = !chunk.trim() ? pfx : chunk.split("\n").map(function(ln) {
+				const t = ln.trim();
+				if (!t || t.charAt(0) === "#") return ln;
+				return isSuffix ? (t.replace(/\/\d+$/, "") + pfx) : (pfx + t.replace(/^(full:|domain:|keyword:|regexp:|geosite:)/i, ""));
+			}).join("\n");
+			ta.value = val.slice(0, ls) + next + val.slice(le);
+			ta.focus();
+			ta.setSelectionRange(ls + next.length, ls + next.length);
+			window.pwScheduleDrawerLint();
+		};
+
+		let drLintTimer = null;
+		window.pwScheduleDrawerLint = function() {
+			if (drLintTimer) clearTimeout(drLintTimer);
+			drLintTimer = setTimeout(function() {
+				const dTa = document.getElementById("pw_dr_domains");
+				const dBox = document.getElementById("pw_dr_domains_lint");
+				if (dTa && dBox) {
+					const dErrs = [];
+					String(dTa.value || "").split(/\r?\n/).forEach(function(ln, idx) {
+						const t = ln.trim();
+						if (!t || t.charAt(0) === "#") return;
+						if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(t) || (!/^regexp:/i.test(t) && /[/?]/.test(t))) {
+							dErrs.push("⚠ <%:Line%> " + (idx + 1) + ": <%:contains URL scheme/path (click Smart Clean Rules)%>");
+						}
+					});
+					dBox.innerHTML = dErrs.slice(0, 3).map(escHtml).join("<br/>");
+					dBox.style.display = dErrs.length ? "block" : "none";
+				}
+				const iTa = document.getElementById("pw_dr_ips");
+				const iBox = document.getElementById("pw_dr_ips_lint");
+				if (iTa && iBox) {
+					const iErrs = [];
+					String(iTa.value || "").split(/\r?\n/).forEach(function(ln, idx) {
+						const t = ln.replace(/#.*$/, "").trim();
+						if (!t || /^geoip:/i.test(t)) return;
+						const m = t.match(/^([^/]+)\/(\d+)$/);
+						if (m) {
+							const p = parseInt(m[2], 10);
+							const is6 = m[1].indexOf(":") !== -1;
+							if ((!is6 && p > 32) || (is6 && p > 128)) iErrs.push("⚠ <%:Line%> " + (idx + 1) + ": <%:invalid IP or CIDR prefix length%>");
+						} else if (/[a-zA-Z]/.test(t) && t.indexOf(":") === -1) {
+							iErrs.push("⚠ <%:Line%> " + (idx + 1) + ": <%:invalid IP or CIDR prefix length%>");
+						}
+					});
+					iBox.innerHTML = iErrs.slice(0, 3).map(escHtml).join("<br/>");
+					iBox.style.display = iErrs.length ? "block" : "none";
+				}
+			}, 200);
+		};
+
 		window.pwSaveDrawerRule = function(applyNow, btn) {
 			const payload = {
 				id: drCurrentId,
+				expected_rev: drCurrentRev,
 				remarks: (document.getElementById("pw_dr_remarks").value || "").trim(),
 				node: document.getElementById("pw_dr_node").value || "_default",
 				auto_keyword: (document.getElementById("pw_dr_auto_kw").value || "").trim(),
 				enabled: document.getElementById("pw_dr_enabled").checked ? "1" : "0",
 				fakedns: document.getElementById("pw_dr_fakedns").checked ? "1" : "0",
 				invert: document.getElementById("pw_dr_invert").checked ? "1" : "0",
+				warp_exit: document.getElementById("pw_dr_warp_exit")?.checked ? "1" : "0",
 				place_top: document.getElementById("pw_dr_place_top").checked,
+				insert_before_rid: drCurrentId ? "" : drInsertBeforeId,
 				rule_sets: Array.from(drSelectedRs),
 				rule_set_urls: document.getElementById("pw_dr_rs_urls").value || "",
 				domains: document.getElementById("pw_dr_domains").value || "",
@@ -888,10 +1177,46 @@ html[data-pw-dark="1"] .pw-drawer-panel {
 
 		function injectRuleActionButtons(tbl) {
 			if (!tbl) return;
+			const secRoot = (tbl.closest && tbl.closest(".cbi-section")) || tbl;
+			const createWrap = tbl.querySelector(".cbi-section-create") || (secRoot && secRoot.querySelector && secRoot.querySelector(".cbi-section-create"));
+			if (createWrap && !createWrap.querySelector(".pw-quick-add-shunt")) {
+				const addBtn = createWrap.querySelector('.cbi-button-add:not(.pw-quick-add-shunt), input[name^="cbi.cts."], button[name^="cbi.cts."]');
+				if (addBtn && addBtn.parentNode) {
+					const qAddBtn = document.createElement("input");
+					qAddBtn.type = "button";
+					qAddBtn.className = "btn cbi-button cbi-button-action pw-quick-add-shunt";
+					qAddBtn.value = "<%:Quick Add%>";
+					qAddBtn.title = "<%:Open the in-place drawer to add a shunt rule without leaving this page%>";
+					qAddBtn.style.marginRight = "8px";
+					qAddBtn.addEventListener("click", function(ev) {
+						if (ev) { ev.preventDefault(); ev.stopPropagation(); }
+						window.pwOpenShuntDrawer("__new__", false);
+					});
+					addBtn.parentNode.insertBefore(qAddBtn, addBtn);
+				}
+			}
 			tbl.querySelectorAll("tr.cbi-section-table-row").forEach(function(row) {
 				if (!row.id) return;
 				const sid = row.id.replace("cbi-<%=config%>-", "");
 				if (!sid) return;
+				const rmkCell = row.querySelector('.td[data-name="remarks"], td.cbi-value-field:nth-child(2)');
+				if (rmkCell && !rmkCell.querySelector(".pw-row-gap-slot")) {
+					const metaRmk = (RULE_SHADOW_META[sid] && RULE_SHADOW_META[sid].remarks) || sid;
+					const slot = document.createElement("div");
+					slot.className = "pw-row-gap-slot";
+					const insBtn = document.createElement("button");
+					insBtn.type = "button";
+					insBtn.className = "pw-bare-btn pw-row-insert-btn";
+					insBtn.textContent = "+ <%:Insert rule here%>";
+					insBtn.title = "<%:Insert above%>: " + metaRmk;
+					insBtn.addEventListener("click", function(ev) {
+						ev.preventDefault();
+						ev.stopPropagation();
+						window.pwOpenShuntDrawer("__new__", false, { insertBeforeId: sid, insertBeforeName: metaRmk });
+					});
+					slot.appendChild(insBtn);
+					rmkCell.insertBefore(slot, rmkCell.firstChild);
+				}
 				const editBtn = row.querySelector(".cbi-section-actions .cbi-button-edit, td.cbi-section-actions input.cbi-button-edit");
 				const rmBtn = row.querySelector(".cbi-section-actions .cbi-button-remove");
 				const anchor = editBtn || rmBtn;
@@ -950,16 +1275,225 @@ html[data-pw-dark="1"] .pw-drawer-panel {
 			tbl._pwFakeColTagged = true;
 		}
 
+		const BROAD_NONCN_SETS = { "geosite/geolocation-!cn": 1, "geosite/gfw": 1 };
+		const PURE_DOMESTIC_SETS = {
+			"geosite/cn": 1, "geoip/cn": 1, "geosite/private": 1, "geoip/private": 1,
+			"geosite/apple-cn": 1, "geosite/icloud": 1, "geosite/microsoft@cn": 1,
+			"geosite/steam@cn": 1, "geosite/category-games@cn": 1, "geosite/bilibili": 1
+		};
+
+		function isArrSubset(subArr, supArr) {
+			if (!Array.isArray(supArr) || supArr.length === 0) return true;
+			if (!Array.isArray(subArr) || subArr.length === 0) return false;
+			const supSet = new Set(supArr);
+			for (let i = 0; i < subArr.length; i++) {
+				if (!supSet.has(subArr[i])) return false;
+			}
+			return true;
+		}
+
+		function checkRulePairShadow(upper, lower) {
+			if (!upper || !lower || upper.invert || lower.invert) return null;
+			if (!isArrSubset(lower.sources, upper.sources)) return null;
+			if (!isArrSubset(lower.inbound, upper.inbound)) return null;
+			if (!isArrSubset(lower.protocol, upper.protocol)) return null;
+			if (!isArrSubset(lower.network, upper.network)) return null;
+			if (!isArrSubset(lower.ports, upper.ports)) return null;
+
+			const uTargets = upper.targets || [];
+			const lTargets = lower.targets || [];
+			if (uTargets.length === 0 || (lTargets.length > 0 && isArrSubset(lTargets, uTargets))) {
+				return { kind: "strict" };
+			}
+			if (upper.effOut !== lower.effOut && uTargets.length === 1 && BROAD_NONCN_SETS[upper.rule_sets && upper.rule_sets[0]]) {
+				const lRs = lower.rule_sets || [];
+				if (lRs.length > 0 && lRs.every(function(s) { return !PURE_DOMESTIC_SETS[s] && !BROAD_NONCN_SETS[s] && s.indexOf("geoip/") !== 0; })) {
+					return { kind: "broad_noncn" };
+				}
+			}
+			return null;
+		}
+
+		function auditRuleOrderShadowing(secEl) {
+			if (!secEl) return;
+			let banner = document.getElementById("pw_shunt_shadow_alert");
+			if (!banner) {
+				banner = document.createElement("div");
+				banner.id = "pw_shunt_shadow_alert";
+				banner.className = "alert-message warning pw-inline-alert";
+				banner.style.display = "none";
+				banner.style.marginBottom = "10px";
+				const tblNode = secEl.querySelector(".cbi-section-node") || secEl.querySelector("table");
+				if (tblNode && tblNode.parentNode) {
+					tblNode.parentNode.insertBefore(banner, tblNode);
+				} else {
+					secEl.insertBefore(banner, secEl.firstChild);
+				}
+			}
+
+			const rows = Array.from(secEl.querySelectorAll("tr.cbi-section-table-row"));
+			const activeRules = [];
+			rows.forEach(function(row) {
+				const oldBadge = row.querySelector(".pw-shadow-warn-pill");
+				if (oldBadge) oldBadge.remove();
+				if (!row.id) return;
+				const sid = row.id.replace("cbi-<%=config%>-", "");
+				const meta = RULE_SHADOW_META[sid];
+				if (!meta) return;
+				const isEn = readCbiChecked(sid, "enabled", true);
+				const nodeVal = readCbiValue(sid, "node", "_default");
+				if (!isEn || !nodeVal) return;
+				activeRules.push({
+					sid: sid,
+					row: row,
+					remarks: meta.remarks || sid,
+					invert: !!meta.invert,
+					effOut: nodeVal + (meta.warp_exit ? "+warp" : "") + (meta.proxy_tag ? ("+" + meta.proxy_tag) : ""),
+					sources: meta.sources || [],
+					inbound: meta.inbound || [],
+					protocol: meta.protocol || [],
+					network: meta.network || [],
+					ports: meta.ports || [],
+					targets: meta.targets || [],
+					rule_sets: meta.rule_sets || []
+				});
+			});
+
+			const conflicts = [];
+			for (let j = 1; j < activeRules.length; j++) {
+				const lower = activeRules[j];
+				for (let i = 0; i < j; i++) {
+					const upper = activeRules[i];
+					const hit = checkRulePairShadow(upper, lower);
+					if (hit) {
+						conflicts.push({ upper: upper, lower: lower, kind: hit.kind });
+						const linkWrap = lower.row.querySelector(".pw-shunt-rule-link");
+						if (linkWrap && linkWrap.parentNode) {
+							const pill = document.createElement("span");
+							pill.className = "pw-pill pw-pill-amber pw-shadow-warn-pill";
+							pill.style.fontSize = "11px";
+							pill.style.padding = "1px 6px";
+							pill.textContent = "⚠ <%:Shadowed by%> " + upper.remarks;
+							pill.title = "<%:Traffic matching this rule is intercepted earlier by%>: " + upper.remarks;
+							linkWrap.parentNode.appendChild(pill);
+						}
+						break;
+					}
+				}
+			}
+
+			if (!conflicts.length) {
+				banner.style.display = "none";
+				banner.innerHTML = "";
+				secEl._pwShadowConflicts = [];
+				return;
+			}
+			secEl._pwShadowConflicts = conflicts;
+			const lines = conflicts.slice(0, 3).map(function(c) {
+				return '<li><b>「' + escHtml(c.lower.remarks) + '」</b> '
+					+ (c.kind === "strict"
+						? '<%:is completely shadowed by earlier rule%>'
+						: '<%:is placed below broad catch-all rule%>')
+					+ ' <b>「' + escHtml(c.upper.remarks) + '」</b></li>';
+			});
+			if (conflicts.length > 3) {
+				lines.push('<li>... +' + (conflicts.length - 3) + ' <%:more shadowed rules%></li>');
+			}
+			banner.innerHTML = '<div class="pw-alert-body" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;width:100%;">'
+				+ '<div style="min-width:0;flex:1 1 280px;font-size:12.5px;line-height:1.45;">'
+				+ '<div style="font-weight:700;">⚠ <%:Rule Order Shadowing Detected (Top-Down First-Match)%></div>'
+				+ '<ul style="margin:4px 0 0 18px;padding:0;">' + lines.join("") + '</ul>'
+				+ '</div>'
+				+ '<div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;">'
+				+ '<button type="button" class="btn cbi-button cbi-button-apply" style="margin:0 !important;padding:2px 10px;font-size:12px;" onclick="window.pwAutoFixRuleShadowing()">↑ <%:Auto-Move Above to Fix%></button>'
+				+ '</div></div>';
+			banner.style.display = "flex";
+		}
+
+		window.pwAutoFixRuleShadowing = function() {
+			const secEl = document.getElementById("cbi-<%=config%>-<%=section_type%>");
+			if (!secEl || !Array.isArray(secEl._pwShadowConflicts) || !secEl._pwShadowConflicts.length) return;
+			let guard = 0;
+			while (secEl._pwShadowConflicts && secEl._pwShadowConflicts.length > 0 && guard < 24) {
+				guard++;
+				const c = secEl._pwShadowConflicts[0];
+				if (!c || !c.upper.row || !c.lower.row || c.upper.row.parentNode !== c.lower.row.parentNode) break;
+				c.upper.row.parentNode.insertBefore(c.lower.row, c.upper.row);
+				auditRuleOrderShadowing(secEl);
+			}
+			if (typeof secEl._pwSyncSortableOrder === "function") {
+				secEl._pwSyncSortableOrder();
+			} else {
+				const table = secEl.getElementsByTagName("table")[0];
+				const root = table && (table.tBodies[0] || table);
+				const hiddenInput = secEl.querySelector('input[type="hidden"][id^="cbi.sts."]');
+				if (root && hiddenInput) {
+					const order = Array.from(root.querySelectorAll("tr.cbi-section-table-row")).map(function(tr) {
+						return (tr.id || "").replace("cbi-<%=config%>-", "");
+					});
+					hiddenInput.value = order.join(" ");
+				}
+			}
+			auditRuleOrderShadowing(secEl);
+			if (window.pwToast) {
+				window.pwToast("✓ <%:Reordered shadowed rules above catch-all rules. Click Save & Apply below to commit.%>", "ok");
+			}
+		};
+
+		function ensureSystemGuardAnchors(secEl, isFakeOn) {
+			if (!secEl) return;
+			const tableEl = secEl.querySelector("table.cbi-section-table");
+			if (!tableEl || !tableEl.parentNode) return;
+			let preBar = secEl.querySelector(".pw-shunt-sys-anchor.is-pre");
+			if (!preBar) {
+				preBar = document.createElement("div");
+				preBar.className = "pw-shunt-sys-anchor is-pre";
+				tableEl.parentNode.insertBefore(preBar, tableEl);
+			}
+			const hasDohGuard = <%=block_browser_doh and "true" or "false"%>;
+			const isRhMode = <%=is_returnhome and "true" or "false"%>;
+			let preGuards = '<span class="pw-pill pw-pill-slate" style="font-size:11px;">① <%:Protocol Sniffing (TLS/HTTP/QUIC)%></span>'
+				+ ' <span style="opacity:0.55;">➔</span> <span class="pw-pill pw-pill-slate" style="font-size:11px;">② <%:DNS Hijack & Leak Guard%></span>';
+			if (hasDohGuard) {
+				preGuards += ' <span style="opacity:0.55;">➔</span> <span class="pw-pill pw-pill-blue" style="font-size:11px;">③ <%:LAN Private DoH Anti-Bypass%></span>';
+			}
+			if (isFakeOn) {
+				preGuards += ' <span class="pw-pill pw-pill-amber" style="font-size:11px;">⚡ FakeIP</span>';
+			}
+			preBar.innerHTML = '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:5px;">'
+				+ '<b>🛡 <%:System Pre-Guards%>:</b> ' + preGuards + '</div>'
+				+ '<span style="font-size:11.5px;opacity:0.78;">⬇ <%:Custom shunt channels below match top-to-bottom%></span>';
+
+			let postBar = secEl.querySelector(".pw-shunt-sys-anchor.is-post");
+			if (!postBar) {
+				postBar = document.createElement("div");
+				postBar.className = "pw-shunt-sys-anchor is-post";
+				if (tableEl.nextSibling) {
+					tableEl.parentNode.insertBefore(postBar, tableEl.nextSibling);
+				} else {
+					tableEl.parentNode.appendChild(postBar);
+				}
+			}
+			const postFlow = isRhMode
+				? '<%:LAN Private Direct%> ➔ <%:Overseas Local Direct / Default Outbound Fallback%>'
+				: '<%:LAN Private Direct%> ➔ <%:Default Outbound Final Fallback%>';
+			postBar.innerHTML = '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">'
+				+ '<b>⚓ <%:System Post-Fallback%>:</b> <span style="opacity:0.86;">' + postFlow + '</span></div>'
+				+ '<button type="button" class="pw-bare-btn pw-pill pw-pill-blue" style="font-size:11px;cursor:pointer;" onclick="if(window.pwScrollToDefaultOutbound)window.pwScrollToDefaultOutbound()">↑ <%:Locate Default Outbound%></button>';
+		}
+
 		function refreshAllSimple() {
 			const isFakeOn = syncSimpleHeaderDepends();
 			const tbl = document.getElementById("cbi-<%=config%>-<%=section_type%>");
 			if (!tbl) return;
+			ensureSystemGuardAnchors(tbl, isFakeOn);
 			injectRuleActionButtons(tbl);
 			tagFakeDnsColumn(tbl);
 			tbl.classList.toggle("pw-fakedns-off", !isFakeOn);
 			tbl.querySelectorAll("tr.cbi-section-table-row").forEach(row => {
 				syncSimpleRow(row, isFakeOn);
 			});
+			auditRuleOrderShadowing(tbl);
 		}
 
 		document.addEventListener("DOMContentLoaded", function() {
@@ -993,7 +1527,7 @@ html[data-pw-dark="1"] .pw-drawer-panel {
 				refreshAllSimple();
 			});
 
-			["widget-change", "cbi-dropdown-change", "dependency-update"].forEach(function(evtName) {
+			["widget-change", "cbi-dropdown-change", "dependency-update", "kwall-sortable-changed"].forEach(function(evtName) {
 				document.addEventListener(evtName, function() {
 					setTimeout(refreshAllSimple, 0);
 				});

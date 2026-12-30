@@ -31,8 +31,8 @@ config global
 	option failover_comfort_rtt '130'
 	option failover_min_diff '60'
 	option failover_restore '1'
-	option log_node '0'
-	option loglevel 'error'
+	option log_node '1'
+	option loglevel 'warn'
 	option log_chinadns_ng '0'
 
 config global_delay
@@ -42,12 +42,13 @@ config global_delay
 config global_forwarding
 	option tcp_no_redir_ports 'disable'
 	option udp_no_redir_ports 'disable'
-	option tcp_redir_ports '22,25,53,80,143,443,465,587,853,873,993,995,5222,8080,8443,9418'
+	option tcp_redir_ports '22,25,53,80,143,443,853,873,5222,8080,8443,9418'
 	option udp_redir_ports '1:65535'
 	option udp_proxy_drop_ports '443'
 	option ipv6_tproxy '0'
 	option ipv6_leak_guard '1'
 	option webrtc_leak_guard '1'
+	option reload_leak_guard '1'
 	option proxy_engine 'standard'
 
 config global_singbox
@@ -62,19 +63,9 @@ config global_rules
 	option chnroute6_update '1'
 	option gfwlist_update '1'
 	option geosite_update '0'
-	list gfwlist_url 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/gfw.txt'
-	list chnroute_url 'https://ispip.clang.cn/all_cn.txt'
-	list chnroute_url 'https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt'
-	list chnroute6_url 'https://ispip.clang.cn/all_cn_ipv6.txt'
-	list chnroute6_url 'https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt'
-	list chnlist_url 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/china-list.txt'
-	list chnlist_url 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/apple-cn.txt'
 	option v2ray_location_asset '/usr/share/v2ray/'
-	option geosite_url 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat'
 
 config global_app
-	option sing_box_file '/usr/bin/sing-box'
-	option hysteria_file '/usr/bin/hysteria'
 
 config global_subscribe
 	option filter_keyword_mode '1'
@@ -94,6 +85,12 @@ config nodes 'simpleshunt'
 	option failback_tolerance '30000'
 	option ruleset_url_base 'auto'
 	option ruleset_update_interval '1d'
+
+config simple_shunt_rule 'spl_adblock'
+	option enabled '1'
+	option remarks '去广告'
+	list rule_sets 'geosite/category-ads-all'
+	option node '_blackhole'
 
 config simple_shunt_rule 'spl_direct'
 	option enabled '1'

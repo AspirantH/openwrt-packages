@@ -60,8 +60,6 @@ DEFAULT_FAKEIP_FILTER_SUFFIX = {
 	"mcdn.bilivideo.cn", "cm.bilibili.com",
 }
 
-local STOCK_RULES_DIR = "/usr/share/kwall/rules"
-
 local function canon_domain_rule_token(raw_line)
 	local s = api.trim(tostring(raw_line or ""):gsub("#.*$", ""))
 	if s == "" then return "" end
@@ -581,12 +579,13 @@ function inspect_custom_rule_lists_ui()
 	ensure_user_rule_files_migrated(false)
 	local udir = string.format("/etc/%s/rules", api.c_config)
 	local files = {
-		{ name = "direct_host", is_ip = false },
-		{ name = "direct_ip",   is_ip = true  },
-		{ name = "proxy_host",  is_ip = false },
-		{ name = "proxy_ip",    is_ip = true  },
-		{ name = "block_host",  is_ip = false },
-		{ name = "block_ip",    is_ip = true  },
+		{ name = "direct_host",      is_ip = false },
+		{ name = "direct_ip",        is_ip = true  },
+		{ name = "proxy_host",       is_ip = false },
+		{ name = "proxy_ip",         is_ip = true  },
+		{ name = "block_host",       is_ip = false },
+		{ name = "block_ip",         is_ip = true  },
+		{ name = "domains_excluded", is_ip = false },
 	}
 	local counts = {}
 	local builtin_counts = {}
@@ -618,12 +617,26 @@ function inspect_custom_rule_lists_ui()
 
 	for _, f in ipairs(files) do
 		local useen, ucnt = canonical_user_set(f.name, f.is_ip)
-		local blist = get_builtin_rule_list_and_set(f.name, f.is_ip)
-		counts[f.name] = ucnt
-		user_total = user_total + ucnt
-		builtin_counts[f.name] = #blist
-		builtin_total = builtin_total + #blist
-		seen_by_file[f.name] = useen
+		if f.name == "domains_excluded" then
+			if ucnt == 0 and not api.fs.access(udir .. "/domains_excluded") and api.fs.access("/usr/share/kwall/rules/domains_excluded") then
+				for ln in (api.fs.readfile("/usr/share/kwall/rules/domains_excluded") or ""):gmatch("[^\r\n]+") do
+					local tok = canon_domain_rule_token(ln)
+					if tok ~= "" and not useen[tok] then
+						useen[tok] = true
+						ucnt = ucnt + 1
+					end
+				end
+			end
+			counts[f.name] = ucnt
+			seen_by_file[f.name] = useen
+		else
+			local blist = get_builtin_rule_list_and_set(f.name, f.is_ip)
+			counts[f.name] = ucnt
+			user_total = user_total + ucnt
+			builtin_counts[f.name] = #blist
+			builtin_total = builtin_total + #blist
+			seen_by_file[f.name] = useen
+		end
 	end
 
 	local dup_conflicts = {}
@@ -661,6 +674,42 @@ function inspect_custom_rule_lists_ui()
 	}
 end
 
+
+FAKEIP_BYPASS_PRESET_DOMAINS = {
+	game_console = {
+		exact = { "stun.playstation.net", "lancache.steamcontent.com" },
+		suffix = {
+			"srv.nintendo.net", "n.nintendo.net", "stun.playstation.net",
+			"xboxlive.com", "xbox.microsoft.com", "playfabapi.com",
+			"stun.valve.net", "steamserver.net", "bnet.163.com",
+		},
+	},
+	voice_webrtc = {
+		exact = {
+			"stun.l.google.com", "stun1.l.google.com", "stun2.l.google.com",
+			"stun3.l.google.com", "stun4.l.google.com", "lens.l.google.com",
+		},
+		suffix = {
+			"stun.twilio.com", "turn.twilio.com", "discord.media",
+			"whatsapp.net", "stun.cloudflare.com",
+		},
+	},
+	apple_push = {
+		exact = { "time.apple.com", "time-ios.apple.com", "gs.apple.com" },
+		suffix = {
+			"push.apple.com", "mzstatic.com", "aaplimg.com", "ess.apple.com",
+		},
+	},
+	cn_banking = {
+		exact = { "kyfw.12306.cn" },
+		suffix = {
+			"icbc.com.cn", "ccb.com", "cmbchina.com", "abchina.com", "boc.cn",
+			"bankcomm.com", "psbc.com", "95516.com", "unionpay.com",
+			"alipay.com", "tenpay.com", "gov.cn",
+		},
+	},
+}
+
 function collect_fakeip_filter_domains(skip_direct_host)
 	local exact, suffix, keyword, regex = {}, {}, {}, {}
 	local seen_e, seen_s, seen_k, seen_r = {}, {}, {}, {}
@@ -683,6 +732,16 @@ function collect_fakeip_filter_domains(skip_direct_host)
 	for _, d in ipairs(DEFAULT_FAKEIP_FILTER_EXACT) do add_e(d) end
 	for _, d in ipairs(COMMON_NTP_DOMAINS) do add_e(d) end
 	for _, d in ipairs(DEFAULT_FAKEIP_FILTER_SUFFIX) do add_s(d) end
+	-- r53 Top 4: Merge user-selected Always-Real-IP scene presets purely in memory (zero modification to stock rule files)
+	local raw_presets = api.uci_get_c("@global[0]", "fakeip_bypass_presets")
+	local preset_list = type(raw_presets) == "table" and raw_presets or (type(raw_presets) == "string" and api.util.split(raw_presets, " ") or {})
+	for _, pk in ipairs(preset_list) do
+		local pdef = FAKEIP_BYPASS_PRESET_DOMAINS[api.trim(tostring(pk or ""))	:gsub(",", "")]
+		if pdef then
+			for _, ed in ipairs(pdef.exact or {}) do add_e(ed) end
+			for _, sd in ipairs(pdef.suffix or {}) do add_s(sd) end
+		end
+	end
 
 	local excl_path = string.format("/etc/%s/rules/domains_excluded", api.c_config)
 	if api.fs.access(excl_path) then
@@ -886,6 +945,44 @@ function convert_clash_ruleset_to_singbox(raw_text)
 	return api.jsonc.stringify(out_tbl), cat, nil
 end
 
+
+function validate_ruleset_file_integrity(fpath, expected_fmt)
+	if type(fpath) ~= "string" or fpath == "" or not api.fs.access(fpath) then
+		return false, "missing"
+	end
+	local sz = tonumber(api.fs.stat(fpath, "size") or 0) or 0
+	if sz < 8 then
+		return false, "too_small"
+	end
+	local f = io.open(fpath, "rb")
+	if not f then return false, "open_failed" end
+	local head = f:read(512) or ""
+	f:close()
+	local head_low = head:lower()
+	if head_low:find("<!doctype html", 1, true) or head_low:find("<html", 1, true) or head_low:find("<head>", 1, true) then
+		return false, "html_error_page"
+	end
+	local is_srs = (expected_fmt == "binary") or (fpath:sub(-4):lower() == ".srs")
+	if is_srs then
+		-- Sing-Box compiled rule-set magic header is strictly 3 ASCII bytes "SRS" (0x53 0x52 0x53) + version byte (1..16)
+		if head:sub(1, 3) ~= "SRS" then
+			return false, "invalid_srs_magic"
+		end
+		local ver = head:byte(4) or 0
+		if ver < 1 or ver > 32 then
+			return false, "invalid_srs_version"
+		end
+		return true, "srs_v" .. tostring(ver)
+	else
+		local raw = api.fs.readfile(fpath) or ""
+		local ok, tbl = pcall(api.jsonc.parse, raw)
+		if not ok or type(tbl) ~= "table" or type(tbl.rules) ~= "table" then
+			return false, "invalid_json_rules"
+		end
+		return true, "json_rules_" .. tostring(#tbl.rules)
+	end
+end
+
 local function try_compile_ruleset_srs(json_path, srs_path)
 	if (api.fs.stat(json_path, "size") or 0) <= 28 then
 		return false
@@ -898,7 +995,7 @@ local function try_compile_ruleset_srs(json_path, srs_path)
 	local cmd = string.format("%s rule-set compile -o %s %s >/dev/null 2>&1",
 		api.util.shellquote(sb_bin), api.util.shellquote(tmp_srs), api.util.shellquote(json_path))
 	local rc = api.sys.call(cmd)
-	if rc == 0 and (api.fs.stat(tmp_srs, "size") or 0) > 8 then
+	if rc == 0 and validate_ruleset_file_integrity(tmp_srs, "binary") then
 		os.rename(tmp_srs, srs_path)
 		return true
 	end
@@ -920,13 +1017,15 @@ function ensure_clash_ruleset_cached(raw_url, fetch_url, no_run, force_refresh)
 		local m_ok, m_tbl = pcall(api.jsonc.parse, api.fs.readfile(CLASH_RULESET_MANIFEST) or "")
 		if m_ok and type(m_tbl) == "table" then manifest = m_tbl end
 	end
+	local is_offline_dummy = false
 	if type(manifest[clean_u]) == "table" then
 		meta_cat = manifest[clean_u].category
+		is_offline_dummy = (tonumber(manifest[clean_u].updated) == 0)
 	end
 
-	local has_srs = (api.fs.stat(srs_path, "size") or 0) > 8
-	local exists = (api.fs.stat(cache_path, "size") or 0) > 10
-	if (has_srs or exists) and not force_refresh then
+	local has_srs = validate_ruleset_file_integrity(srs_path, "binary")
+	local exists = validate_ruleset_file_integrity(cache_path, "source")
+	if (has_srs or (exists and not is_offline_dummy)) and not force_refresh then
 		if not has_srs and exists and not no_run then
 			has_srs = try_compile_ruleset_srs(cache_path, srs_path)
 		end
@@ -945,7 +1044,7 @@ function ensure_clash_ruleset_cached(raw_url, fetch_url, no_run, force_refresh)
 	api.fs.mkdirr(CLASH_RULESET_CACHE_DIR)
 	local tmp_dl = "/tmp/kwl_clash_rs_" .. digest:sub(1, 12) .. ".tmp"
 	local dl_u = (fetch_url and fetch_url ~= "") and fetch_url or clean_u
-	local target_existing = has_srs and srs_path or (exists and cache_path or nil)
+	local target_existing = has_srs and srs_path or ((exists and not is_offline_dummy) and cache_path or nil)
 	local dl_args = { "-skfL", "--connect-timeout 3", "--max-time 8", "--dump-header -", "-w '\n%{http_code}'" }
 	if target_existing and api.build_conditional_curl_headers then
 		for _, ch in ipairs(api.build_conditional_curl_headers(dl_u, target_existing, false)) do
@@ -966,11 +1065,36 @@ function ensure_clash_ruleset_cached(raw_url, fetch_url, no_run, force_refresh)
 	end
 	local ok_conv = false
 	if rc == 0 and api.fs.access(tmp_dl) then
-		local body = api.fs.readfile(tmp_dl)
-		local json_str, cat, err = convert_clash_ruleset_to_singbox(body)
-		if json_str and json_str ~= "" then
-			api.fs.writefile(cache_path, json_str)
-			has_srs = try_compile_ruleset_srs(cache_path, srs_path)
+		local ok_bin_srs = validate_ruleset_file_integrity(tmp_dl, "binary")
+		if ok_bin_srs then
+			-- Atomic swap of verified .srs binary rule-set (never overwrites cache with HTML error pages!)
+			local tmp_srs = srs_path .. ".tmp"
+			api.fs.writefile(tmp_srs, api.fs.readfile(tmp_dl) or "")
+			os.rename(tmp_srs, srs_path)
+			has_srs = true
+			manifest[clean_u] = {
+				path = srs_path,
+				format = "binary",
+				category = meta_cat,
+				updated = os.time(),
+			}
+			api.fs.writefile(CLASH_RULESET_MANIFEST, api.jsonc.stringify(manifest))
+			if api.save_http_etag_from_headers and type(raw_hdr_out) == "string" then
+				pcall(api.save_http_etag_from_headers, dl_u, raw_hdr_out)
+			end
+			ok_conv = true
+		else
+			local body = api.fs.readfile(tmp_dl)
+			local json_str, cat, err = convert_clash_ruleset_to_singbox(body)
+			if json_str and json_str ~= "" then
+				local tmp_js = cache_path .. ".tmp"
+				api.fs.writefile(tmp_js, json_str)
+				if validate_ruleset_file_integrity(tmp_js, "source") then
+					os.rename(tmp_js, cache_path)
+					has_srs = try_compile_ruleset_srs(cache_path, srs_path)
+				else
+					pcall(api.fs.remove, tmp_js)
+				end
 			meta_cat = cat
 			manifest[clean_u] = {
 				path = has_srs and srs_path or cache_path,
@@ -983,8 +1107,11 @@ function ensure_clash_ruleset_cached(raw_url, fetch_url, no_run, force_refresh)
 				pcall(api.save_http_etag_from_headers, dl_u, raw_hdr_out)
 			end
 			ok_conv = true
-		elseif err == "mrs_unsupported" then
-			api.log(" * 简洁分流规则源跳过：" .. clean_u .. "（不支持二进制 .mrs 格式，请改用 .srs / .json / .yaml / .list）")
+			elseif err == "mrs_unsupported" then
+				api.log(" * 简洁分流规则源跳过：" .. clean_u .. "（不支持二进制 .mrs 格式，请改用 .srs / .json / .yaml / .list）")
+			else
+				api.log(" * 外部规则集防毒化拦截：" .. clean_u .. " 返回了无效内容或报错页，已安全保留上一份离线缓存。")
+			end
 		end
 	end
 	api.remove(tmp_dl)
@@ -1180,6 +1307,14 @@ end
 
 DEFAULT_PRESETS = {
 	{
+		id = "spl_adblock",
+		remarks = "去广告",
+		alt_remarks = { "广告拦截" },
+		enabled = "1",
+		rule_sets = { "geosite/category-ads-all" },
+		node = "_blackhole",
+	},
+	{
 		id = "spl_direct",
 		remarks = "国内直连",
 		enabled = "1",
@@ -1223,6 +1358,14 @@ RETURNHOME_PRESETS = {
 		enabled = "1",
 		rule_sets = { "geosite/private", "geoip/private" },
 		node = "_direct",
+	},
+	{
+		id = "spl_adblock",
+		remarks = "去广告",
+		alt_remarks = { "广告拦截" },
+		enabled = "1",
+		rule_sets = { "geosite/category-ads-all" },
+		node = "_blackhole",
 	},
 	{
 		id = "spl_rh_bt",
@@ -1398,10 +1541,23 @@ end
 
 -- Check whether existing rules are purely untouched built-in presets of a given list
 local function rules_match_only_builtin(preset_list)
+	local function list_equal(a, b)
+		local aa, bb = to_array(a), to_array(b)
+		if #aa ~= #bb then return false end
+		for i = 1, #aa do
+			if aa[i] ~= bb[i] then return false end
+		end
+		return true
+	end
 	local allowed_ids, allowed_rmks = {}, {}
 	for _, p in ipairs(preset_list) do
 		allowed_ids[p.id] = p
 		allowed_rmks[p.remarks] = p
+		if type(p.alt_remarks) == "table" then
+			for _, ar in ipairs(p.alt_remarks) do
+				allowed_rmks[ar] = p
+			end
+		end
 	end
 	local count = 0
 	local all_builtin = true
@@ -1414,7 +1570,15 @@ local function rules_match_only_builtin(preset_list)
 		end
 		local node_ok = (not r.node) or (r.node == (p.node or "_default")) or (p.id == "spl_ai" and (r.node == "_default" or r.node == "_ai_sticky"))
 		if (not node_ok)
-			or r.proxy_tag or r.fallback_nodes or r.rule_set_urls or r.ip_cidrs or r.sources or r.port or r.invert == "1" then
+			or (r.enabled or "1") ~= (p.enabled or "1")
+			or not list_equal(r.rule_sets, p.rule_sets)
+			or not list_equal(r.domains, p.domains)
+			or not list_equal(r.ip_cidrs, p.ip_cidrs)
+			or (r.protocol or "") ~= (p.protocol or "")
+			or (r.network and r.network ~= "" and r.network ~= "tcp,udp")
+			or (r.inbound and r.inbound ~= "")
+			or r.warp_exit == "1" or r.fakedns == "1"
+			or r.proxy_tag or r.fallback_nodes or r.rule_set_urls or r.sources or r.port or r.invert == "1" then
 			all_builtin = false
 			return false
 		end
@@ -1431,6 +1595,9 @@ function write_preset_rule(uci, cfg, uid, p)
 	end
 	if p.domains and #p.domains > 0 then
 		uci:set_list(cfg, uid, "domains", p.domains)
+	end
+	if p.ip_cidrs and #p.ip_cidrs > 0 then
+		uci:set_list(cfg, uid, "ip_cidrs", p.ip_cidrs)
 	end
 	if p.protocol and p.protocol ~= "" then
 		uci:set(cfg, uid, "protocol", p.protocol)
@@ -1475,7 +1642,16 @@ function get_missing_default_presets(force_mode)
 	end)
 	local missing = {}
 	for _, p in ipairs(active_presets) do
-		if not existing_ids[p.id] and not existing_remarks[p.remarks] then
+		local has_alt = false
+		if type(p.alt_remarks) == "table" then
+			for _, ar in ipairs(p.alt_remarks) do
+				if existing_remarks[ar] then
+					has_alt = true
+					break
+				end
+			end
+		end
+		if not existing_ids[p.id] and not existing_remarks[p.remarks] and not has_alt then
 			missing[#missing + 1] = p
 		end
 	end
@@ -1745,7 +1921,7 @@ end
 
 -- Normalize rule-set identifier:
 -- Returns { kind = "geo"|"remote"|"local", category = "geosite"|"geoip"|nil, name = ..., url = ..., path = ..., format = "binary"|"source" }
-function parse_ruleset_spec(base, raw_val, gh_proxy, use_direct_dl)
+function parse_ruleset_spec(base, raw_val, use_direct_dl)
 	local v = api.trim(raw_val or "")
 	if v == "" or v:sub(1, 1) == "#" then return nil end
 
@@ -1792,7 +1968,7 @@ function parse_ruleset_spec(base, raw_val, gh_proxy, use_direct_dl)
 			}
 		end
 		if is_clash_text_ruleset_url(clean_lv) then
-			local final_url = use_direct_dl and rewrite_direct_ruleset_url(v, gh_proxy) or v
+			local final_url = use_direct_dl and rewrite_direct_ruleset_url(v) or v
 			local sname = clean_lv:match("([^/]+)%.[%w]+$") or "clash_rule"
 			return {
 				kind = "clash_remote",
@@ -1819,7 +1995,7 @@ function parse_ruleset_spec(base, raw_val, gh_proxy, use_direct_dl)
 		if gname then
 			gname = api.UrlDecode(gname):lower()
 		end
-		local final_url = use_direct_dl and rewrite_direct_ruleset_url(v, gh_proxy) or v
+		local final_url = use_direct_dl and rewrite_direct_ruleset_url(v) or v
 		return {
 			kind = "remote",
 			category = cat,
@@ -1843,7 +2019,7 @@ function parse_ruleset_spec(base, raw_val, gh_proxy, use_direct_dl)
 	local encoded_name = name:gsub("@", "%%40")
 	local url = clean_base .. "/" .. cat .. "/" .. encoded_name .. ".srs"
 	if use_direct_dl then
-		url = rewrite_direct_ruleset_url(url, gh_proxy)
+		url = rewrite_direct_ruleset_url(url)
 	end
 
 	return {
@@ -1945,6 +2121,7 @@ function foreach_shunt_compat(node_t, callback)
 		if #to_array(r.sources) > 0 then return end
 		if r.inbound and r.inbound ~= "" and (type(r.inbound) ~= "table" or #r.inbound > 0) then return end
 		if r.protocol and r.protocol ~= "" and (type(r.protocol) ~= "table" or #r.protocol > 0) then return end
+		if r.network and r.network ~= "" and r.network ~= "tcp,udp" then return end
 		if r.port and api.trim(r.port) ~= "" then return end
 		local target_node = r.node
 		if not target_node or target_node == "" then return end
@@ -1995,7 +2172,7 @@ function foreach_shunt_compat(node_t, callback)
 				elseif d:find("^full:") or d:find("^domain:") or d:find("^regexp:") then
 					dom_lines[#dom_lines + 1] = d
 				elseif d:find("^keyword:") then
-					dom_lines[#dom_lines + 1] = d:sub(9)
+					-- ChinaDNS-NG group-dnl supports domain suffixes only; skip keyword tokens to avoid false TLD matches
 				else
 					dom_lines[#dom_lines + 1] = "domain:" .. d
 				end
@@ -2230,8 +2407,6 @@ function build_singbox_simple(ctx)
 	if not update_interval:match("^%d+[smhd]$") then
 		update_interval = DEFAULT_UPDATE_INTERVAL
 	end
-	local gh_proxy = ""
-	local use_direct_dl = false
 
 	local is_returnhome = api.is_returnhome_mode()
 	local health_url = api.get_probe_url()
@@ -2487,8 +2662,33 @@ function build_singbox_simple(ctx)
 		end
 	end
 
+	local can_warp_wrap = api.is_singbox_extended() and ((api.get_singbox_tags() or ""):find("with_wireguard", 1, true) ~= nil)
+	local function wrap_warp_clean_exit(upstream_tag, suffix_key)
+		if not can_warp_wrap or not upstream_tag or upstream_tag == "" or upstream_tag == "direct" or upstream_tag == "block" then
+			return upstream_tag
+		end
+		if tostring(upstream_tag):find("^kwl%-warp%-exit%-") or tostring(upstream_tag):find(" -> WARP$") then
+			return upstream_tag
+		end
+		local wtag = "kwl-warp-exit-" .. tostring(suffix_key or upstream_tag):gsub("[^%w_%-]", "_")
+		for _, ob in ipairs(outbounds) do
+			if ob.tag == wtag then return track_proxy_tag(wtag) end
+		end
+		table.insert(outbounds, {
+			type = "warp",
+			tag = wtag,
+			mtu = 1280,
+			detour = upstream_tag,
+			profile = { detour = upstream_tag },
+		})
+		return track_proxy_tag(wtag)
+	end
+
 	local default_node_id = get_effective_default_node(node)
 	local raw_default_tag = resolve_row_outbound("Default", default_node_id, to_array(node.default_fallback_nodes), node.default_proxy_tag, true) or "direct"
+	if node.default_warp_exit == "1" then
+		raw_default_tag = wrap_warp_clean_exit(raw_default_tag, "default")
+	end
 	if enable_live_selectors then
 		push_live_shared(raw_default_tag)
 		local seed_nodes = { default_node_id }
@@ -2540,7 +2740,7 @@ function build_singbox_simple(ctx)
 	local has_remote_rs = false
 
 	local function register_ruleset(raw_val)
-		local spec = parse_ruleset_spec(base, raw_val, gh_proxy, use_direct_dl)
+		local spec = parse_ruleset_spec(base, raw_val, false)
 		if not spec then return nil, nil end
 
 		if spec.kind == "unsupported_mrs" then
@@ -2857,6 +3057,12 @@ function build_singbox_simple(ctx)
 				out_tag = track_proxy_tag(rule_sel_tag)
 			end
 		end
+		if r.warp_exit == "1" and out_tag ~= "direct" and out_tag ~= "block" then
+			out_tag = wrap_warp_clean_exit(out_tag, r[".name"])
+			if not ctx.no_run and ctx.run_in_global then
+				api.log(string.format("  - [简洁分流] 规则【%s】已套用 Cloudflare WARP 洁净落地出口（防送中/防机房封锁）", row_label))
+			end
+		end
 		local route_out_tag = out_tag
 		if enable_live_selectors and out_tag ~= "block" and not tostring(out_tag):find("^kwl%-rule%-") then
 			local step_sel_tag = "kwl-step:rule:" .. r[".name"]
@@ -2895,7 +3101,7 @@ function build_singbox_simple(ctx)
 		end
 
 		for _, custom_u in ipairs(to_array(r.rule_set_urls)) do
-			local spec = parse_ruleset_spec(base, custom_u, gh_proxy, false)
+			local spec = parse_ruleset_spec(base, custom_u, false)
 			local tag, cat = register_ruleset(custom_u)
 			if tag == "__ip_is_private__" then
 				ip_is_private = true
@@ -2946,7 +3152,7 @@ function build_singbox_simple(ctx)
 		if ips.is_private then ip_is_private = true end
 
 		for _, inline_drs in ipairs(doms.rulesets) do
-			local spec = parse_ruleset_spec(base, inline_drs, gh_proxy, false)
+			local spec = parse_ruleset_spec(base, inline_drs, false)
 			local tag, cat = register_ruleset(inline_drs)
 			if tag == "__ip_is_private__" then
 				ip_is_private = true
@@ -3152,7 +3358,7 @@ function build_singbox_simple(ctx)
 			local doms = collect_domains(dom_lines)
 			local rs_tags = {}
 			for _, inline_drs in ipairs(doms.rulesets) do
-				local spec = parse_ruleset_spec(base, inline_drs, gh_proxy, false)
+				local spec = parse_ruleset_spec(base, inline_drs, false)
 				local tag, cat = register_ruleset(inline_drs)
 				if tag and tag ~= "__ip_is_private__" and cat ~= "geoip" then
 					rs_tags[#rs_tags + 1] = tag
@@ -3384,7 +3590,7 @@ function build_singbox_simple(ctx)
 		local is_direct_dl = (not download_detour_tag or download_detour_tag == "direct")
 		for _, rs_entry in ipairs(remote_rs_list) do
 			if is_direct_dl and not is_returnhome and rs_entry.url then
-				rs_entry.url = rewrite_direct_ruleset_url(rs_entry.url, gh_proxy)
+				rs_entry.url = rewrite_direct_ruleset_url(rs_entry.url)
 			end
 			rs_entry.http_client = is_direct_dl and "direct_http_client" or "remote_http_client"
 		end
@@ -3447,7 +3653,7 @@ function ensure_singleton_shunt()
 	else
 		if spl.protocol ~= "_shunt" then uci:set(cfg, SINGLETON_ID, "protocol", "_shunt"); changed = true end
 		if spl.shunt_mode ~= "simple" then uci:set(cfg, SINGLETON_ID, "shunt_mode", "simple"); changed = true end
-		if spl.remarks ~= "简洁分流" then uci:set(cfg, SINGLETON_ID, "remarks", "简洁分流"); changed = true end
+		if not spl.remarks or api.trim(spl.remarks) == "" then uci:set(cfg, SINGLETON_ID, "remarks", "简洁分流"); changed = true end
 	end
 
 	local cur_type = uci:get(cfg, SINGLETON_ID, "type") or fallback_core
@@ -3522,15 +3728,16 @@ function parse_dns_overrides(raw_val)
 			if not dom_part or not rest then
 				res.skipped[#res.skipped + 1] = line
 			else
-				local target, via = rest:match("^(%S+)%s+(%S+)$")
+				local target, via = rest:match("^(.-)%s+([Pp][Rr][Oo][Xx][Yy])$")
 				if not target then
+					target, via = rest:match("^(.-)%s+([Dd][Ii][Rr][Ee][Cc][Tt])$")
+				end
+				if target and via then
+					target = api.trim(target)
+					via = via:lower()
+				else
 					target = api.trim(rest)
 					via = nil
-				else
-					via = via:lower()
-					if via ~= "proxy" and via ~= "direct" then
-						via = nil
-					end
 				end
 
 				local exact_doms, suffix_doms = {}, {}
@@ -3564,8 +3771,22 @@ function parse_dns_overrides(raw_val)
 				if #exact_doms == 0 and #suffix_doms == 0 then
 					res.skipped[#res.skipped + 1] = line
 				else
+					local has_server_prefix = false
+					if target:lower():find("^server:") then
+						has_server_prefix = true
+						target = api.trim(target:sub(8))
+					end
 					local tl = target:lower()
-					if tl:find("^rcode://") then
+					if has_server_prefix and (tl == "system" or tl == "syslib" or tl == "local") then
+						res.active_count = res.active_count + 1
+						res.entries[#res.entries + 1] = {
+							kind = "cname",
+							system_only = true,
+							exact = exact_doms,
+							suffix = suffix_doms,
+							raw_target = "server:system",
+						}
+					elseif tl:find("^rcode://") then
 						local rc_name = tl:sub(9):gsub("/+$", "")
 						local rcode = RCODE_ALIASES[rc_name]
 						if not rcode then
@@ -3594,7 +3815,7 @@ function parse_dns_overrides(raw_val)
 							end
 						end
 						-- Note: if user explicitly wrote "via" (proxy/direct) or scheme:// or port :53, it's a DNS server, not static hosts!
-						if all_ips and #ips > 0 and not via and not dom_part:find("^%+?%.") and not dom_part:find("^%*%.") and not dom_part:find("^domain:") then
+						if not has_server_prefix and all_ips and #ips > 0 and not via and not dom_part:find("^%+?%.") and not dom_part:find("^%*%.") and not dom_part:find("^domain:") then
 							-- Static IP mapping (e.g. nas.home.arpa 192.168.1.10): treat bare names as exact hostnames!
 							local host_names = {}
 							for _, d in ipairs(exact_doms) do host_names[#host_names + 1] = d end
@@ -3610,7 +3831,7 @@ function parse_dns_overrides(raw_val)
 								suffix = {},
 								raw_target = target,
 							}
-						elseif all_ips and #ips == 1 and via then
+						elseif all_ips and #ips == 1 and (via or has_server_prefix) then
 							-- Single IP with explicit "direct" or "proxy" -> UDP DNS server!
 							res.active_count = res.active_count + 1
 							res.entries[#res.entries + 1] = {
@@ -3623,7 +3844,7 @@ function parse_dns_overrides(raw_val)
 								suffix = suffix_doms,
 								raw_target = target,
 							}
-						elseif all_ips and #ips > 0 and not via then
+						elseif not has_server_prefix and all_ips and #ips > 0 and not via then
 							-- Wildcard suffix -> static IP (e.g. .home.arpa 192.168.1.10)
 							res.active_count = res.active_count + 1
 							res.entries[#res.entries + 1] = {
@@ -3693,12 +3914,39 @@ function parse_dns_overrides(raw_val)
 									suffix = suffix_doms,
 									raw_target = target,
 								}
+							elseif not has_server_prefix and not via and api.datatypes.hostname(target) then
+								-- r53 Top 4: Surfboard [Host] CNAME alias (foo.com = bar.com).
+								-- NEVER inject non-IP strings into Sing-Box hosts.predefined (which crashes Sing-Box)!
+								local cname_dst = target:lower():gsub("%.$", "")
+								local host_names = {}
+								for _, d in ipairs(exact_doms) do host_names[#host_names + 1] = d end
+								for _, d in ipairs(suffix_doms) do host_names[#host_names + 1] = d end
+								res.active_count = res.active_count + 1
+								res.entries[#res.entries + 1] = {
+									kind = "cname",
+									cname_target = cname_dst,
+									exact = host_names,
+									suffix = {},
+									raw_target = cname_dst,
+								}
 							else
 								res.skipped[#res.skipped + 1] = line
 							end
 						end
 					end
 				end
+			end
+		end
+	end
+	-- Second pass: if a CNAME alias points to a hostname defined as static IP in the same table, safely expand its IP(s)
+	for _, e in ipairs(res.entries) do
+		if e.kind == "cname" and e.cname_target and res.hosts_exact[e.cname_target] then
+			local resolved_ips = res.hosts_exact[e.cname_target]
+			local ip_arr = type(resolved_ips) == "table" and resolved_ips or { resolved_ips }
+			e.kind = "hosts"
+			e.ips = ip_arr
+			for _, hn in ipairs(e.exact or {}) do
+				res.hosts_exact[hn] = resolved_ips
 			end
 		end
 	end
@@ -3839,17 +4087,18 @@ function build_dns_query_path(map_or_uci)
 
 		local eff_def = get_effective_default_node(nsec)
 		local def_is_direct = is_rh or (eff_def == "_direct")
+		local final_fake = (not def_is_direct) and global_fake and (nsec.default_fakedns == "1")
 		if not def_is_direct and is_cn_dns_fallback_enabled(nsec) then
+			local has_eval = takeover and api.is_singbox_extended() and not final_fake
 			steps[#steps + 1] = {
 				kind = "direct",
 				badge = i18n.translate("CN Fallback"),
-				scope = takeover and "geosite/cn + evaluate & match_response (geoip/cn)" or "geosite/geolocation-cn & geosite/cn",
+				scope = has_eval and "geosite/cn + evaluate & match_response (geoip/cn)" or "geosite/geolocation-cn & geosite/cn",
 				server = direct_addr,
-				note = takeover and i18n.translate("Sing-Box 1.14 native response match · Nearest domestic CDN") or i18n.translate("Nearest domestic CDN · Zero pollution leak"),
+				note = has_eval and i18n.translate("Sing-Box 1.14 native response match · Nearest domestic CDN") or i18n.translate("Nearest domestic CDN · Zero pollution leak"),
 			}
 		end
 
-		local final_fake = (not def_is_direct) and global_fake and (nsec.default_fakedns == "1")
 		steps[#steps + 1] = {
 			kind = def_is_direct and "direct" or (final_fake and "fakeip" or "proxy"),
 			badge = "Final",
@@ -3894,14 +4143,40 @@ function build_dns_query_path(map_or_uci)
 				note = chn_proxy and i18n.translate("Return-to-China proxy DNS") or i18n.translate("Domestic direct CDN resolution"),
 			}
 		end
-		local final_proxy = (tcp_m ~= "disable")
-		steps[#steps + 1] = {
-			kind = final_proxy and (fake_on and "fakeip" or "proxy") or "direct",
-			badge = "Final",
-			scope = i18n.translate("All Remaining Domains"),
-			server = final_proxy and (fake_on and ("FakeIP → " .. remote_addr) or remote_addr) or direct_addr,
-			note = final_proxy and i18n.translate("Via global proxy outbound") or i18n.translate("Direct resolution"),
-		}
+		local raw_dtag = get_g("chinadns_ng_default_tag") or "none"
+		if raw_dtag == "smart" or raw_dtag == "" then raw_dtag = "none" end
+		local eff_dtag = raw_dtag
+		if (gfw_on and chn_m == "0") or chn_m == "proxy" or tcp_m == "disable" then
+			eff_dtag = "chn"
+		elseif chn_m == "0" and not gfw_on and tcp_m ~= "disable" then
+			eff_dtag = "gfw"
+		end
+		if eff_dtag == "chn" then
+			steps[#steps + 1] = {
+				kind = "direct",
+				badge = "Final",
+				scope = i18n.translate("All Remaining Domains"),
+				server = direct_addr,
+				note = i18n.translate("Direct resolution"),
+			}
+		elseif eff_dtag == "gfw" then
+			steps[#steps + 1] = {
+				kind = fake_on and "fakeip" or "proxy",
+				badge = "Final",
+				scope = i18n.translate("All Remaining Domains"),
+				server = fake_on and ("FakeIP → " .. remote_addr) or remote_addr,
+				note = i18n.translate("Via global proxy outbound"),
+			}
+		else
+			local rem_disp = fake_on and ("FakeIP(" .. remote_addr .. ")") or remote_addr
+			steps[#steps + 1] = {
+				kind = "direct",
+				badge = "Final",
+				scope = i18n.translate("All Remaining Domains"),
+				server = direct_addr .. " ⇄ " .. rem_disp,
+				note = i18n.translate("ChinaDNS-NG Smart Match (CN IP → Direct, Non-CN → Remote)"),
+			}
+		end
 	end
 
 	return steps

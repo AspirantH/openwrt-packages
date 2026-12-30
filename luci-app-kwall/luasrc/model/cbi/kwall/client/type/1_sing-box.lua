@@ -1,3 +1,4 @@
+local api = api or require "luci.kwall.api"
 local singbox_bin = api.finded_com("sing-box")
 
 if not singbox_bin then
@@ -55,8 +56,9 @@ if singbox_tags:find("with_wireguard") then
 		o:value("warp", "Cloudflare WARP")
 	end
 end
-if singbox_tags:find("with_quic") then
-	o:value("hysteria", "Hysteria")
+local is_legacy_hy1 = (s1.val and s1.val["protocol"] == "hysteria")
+if singbox_tags:find("with_quic") and is_legacy_hy1 then
+	o:value("hysteria", "Hysteria (v1 Legacy)")
 end
 o:value("vless", "VLESS")
 if singbox_tags:find("with_quic") then
@@ -75,8 +77,8 @@ end
 if singbox_tags:find("with_naive_outbound") then
 	o:value("naive", "NaïveProxy")
 end
-o:value("snell", "Snell")
 if is_sb_extended then
+	o:value("snell", "Snell")
 	if singbox_tags:find("with_masque") then
 		o:value("masque", "Cloudflare MASQUE")
 	end
@@ -94,6 +96,7 @@ elseif version_ge_1_15_0 and singbox_tags:find("with_quic") then
 end
 o:value("_urltest", "── " .. translate("Virtual Combo") .. ": " .. (is_sb_extended and (translate("URLTest") .. " / " .. translate("Fallback")) or translate("URLTest")))
 o:value("_iface", "── " .. translate("Virtual Combo") .. ": " .. translate("Custom Interface"))
+o:value("custom_json", "── " .. translate("Advanced") .. ": " .. translate("Custom Outbound JSON"))
 
 local protocol_val = m:get(s.section, "protocol")
 local formvalue_proto = s.fields["protocol"]:formvalue(s.section)
@@ -103,9 +106,89 @@ end
 
 local load_urltest_options = protocol_val == "_urltest"
 local load_iface_options = protocol_val == "_iface"
+local load_custom_json_options = protocol_val == "custom_json"
 local load_normal_options = true
-if load_urltest_options or load_iface_options then
+if load_urltest_options or load_iface_options or load_custom_json_options then
 	load_normal_options = nil
+end
+
+local o_cjson = s:option(TextValue, "custom_outbound_json", translate("Custom Sing-Box Outbound JSON"),
+	translate("Paste a standard Sing-Box outbound JSON object. Supports {{tag}}, {{detour}}, and {{interface}} placeholders; remote server addresses are extracted automatically for firewall anti-loop bypass while remaining fully compatible with Simple Shunt, URLTest groups, Chain Proxy, and Live Switchboard."))
+o_cjson:depends({ protocol = "custom_json" })
+o_cjson.rows = 12
+o_cjson.wrap = "off"
+o_cjson.placeholder = '{\n  "type": "vless",\n  "tag": "{{tag}}",\n  "server": "example.com",\n  "server_port": 443,\n  "uuid": "00000000-0000-0000-0000-000000000000",\n  "tls": { "enabled": true, "server_name": "example.com" }\n}'
+o_cjson.validate = function(self, value, section)
+	local ob, eps, err = api.parse_custom_outbound_json(value, "validate-tag", "", "")
+	if not ob then
+		if err == "missing_type" then
+			return nil, translate("Custom outbound JSON must include a valid outbound \"type\" field.")
+		elseif err == "invalid_server_port" then
+			return nil, translate("Invalid \"server_port\": must be an integer between 1 and 65535 (not a string).")
+		elseif err == "missing_server" or err == "missing_server_port" then
+			return nil, translate("Standard proxy outbound requires non-empty \"server\" and integer \"server_port\".")
+		elseif tostring(err):find("^reserved_tag:") then
+			return nil, translate("Outbound \"tag\" conflicts with a reserved system tag; use {{tag}} or another name.")
+		elseif tostring(err):find("^invalid_object_field:") then
+			return nil, translate("Outbound sub-field (tls / transport / multiplex / uot) must be a JSON object.")
+		end
+		return nil, translate("Invalid JSON syntax in Custom Sing-Box Outbound JSON.")
+	end
+	if eps and eps[1] then
+		m:set(section, "address", eps[1].server)
+		m:set(section, "port", tostring(eps[1].port or 443))
+	end
+	return value
+end
+
+local o_cjson_chk = s:option(DummyValue, "_custom_outbound_validate_btn", " ")
+o_cjson_chk:depends({ protocol = "custom_json" })
+o_cjson_chk.rawhtml = true
+o_cjson_chk.cfgvalue = function()
+	local xml = require "luci.xml"
+	return string.format([=[
+		<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+			<button type="button" class="btn cbi-button cbi-button-action" style="margin:0 !important;" onclick="pwValidateCustomOutboundJson(this)">✓ %s</button>
+			<span id="pw_sb_ob_chk_res" style="font-size:12px;"></span>
+		</div>
+		<script type="text/javascript">//<![CDATA[
+		window.pwValidateCustomOutboundJson = function(btn) {
+			var ta = document.querySelector('textarea[name$=".custom_outbound_json"]');
+			var resEl = document.getElementById("pw_sb_ob_chk_res");
+			if (!ta || !resEl) return;
+			var raw = ta.value.trim();
+			if (!raw) {
+				resEl.innerHTML = '<span class="pw-pill pw-pill-amber">⚠ %s</span>';
+				return;
+			}
+			if (btn) btn.disabled = true;
+			resEl.innerHTML = '<span style="opacity:0.75;">⏳ %s</span>';
+			var fd = new FormData();
+			fd.append("kind", "outbound");
+			fd.append("content", raw);
+			fetch(%q, { method: "POST", body: fd })
+				.then(function(r) { return r.json(); })
+				.then(function(d) {
+					if (d && d.ok) {
+						var epTxt = d.endpoint ? (' · <code>' + String(d.endpoint).replace(/[&<>]/g, "") + '</code>') : '';
+						resEl.innerHTML = '<span class="pw-pill pw-pill-green">✓ ' + (d.message || "OK") + '</span>' + epTxt;
+					} else {
+						var em = (d && d.message) ? String(d.message).replace(/[&<>]/g, function(c){return ({"&":"&amp;","<":"&lt;",">":"&gt;"})[c];}) : "Error";
+						resEl.innerHTML = '<span class="pw-pill pw-pill-red">✕ ' + em + '</span>';
+					}
+				})
+				.catch(function() {
+					resEl.innerHTML = '<span class="pw-pill pw-pill-red">✕ %s</span>';
+				})
+				.finally(function() { if (btn) btn.disabled = false; });
+		};
+		//]]></script>
+	]=],
+	xml.pcdata(translate("Validate with Sing-Box Core")),
+	xml.pcdata(translate("Paste a JSON object first.")),
+	xml.pcdata(translate("Checking with Sing-Box core...")),
+	api.url("validate_singbox_json"),
+	xml.pcdata(translate("Network Error")))
 end
 
 local netdev_list = api.get_network_devices()
@@ -141,8 +224,15 @@ if load_urltest_options then -- [[ URLTest Start ]]
 			end
 		end
 	end
+	o.validate = function(self, value, section)
+		if api.has_node_cycle(section, { protocol = "_urltest", node_add_mode = "manual", urltest_node = value }) then
+			return nil, translate("Policy group or Chain Proxy cycle detected! Please avoid circular references.")
+		end
+		return value
+	end
 
-	o = s:option(MultiValue, "node_group", translate("Select Group"))
+	o = s:option(MultiValue, "node_group", translate("Select Group"),
+		translate("Leave all unchecked to dynamically match across all subscriptions and groups."))
 	o:depends({ node_add_mode = "batch" })
 	o.widget = "checkbox"
 	o:value("default", translate("default"))
@@ -158,6 +248,128 @@ if load_urltest_options then -- [[ URLTest Start ]]
 	descrStr = descrStr .. "Multiple groups can be separated by <code>||</code> (OR), matching succeeds if any group matches.<br>"
 	descrStr = descrStr .. "Example: <code>A && B || C && D</code> means (A AND B) OR (C AND D)."
 	o.description = translate(descrStr)
+
+	o = s:option(Flag, "urltest_exclude_info", translate("Exclude Info & Quota Nodes"),
+		translate("Automatically skip non-proxy informational entries such as remaining traffic, expiration date, website, or maintenance notices."))
+	o:depends({ node_add_mode = "batch" })
+	o.default = "1"
+	o.rmempty = false
+
+	o = s:option(Flag, "urltest_exclude_mult", translate("Exclude High-Multiplier Nodes"),
+		translate("Automatically skip nodes marked with 2x, 3x, or high-multiplier tags so background probing and switching never burn premium quota."))
+	o:depends({ node_add_mode = "batch" })
+	o.default = "0"
+	o.rmempty = false
+
+	o = s:option(Flag, "urltest_safe_only", translate("Only Safe Encrypted Nodes"),
+		translate("Automatically exclude public plaintext nodes and unpinned allowInsecure TLS nodes from this group (private LAN and Tailscale hosts remain exempt)."))
+	o:depends({ node_add_mode = "batch" })
+	o.default = "0"
+	o.rmempty = false
+
+	o = s:option(ListValue, "urltest_keep_top", translate("Keep-Top Smart Slimming"),
+		translate("Load only the fastest Top-N nodes into Sing-Box runtime to save RAM and background probe traffic on large subscriptions. Includes a 3-layer cold-boot safety lock: ★ favorites stay pinned first, and cold reboots fall back to sorted UCI order automatically."))
+	o:depends({ node_add_mode = "batch" })
+	o.default = "0"
+	o:value("0", translate("Load All Matched Nodes (Unlimited)"))
+	o:value("5", translate("Keep Top 5 Fastest Nodes"))
+	o:value("10", translate("Keep Top 10 Fastest Nodes (Recommended for <=256MB RAM)"))
+	o:value("15", translate("Keep Top 15 Fastest Nodes"))
+	o:value("20", translate("Keep Top 20 Fastest Nodes"))
+	o:value("30", translate("Keep Top 30 Fastest Nodes"))
+
+	if is_sb_extended then
+		o = s:option(Value, "urltest_priority_filter", translate("Primary Priority Tier Keywords (Failover Tiers)"),
+			translate("Optional. Nodes matching this rule (e.g. IEPL || 专线 || HK) form Tier 1 and are always preferred while healthy; remaining matched nodes automatically form Tier 2 backup failover. Gracefully degrades to single-tier URLTest if either tier is empty."))
+		o:depends({ protocol = "_urltest", urltest_group_type = "urltest" })
+		o.placeholder = "IEPL || 专线"
+	end
+
+	local o_ut_prev = s:option(DummyValue, "_urltest_live_preview", translate("Live Matched Nodes Preview"))
+	o_ut_prev:depends({ node_add_mode = "batch" })
+	o_ut_prev.rawhtml = true
+	o_ut_prev.cfgvalue = function(self, section)
+		return string.format([[
+			<div id="pw_ut_batch_preview_box" style="padding:9px 12px;border-radius:8px;border:1px solid var(--pw-sub-border,rgba(127,127,127,0.24));background:var(--pw-sub-surface,rgba(127,127,127,0.05));font-size:12px;">
+				<span style="opacity:0.75;">%s</span>
+			</div>
+			<script type="text/javascript">
+			(function() {
+				var secId = %q;
+				var previewUrl = %q;
+				var timer = null;
+				function esc(s) {
+					return String(s == null ? "" : s).replace(/[&<>"']/g, function(c) {
+						return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c];
+					});
+				}
+				function collectGroups() {
+					var checked = [];
+					document.querySelectorAll('input[type="checkbox"][name*="node_group"]:checked').forEach(function(cb) {
+						if (cb.value) checked.push(cb.value);
+					});
+					return checked.join(" ");
+				}
+				function runPreview() {
+					var box = document.getElementById("pw_ut_batch_preview_box");
+					if (!box) return;
+					var ruleEl = document.querySelector('input[name$=".node_match_rule"], input[name$="singbox_node_match_rule"]');
+					var exInfoEl = document.querySelector('input[type="checkbox"][name$="urltest_exclude_info"]');
+					var exMultEl = document.querySelector('input[type="checkbox"][name$="urltest_exclude_mult"]');
+					var safeEl = document.querySelector('input[type="checkbox"][name$="urltest_safe_only"]');
+					var keepTopEl = document.querySelector('select[name$="urltest_keep_top"]');
+					var prioEl = document.querySelector('input[name$="urltest_priority_filter"]');
+					var fd = new FormData();
+					fd.append("id", secId);
+					fd.append("node_group", collectGroups());
+					fd.append("node_match_rule", ruleEl ? ruleEl.value : "");
+					fd.append("urltest_exclude_info", (!exInfoEl || exInfoEl.checked) ? "1" : "0");
+					fd.append("urltest_exclude_mult", (exMultEl && exMultEl.checked) ? "1" : "0");
+					fd.append("urltest_safe_only", (safeEl && safeEl.checked) ? "1" : "0");
+					fd.append("urltest_keep_top", keepTopEl ? keepTopEl.value : "0");
+					fd.append("urltest_priority_filter", prioEl ? prioEl.value : "");
+					fetch(previewUrl, { method: "POST", body: fd })
+						.then(function(r) { return r.json(); })
+						.then(function(res) {
+							if (!res || !res.ok) return;
+							if (!res.count) {
+								box.innerHTML = '<span class="pw-pill pw-pill-amber">0 %s</span> <span style="opacity:0.78;margin-left:6px;">%s</span>';
+								return;
+							}
+							var chips = (res.samples || []).map(function(nm) {
+								return '<span class="pw-pill pw-pill-slate" style="font-size:11px;">' + esc(nm) + '</span>';
+							}).join(" ");
+							var more = res.count > (res.samples || []).length ? (' <span style="opacity:0.7;">+' + (res.count - res.samples.length) + '</span>') : '';
+							var tierInfo = (res.tier1_count > 0 && res.tier2_count > 0)
+								? (' <span class="pw-pill pw-pill-blue">Tier 1: ' + res.tier1_count + ' → Tier 2: ' + res.tier2_count + '</span>')
+								: '';
+							box.innerHTML = '<div style="margin-bottom:6px;"><span class="pw-pill pw-pill-green">✓ %s: ' + res.count + '</span>' + tierInfo + '</div>'
+								+ '<div style="display:flex;flex-wrap:wrap;gap:5px;">' + chips + more + '</div>';
+						}).catch(function(){});
+				}
+				function schedule() {
+					if (timer) clearTimeout(timer);
+					timer = setTimeout(runPreview, 180);
+				}
+				document.addEventListener("DOMContentLoaded", function() {
+					setTimeout(runPreview, 120);
+					document.addEventListener("input", function(e) {
+						if (e.target && e.target.name && (e.target.name.indexOf("node_match_rule") !== -1 || e.target.name.indexOf("urltest_priority_filter") !== -1)) schedule();
+					});
+					document.addEventListener("change", function(e) {
+						if (e.target && e.target.name && /(node_group|urltest_exclude_|node_add_mode)/.test(e.target.name)) schedule();
+					});
+				});
+			})();
+			</script>
+		]],
+		translate("Evaluating dynamic matching rules..."),
+		tostring(section or ""),
+		api.url("preview_batch_group"),
+		translate("matched nodes"),
+		translate("Enter a keyword rule or select a subscription group above."),
+		translate("Matched Nodes"))
+	end
 
 
 	if is_sb_extended then
@@ -223,21 +435,32 @@ o.validate = function(self, value)
 	return nil, translate("Invalid port number.")
 end
 
+o = s:option(Value, "override_address", translate("Override Dial Address (Keep Original SNI)"),
+	translate("Optional clean CDN IP or transit domain to dial instead of the server address above. Original TLS SNI and WebSocket/HTTP Host headers are preserved automatically, firewall anti-loop bypass is synced, and subscription refreshes never overwrite it."))
+o.placeholder = translate("Leave blank to dial original server address")
+o.validate = function(self, value)
+	return api.normalize_net_token(value or "", "nospace"):gsub("^%[", ""):gsub("%]$", "")
+end
+
 o = s:option(Value, "uuid", translate("ID"))
 o.password = true
 o:depends({ protocol = "vmess" })
 o:depends({ protocol = "vless" })
 o:depends({ protocol = "tuic" })
 
+local has_naive_outbound = (singbox_tags:find("with_naive_outbound") ~= nil)
+local has_upstream_masque = ((not is_sb_extended) and version_ge_1_15_0 and singbox_tags:find("with_quic") ~= nil)
+local has_extended_masque = (is_sb_extended and singbox_tags:find("with_masque") ~= nil)
+
 o = s:option(Value, "username", translate("Username"))
 o:depends({ protocol = "http" })
 o:depends({ protocol = "socks" })
-o:depends({ protocol = "ssh" })
-o:depends({ protocol = "naive" })
+if has_ssh_support then o:depends({ protocol = "ssh" }) end
+if has_naive_outbound then o:depends({ protocol = "naive" }) end
 if is_sb_extended then
-	o:depends({ protocol = "mieru" })
-	o:depends({ protocol = "trusttunnel" })
-else
+	if has_mieru_support then o:depends({ protocol = "mieru" }) end
+	if singbox_tags:find("with_trusttunnel") then o:depends({ protocol = "trusttunnel" }) end
+elseif has_upstream_masque then
 	o:depends({ protocol = "masque" })
 end
 
@@ -249,12 +472,12 @@ o:depends({ protocol = "shadowsocks" })
 o:depends({ protocol = "trojan" })
 o:depends({ protocol = "tuic" })
 o:depends({ protocol = "anytls" })
-o:depends({ protocol = "ssh" })
-o:depends({ protocol = "naive" })
+if has_ssh_support then o:depends({ protocol = "ssh" }) end
+if has_naive_outbound then o:depends({ protocol = "naive" }) end
 if is_sb_extended then
-	o:depends({ protocol = "mieru" })
-	o:depends({ protocol = "trusttunnel" })
-else
+	if has_mieru_support then o:depends({ protocol = "mieru" }) end
+	if singbox_tags:find("with_trusttunnel") then o:depends({ protocol = "trusttunnel" }) end
+elseif has_upstream_masque then
 	o:depends({ protocol = "masque" })
 end
 
@@ -294,6 +517,73 @@ if is_sb_extended then
 			translate("Optional ECDSA/WireGuard private key. Leave blank for zero-config auto-registration."))
 		o.password = true
 		o:depends({ protocol = "masque" })
+	end
+
+	if singbox_tags:find("with_wireguard") or singbox_tags:find("with_masque") then
+		local o_wp = s:option(DummyValue, "_warp_endpoint_helper", translate("Clean Endpoint & Anti-DPI Helper"))
+		if singbox_tags:find("with_wireguard") then o_wp:depends({ protocol = "warp" }); o_wp:depends({ protocol = "wireguard" }) end
+		if singbox_tags:find("with_masque") then o_wp:depends({ protocol = "masque" }) end
+		o_wp.rawhtml = true
+		o_wp.cfgvalue = function()
+			return string.format([[
+				<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+					<button type="button" class="btn cbi-button cbi-button-action" style="margin:0 !important;" onclick="window.pwProbeWarpEndpoints && window.pwProbeWarpEndpoints(this)">🔍 %s</button>
+					<button type="button" class="btn cbi-button cbi-button-neutral" style="margin:0 !important;" onclick="window.pwGenAmneziaAntiDpi && window.pwGenAmneziaAntiDpi()">🎲 %s</button>
+				</div>
+				<div id="pw_warp_probe_res" style="margin-top:6px;font-size:12px;display:none;"></div>
+				<script type="text/javascript">
+				(function() {
+					var probeUrl = %q;
+					window.pwApplyWarpSeed = function(addr, port) {
+						var aEl = document.querySelector('input[name$=".address"], input[name$="singbox_address"]');
+						var pEl = document.querySelector('input[name$=".port"], input[name$="singbox_port"]');
+						if (aEl) { aEl.value = addr; aEl.dispatchEvent(new Event("change", { bubbles: true })); }
+						if (pEl && port) { pEl.value = String(port); pEl.dispatchEvent(new Event("change", { bubbles: true })); }
+						if (window.pwToast) window.pwToast("✓ " + addr + ":" + port, "ok");
+					};
+					window.pwProbeWarpEndpoints = function(btn) {
+						var box = document.getElementById("pw_warp_probe_res");
+						var protoSel = document.querySelector('select[name$=".protocol"], select[name$="singbox_protocol"]');
+						var pMode = (protoSel && protoSel.value === "masque") ? "masque" : "warp";
+						if (btn) btn.disabled = true;
+						if (box) { box.style.display = "block"; box.textContent = "⏳ %s"; }
+						var fd = new FormData();
+						fd.append("protocol", pMode);
+						fetch(probeUrl, { method: "POST", body: fd }).then(function(r) { return r.json(); }).then(function(res) {
+							if (btn) btn.disabled = false;
+							if (!box) return;
+							var eps = (res && res.endpoints) || [];
+							if (!eps.length) { box.innerHTML = '<span class="pw-pill pw-pill-amber">%s</span>'; return; }
+							box.innerHTML = eps.slice(0, 6).map(function(e) {
+								return '<button type="button" class="pw-bare-btn pw-pill pw-pill-green" style="margin:2px 4px 2px 0;cursor:pointer;" onclick="window.pwApplyWarpSeed(' + JSON.stringify(e.address) + ',' + Number(e.port) + ')">⚡ ' + e.display + ' (' + e.rtt_ms + ' ms)</button>';
+							}).join("");
+						}).catch(function() { if (btn) btn.disabled = false; });
+					};
+					window.pwGenAmneziaAntiDpi = function() {
+						var chk = document.querySelector('input[type="checkbox"][name$="warp_amnezia"], input[type="checkbox"][name$="wireguard_amnezia"]');
+						if (chk && !chk.checked) { chk.click(); }
+						setTimeout(function() {
+							var setF = function(suf, val) {
+								var el = document.querySelector('input[name$="' + suf + '"]');
+								if (el) { el.value = String(val); el.dispatchEvent(new Event("change", { bubbles: true })); }
+							};
+							setF("amnezia_jc", 4 + Math.floor(Math.random() * 4));
+							setF("amnezia_jmin", 40);
+							setF("amnezia_jmax", 120);
+							setF("amnezia_i1", "<b 0xc700000001><rc 8><t><r 16>");
+							if (window.pwToast) window.pwToast("✓ %s", "ok");
+						}, 60);
+					};
+				})();
+				</script>
+			]],
+			translate("Probe Clean WARP Endpoints"),
+			translate("Generate Anti-DPI Amnezia Params"),
+			api.url("probe_warp_endpoints"),
+			translate("Probing 12 curated official endpoints (rate-limited <=3 concurrency)..."),
+			translate("No direct WARP endpoints reachable on WAN; use WARP Clean Exit via an upstream proxy instead."),
+			translate("Generated anti-DPI AmneziaWG obfuscation parameters"))
+		end
 	end
 
 	if has_mieru_support then
@@ -376,68 +666,73 @@ if is_sb_extended then
 end
 
 -- [[ MASQUE (Upstream 1.15) ]] --
-o = s:option(Value, "masque_path", translate("MASQUE Path"))
-if not is_sb_extended then o:depends({ protocol = "masque" }) else o:depends({ protocol = "__never__" }) end
+if has_upstream_masque then
+	o = s:option(Value, "masque_path", translate("MASQUE Path"))
+	o:depends({ protocol = "masque" })
 
-o = s:option(TextValue, "masque_headers", translate("Custom HTTP Headers"))
-o.rows = 5
-o.wrap = "off"
-if not is_sb_extended then o:depends({ protocol = "masque" }) else o:depends({ protocol = "__never__" }) end
-o.cfgvalue = function(self, section)
-	return (m:get(section, "masque_headers") or ""):gsub("\\n", "\n")
-end
-o.validate = function(self, value)
-	value = api.trim(value):gsub("\r\n", "\n"):gsub("\r", "\n")
-	local headers = {}
-	for line in value:gmatch("[^\n]+") do
-		if api.trim(line) ~= "" then
-			local key = line:match("^%s*([^:]+):")
-			key = key and api.trim(key):lower()
-			if not key or not key:match("^[!#$%%&'*+%.%^_`|~%w%-]+$") or headers[key] then
-				return nil, translate("Not true format, please re-enter!") .. " (" .. line .. ")"
-			end
-			headers[key] = true
-		end
+	o = s:option(TextValue, "masque_headers", translate("Custom HTTP Headers"))
+	o.rows = 5
+	o.wrap = "off"
+	o:depends({ protocol = "masque" })
+	o.cfgvalue = function(self, section)
+		return (m:get(section, "masque_headers") or ""):gsub("\\n", "\n")
 	end
-	return value:gsub("\n", "\\n")
+	o.validate = function(self, value)
+		value = api.trim(value):gsub("\r\n", "\n"):gsub("\r", "\n")
+		local headers = {}
+		for line in value:gmatch("[^\n]+") do
+			if api.trim(line) ~= "" then
+				local key = line:match("^%s*([^:]+):")
+				key = key and api.trim(key):lower()
+				if not key or not key:match("^[!#$%%&'*+%.%^_`|~%w%-]+$") or headers[key] then
+					return nil, translate("Not true format, please re-enter!") .. " (" .. line .. ")"
+				end
+				headers[key] = true
+			end
+		end
+		return value:gsub("\n", "\\n")
+	end
 end
 
 -- snell
-s.fields["password"]:depends({ protocol = "snell" })
+if is_sb_extended then
+	s.fields["password"]:depends({ protocol = "snell", snell_version = "6" })
 
-o = s:option(Value, "snell_psk", translate("Pre shared key"))
-o.rmempty = false
-o:depends({ protocol = "snell" })
+	o = s:option(Value, "snell_psk", translate("Pre shared key"))
+	o.password = true
+	o.rmempty = false
+	o:depends({ protocol = "snell" })
 
-o = s:option(ListValue, "snell_version", translate("Version"))
-o:value("4")
-o:value("6")
-o:depends({ protocol = "snell" })
+	o = s:option(ListValue, "snell_version", translate("Version"))
+	o:value("4")
+	o:value("6")
+	o:depends({ protocol = "snell" })
 
-o = s:option(Flag, "snell_reuse", translate("Connection Reuse"))
-o:depends({ protocol = "snell" })
+	o = s:option(Flag, "snell_reuse", translate("Connection Reuse"))
+	o:depends({ protocol = "snell" })
 
-o = s:option(ListValue, "snell_network", translate("Transport"))
-o:value("", "TCP UDP")
-o:value("tcp", "TCP")
-o:value("udp", "UDP")
-o:depends({ protocol = "snell" })
+	o = s:option(ListValue, "snell_network", translate("Transport"))
+	o:value("", "TCP UDP")
+	o:value("tcp", "TCP")
+	o:value("udp", "UDP")
+	o:depends({ protocol = "snell" })
 
-o = s:option(ListValue, "snell_obfs_mode", translate("Camouflage Type"))
-o:value("none")
-o:value("http")
-o:value("tls")
-o:depends({ protocol = "snell", snell_version = "4" })
+	o = s:option(ListValue, "snell_obfs_mode", translate("Camouflage Type"))
+	o:value("none")
+	o:value("http")
+	o:value("tls")
+	o:depends({ protocol = "snell", snell_version = "4" })
 
-o = s:option(Value, "snell_obfs_host", translate("HTTP Host"))
-o:depends({ protocol = "snell", snell_version = "4", snell_obfs_mode = "http" })
-o:depends({ protocol = "snell", snell_version = "4", snell_obfs_mode = "tls" })
+	o = s:option(Value, "snell_obfs_host", translate("HTTP Host"))
+	o:depends({ protocol = "snell", snell_version = "4", snell_obfs_mode = "http" })
+	o:depends({ protocol = "snell", snell_version = "4", snell_obfs_mode = "tls" })
 
-o = s:option(ListValue, "snell_mode", translate("Mode"))
-o:value("default")
-o:value("unshaped")
-o:value("unsafe-raw")
-o:depends({ protocol = "snell", snell_version = "6" })
+	o = s:option(ListValue, "snell_mode", translate("Mode"))
+	o:value("default")
+	o:value("unshaped")
+	o:value("unsafe-raw")
+	o:depends({ protocol = "snell", snell_version = "6" })
+end
 
 o = s:option(ListValue, "security", translate("Encrypt Method"))
 for a, t in ipairs(security_list) do o:value(t) end
@@ -452,12 +747,14 @@ o:depends({ protocol = "shadowsocks" })
 o = s:option(Flag, "uot", translate("UDP over TCP"))
 o:depends({ protocol = "socks" })
 o:depends({ protocol = "shadowsocks" })
-o:depends({ protocol = "naive" })
+if has_naive_outbound then o:depends({ protocol = "naive" }) end
 
-o = s:option(Value, "alter_id", "Alter ID")
-o.datatype = "uinteger"
-o.default = "0"
-o:depends({ protocol = "vmess" })
+if tonumber((s1.val and s1.val["alter_id"]) or 0) > 0 then
+	o = s:option(Value, "alter_id", "Alter ID (Legacy)")
+	o.datatype = "uinteger"
+	o.default = "0"
+	o:depends({ protocol = "vmess" })
+end
 
 o = s:option(Flag, "global_padding", "global_padding", translate("Protocol parameter. Will waste traffic randomly if enabled."))
 o.default = "0"
@@ -482,7 +779,7 @@ o:value("", translate("Disable"))
 o:value("xtls-rprx-vision")
 o:depends({ protocol = "vless" })
 
-if singbox_tags:find("with_quic") then
+if singbox_tags:find("with_quic") and is_legacy_hy1 then
 	o = s:option(Value, "hysteria_hop", translate("Port hopping range"))
 	o.description = translate("Format as 1000:2000 or 1000-2000 Multiple groups are separated by commas (,).")
 	o:depends({ protocol = "hysteria" })
@@ -540,7 +837,7 @@ if singbox_tags:find("with_quic") then
 	o:depends({ protocol = "tuic" })
 
 	o = s:option(Flag, "tuic_zero_rtt_handshake", translate("Enable 0-RTT QUIC handshake"))
-	o.default = 0
+	o.default = "0"
 	o:depends({ protocol = "tuic" })
 
 	o = s:option(Value, "tuic_heartbeat", translate("Heartbeat interval(second)"))
@@ -605,6 +902,7 @@ if singbox_tags:find("with_quic") then
 	o:depends({ protocol = "hysteria2" })
 
 	o = s:option(Value, "hysteria2_obfs_password", translate("Obfs Password"))
+	o.password = true
 	o:depends({ hysteria2_obfs_type = "salamander" })
 	o:depends({ hysteria2_obfs_type = "gecko" })
 
@@ -663,27 +961,29 @@ if singbox_tags:find("with_quic") then
 end
 
 -- [[ SSH config start ]] --
-o = s:option(TextValue, "ssh_priv_key", translate("Private Key"))
-o.rows = 5
-o.wrap = "off"
-o:depends({ protocol = "ssh" })
-o.validate = function(self, value)
-	value = api.trim(value):gsub("\r\n", "\n"):gsub("[ \t]*\n[ \t]*", "\n"):gsub("\n+", "\n")
-	return value
+if has_ssh_support then
+	o = s:option(TextValue, "ssh_priv_key", translate("Private Key"))
+	o.rows = 5
+	o.wrap = "off"
+	o:depends({ protocol = "ssh" })
+	o.validate = function(self, value)
+		value = api.trim(value):gsub("\r\n", "\n"):gsub("[ \t]*\n[ \t]*", "\n"):gsub("\n+", "\n")
+		return value
+	end
+
+	o = s:option(Value, "ssh_priv_key_pp", translate("Private Key Passphrase"))
+	o.password = true
+	o:depends({ protocol = "ssh" })
+
+	o = s:option(DynamicList, "ssh_host_key", translate("Host Key"), translate("Accept any if empty."))
+	o:depends({ protocol = "ssh" })
+
+	o = s:option(DynamicList, "ssh_host_key_algo", translate("Host Key Algorithms"))
+	o:depends({ protocol = "ssh" })
+
+	o = s:option(Value, "ssh_client_version", translate("Client Version"), translate("Random version will be used if empty."))
+	o:depends({ protocol = "ssh" })
 end
-
-o = s:option(Value, "ssh_priv_key_pp", translate("Private Key Passphrase"))
-o.password = true
-o:depends({ protocol = "ssh" })
-
-o = s:option(DynamicList, "ssh_host_key", translate("Host Key"), translate("Accept any if empty."))
-o:depends({ protocol = "ssh" })
-
-o = s:option(DynamicList, "ssh_host_key_algo", translate("Host Key Algorithms"))
-o:depends({ protocol = "ssh" })
-
-o = s:option(Value, "ssh_client_version", translate("Client Version"), translate("Random version will be used if empty."))
-o:depends({ protocol = "ssh" })
 -- [[ SSH config end ]] --
 
 -- [[ anytls extra ]] --
@@ -692,27 +992,29 @@ o = s:option(Value, "anytls_client_metadata", translate("AnyTLS Client Metadata"
 o:depends({ protocol = "anytls" })
 
 -- [[ naive start ]] --
-o = s:option(Value, "naive_insecure_concurrency", translate("Concurrent Tunnels"))
-o.datatype = "uinteger"
-o.placeholder = "0"
-o.default = "0"
-o:depends({ protocol = "naive" })
+if has_naive_outbound then
+	o = s:option(Value, "naive_insecure_concurrency", translate("Concurrent Tunnels"))
+	o.datatype = "uinteger"
+	o.placeholder = "0"
+	o.default = "0"
+	o:depends({ protocol = "naive" })
 
-o = s:option(Flag, "naive_quic", translate("QUIC"))
-o.default = 0
-o:depends({ protocol = "naive" })
+	o = s:option(Flag, "naive_quic", translate("QUIC"))
+	o.default = "0"
+	o:depends({ protocol = "naive" })
 
-o = s:option(ListValue, "naive_congestion_control", translate("Congestion control algorithm"))
-o.default = "bbr"
-o:value("bbr", translate("BBR"))
-o:value("bbr2", translate("BBRv2"))
-o:value("cubic", translate("CUBIC"))
-o:value("reno", translate("New Reno"))
-o:depends({ naive_quic = "1" })
+	o = s:option(ListValue, "naive_congestion_control", translate("Congestion control algorithm"))
+	o.default = "bbr"
+	o:value("bbr", translate("BBR"))
+	o:value("bbr2", translate("BBRv2"))
+	o:value("cubic", translate("CUBIC"))
+	o:value("reno", translate("New Reno"))
+	o:depends({ naive_quic = "1" })
+end
 -- [[ naive end ]] --
 
 o = s:option(Flag, "tls", translate("TLS"))
-o.default = 0
+o.default = "0"
 o:depends({ protocol = "vmess" })
 o:depends({ protocol = "vless" })
 o:depends({ protocol = "http" })
@@ -732,53 +1034,65 @@ o:value("h3,h2")
 o:value("http/1.1")
 o:value("h2,http/1.1")
 o:value("h3,h2,http/1.1")
-o:depends({ tls = true })
-o:depends({ protocol = "hysteria" })
+o:depends({ tls = true, reality = false })
+if singbox_tags:find("with_quic") and is_legacy_hy1 then o:depends({ protocol = "hysteria" }) end
+if singbox_tags:find("with_quic") then o:depends({ protocol = "hysteria2" }) end
+if is_sb_extended and singbox_tags:find("with_trusttunnel") then o:depends({ protocol = "trusttunnel" }) end
 
 o = s:option(Flag, "tls_disable_sni", translate("Disable SNI"), translate("Do not send server name in ClientHello."))
 o.default = "0"
 o:depends({ tls = true })
-o:depends({ protocol = "hysteria"})
-o:depends({ protocol = "tuic" })
-o:depends({ protocol = "hysteria2" })
-if not is_sb_extended then o:depends({ protocol = "masque" }) end
+if singbox_tags:find("with_quic") and is_legacy_hy1 then o:depends({ protocol = "hysteria" }) end
+if singbox_tags:find("with_quic") then
+	o:depends({ protocol = "tuic" })
+	o:depends({ protocol = "hysteria2" })
+end
+if has_upstream_masque then o:depends({ protocol = "masque" }) end
 if is_sb_extended and singbox_tags:find("with_trusttunnel") then o:depends({ protocol = "trusttunnel" }) end
 
 o = s:option(Value, "tls_serverName", "SNI " .. translate("Domain"))
 o:depends({ tls = true })
-o:depends({ protocol = "hysteria"})
-o:depends({ protocol = "tuic" })
-o:depends({ protocol = "hysteria2" })
-o:depends({ protocol = "naive" })
-o:depends({ protocol = "masque" })
+if singbox_tags:find("with_quic") and is_legacy_hy1 then o:depends({ protocol = "hysteria" }) end
+if singbox_tags:find("with_quic") then
+	o:depends({ protocol = "tuic" })
+	o:depends({ protocol = "hysteria2" })
+end
+if has_naive_outbound then o:depends({ protocol = "naive" }) end
+if has_extended_masque or has_upstream_masque then o:depends({ protocol = "masque" }) end
 if is_sb_extended and singbox_tags:find("with_trusttunnel") then o:depends({ protocol = "trusttunnel" }) end
 o.description = string.format("<a href='javascript:void(0)' onclick='javascript:fetchCertDomain(this)'>%s</a>", "→ " .. translate("Sniff Server Certificate Domain (CN/SAN)"))
 
 o = s:option(Flag, "tls_allowInsecure", translate("allowInsecure"), translate("Whether unsafe connections are allowed. When checked, Certificate validation will be skipped."))
 o.default = "0"
-o:depends({ tls = true })
-o:depends({ protocol = "hysteria" })
-o:depends({ protocol = "tuic" })
-o:depends({ protocol = "hysteria2" })
-o:depends({ protocol = "masque" })
+o:depends({ tls = true, reality = false })
+if singbox_tags:find("with_quic") and is_legacy_hy1 then o:depends({ protocol = "hysteria" }) end
+if singbox_tags:find("with_quic") then
+	o:depends({ protocol = "tuic" })
+	o:depends({ protocol = "hysteria2" })
+end
+if has_extended_masque or has_upstream_masque then o:depends({ protocol = "masque" }) end
 if is_sb_extended and singbox_tags:find("with_trusttunnel") then o:depends({ protocol = "trusttunnel" }) end
 
 o = s:option(Value, "tls_pubkeySHA256", translate("TLS Public Key Fingerprint (SPKI SHA256)"),
 	translate("Pins the server certificate public key SHA-256 hash (Base64 or Hex). Natively supported in Sing-Box 1.14+.") .. " " ..
 	string.format("<a href='javascript:void(0)' onclick='javascript:fetchCertSpki(this)'>%s</a>", "→ " .. translate("Fetch Manually")))
-o:depends({ tls = true })
-o:depends({ protocol = "hysteria" })
-o:depends({ protocol = "tuic" })
-o:depends({ protocol = "hysteria2" })
-if not is_sb_extended then o:depends({ protocol = "masque" }) end
+o:depends({ tls = true, reality = false })
+if singbox_tags:find("with_quic") and is_legacy_hy1 then o:depends({ protocol = "hysteria" }) end
+if singbox_tags:find("with_quic") then
+	o:depends({ protocol = "tuic" })
+	o:depends({ protocol = "hysteria2" })
+end
+if has_upstream_masque then o:depends({ protocol = "masque" }) end
 if is_sb_extended and singbox_tags:find("with_trusttunnel") then o:depends({ protocol = "trusttunnel" }) end
 
 o = s:option(Value, "tls_pinSHA256", translate("TLS Chain Fingerprint (SHA256)"))
-o:depends({ tls = true })
-o:depends({ protocol = "hysteria" })
-o:depends({ protocol = "tuic" })
-o:depends({ protocol = "hysteria2" })
-if not is_sb_extended then o:depends({ protocol = "masque" }) end
+o:depends({ tls = true, reality = false })
+if singbox_tags:find("with_quic") and is_legacy_hy1 then o:depends({ protocol = "hysteria" }) end
+if singbox_tags:find("with_quic") then
+	o:depends({ protocol = "tuic" })
+	o:depends({ protocol = "hysteria2" })
+end
+if has_upstream_masque then o:depends({ protocol = "masque" }) end
 o.description = translate("Once set, connects only when the server’s chain fingerprint matches.") ..
 		string.format("<a href='javascript:void(0)' onclick='javascript:fetchCertSha256(this)'>%s</a>", "→ " .. translate("Fetch Manually")) ..
 		((not version_ge_1_15_0) and ("<br><span class='pw-text-warn'>" .. translate("Note: Full certificate SHA256 pinning requires Sing-Box 1.15.0+. On Sing-Box 1.14.x, use TLS Public Key Fingerprint (SPKI SHA256) above instead.") .. "</span>") or "")
@@ -786,11 +1100,13 @@ o.description = translate("Once set, connects only when the server’s chain fin
 o = s:option(Flag, "tls_certificate", translate("TLS Certificate (PEM)"))
 o.default = "0"
 o:depends({ tls = true, reality = false })
-o:depends({ protocol = "hysteria"})
-o:depends({ protocol = "tuic" })
-o:depends({ protocol = "hysteria2" })
-o:depends({ protocol = "naive" })
-if not is_sb_extended then o:depends({ protocol = "masque" }) end
+if singbox_tags:find("with_quic") and is_legacy_hy1 then o:depends({ protocol = "hysteria" }) end
+if singbox_tags:find("with_quic") then
+	o:depends({ protocol = "tuic" })
+	o:depends({ protocol = "hysteria2" })
+end
+if has_naive_outbound then o:depends({ protocol = "naive" }) end
+if has_upstream_masque then o:depends({ protocol = "masque" }) end
 if is_sb_extended and singbox_tags:find("with_trusttunnel") then o:depends({ protocol = "trusttunnel" }) end
 
 o = s:option(TextValue, "tls_certificate_pem", "　", translate("Full certificate (chain), PEM format."))
@@ -807,17 +1123,19 @@ o.validate = function(self, value)
 end
 
 o = s:option(Value, "cipherSuites", translate("Cipher Suites"), '<a href="https://go.dev/src/crypto/tls/cipher_suites.go#L44" target="_blank">***</a>' .. " " .. translate("Configures the list of supported cipher suites, separated by :"))
-o:depends({ tls = true })
-o:depends({ protocol = "masque" })
+o:depends({ tls = true, reality = false })
+if has_extended_masque or has_upstream_masque then o:depends({ protocol = "masque" }) end
 
 o = s:option(Flag, "ech", translate("ECH"))
 o.default = "0"
 o:depends({ tls = true, flow = "", reality = false })
-o:depends({ protocol = "tuic" })
-o:depends({ protocol = "hysteria" })
-o:depends({ protocol = "hysteria2", hysteria2_realms = false })
-o:depends({ protocol = "naive" })
-if not is_sb_extended then o:depends({ protocol = "masque" }) end
+if singbox_tags:find("with_quic") and is_legacy_hy1 then o:depends({ protocol = "hysteria" }) end
+if singbox_tags:find("with_quic") then
+	o:depends({ protocol = "tuic" })
+	o:depends({ protocol = "hysteria2", hysteria2_realms = false })
+end
+if has_naive_outbound then o:depends({ protocol = "naive" }) end
+if has_upstream_masque then o:depends({ protocol = "masque" }) end
 if is_sb_extended and singbox_tags:find("with_trusttunnel") then o:depends({ protocol = "trusttunnel" }) end
 
 o = s:option(TextValue, "ech_config", translate("ECH Config"))
@@ -861,13 +1179,13 @@ if singbox_tags:find("with_utls") then
 	o:value("randomized")
 	o.default = "chrome"
 	o:depends({ utls = true })
+	o:depends({ reality = true })
 
 	-- [[ REALITY部分 ]] --
 	o = s:option(Flag, "reality", translate("REALITY"))
-	o.default = 0
+	o.default = "0"
 	o:depends({ protocol = "vless", tls = true })
 	o:depends({ protocol = "vmess", tls = true })
-	o:depends({ protocol = "shadowsocks", tls = true })
 	o:depends({ protocol = "trojan", tls = true })
 	o:depends({ protocol = "anytls", tls = true })
 	o:depends({ protocol = "http", tls = true })
@@ -912,9 +1230,11 @@ if singbox_tags:find("with_wireguard") then
 	o:depends({ protocol = "wireguard" })
 
 	o = s:option(Value, "wireguard_secret_key", translate("Private Key"))
+	o.password = true
 	o:depends({ protocol = "wireguard" })
 
 	o = s:option(Value, "wireguard_preSharedKey", translate("Pre shared key"))
+	o.password = true
 	o:depends({ protocol = "wireguard" })
 
 	o = s:option(DynamicList, "wireguard_local_address", translate("Local Address"))
@@ -1128,12 +1448,24 @@ o:depends({ tcp_guise = "http" })
 o:depends({ transport = "http" })
 o:depends({ transport = "ws" })
 o:depends({ transport = "httpupgrade" })
-o:depends({ transport = "xhttp" })
-o:depends({ protocol = "naive" })
-if not is_sb_extended then o:depends({ protocol = "masque" }) end
+if is_sb_extended then o:depends({ transport = "xhttp" }) end
+if has_naive_outbound then o:depends({ protocol = "naive" }) end
+if has_upstream_masque then o:depends({ protocol = "masque" }) end
 
 -- [[ Mux ]]--
 o = s:option(Flag, "mux", translate("Multiplex") .. " (Mux)")
+o.validate = function(self, value, section)
+	if tostring(value) == "1" then
+		local p_fld = s.fields["protocol"]
+		local f_fld = s.fields["flow"]
+		local cur_p = (p_fld and p_fld:formvalue(section)) or m:get(section, "protocol") or ""
+		local cur_f = (f_fld and f_fld:formvalue(section)) or m:get(section, "flow") or ""
+		if cur_p == "vless" and tostring(cur_f):lower():find("^xtls") then
+			return nil, translate("VLESS XTLS-Vision cannot be combined with Multiplex (Mux); disable Mux or clear Flow.")
+		end
+	end
+	return value
+end
 o.rmempty = false
 o:depends({ protocol = "vmess" })
 o:depends({ protocol = "vless", flow = "" })
@@ -1150,16 +1482,16 @@ end
 o:depends({ mux = true })
 
 o = s:option(Value, "mux_concurrency", translate("Mux concurrency"))
-o.default = 4
+o.default = "4"
 o:depends({ mux = true, tcpbrutal = false })
 
 o = s:option(Flag, "mux_padding", translate("Padding"))
-o.default = 0
+o.default = "0"
 o:depends({ mux = true })
 
 -- [[ TCP Brutal ]]--
 o = s:option(Flag, "tcpbrutal", translate("TCP Brutal"))
-o.default = 0
+o.default = "0"
 o:depends({ mux = true })
 
 o = s:option(Value, "tcpbrutal_up_mbps", translate("Max upload Mbps"))
@@ -1171,7 +1503,7 @@ o.default = "50"
 o:depends({ tcpbrutal = true })
 
 o = s:option(Flag, "shadowtls", "ShadowTLS")
-o.default = 0
+o.default = "0"
 o:depends({ protocol = "vmess", tls = false })
 o:depends({ protocol = "shadowsocks", tls = false })
 
@@ -1219,7 +1551,7 @@ end
 
 -- [[ SIP003 plugin ]]--
 o = s:option(Flag, "plugin_enabled", translate("plugin"))
-o.default = 0
+o.default = "0"
 o:depends({ protocol = "shadowsocks" })
 
 o = s:option(ListValue, "plugin", "SIP003 " .. translate("plugin"))
@@ -1287,14 +1619,18 @@ end
 -- [[ Normal single node End ]]
 
 if true then
-	o = s:option(ListValue, "chain_proxy", translate("Chain Proxy"))
+	o = s:option(ListValue, "chain_proxy", translate("Chain Proxy"),
+		translate("Preproxy Unblocker routes through a front relay to reach this node; Landing Shield routes through this node first and exits via a landing shield (such as residential IP or WARP)."))
 	o:value("", translate("Close(Not use)"))
-	if not (load_iface_options or load_urltest_options) then
+	if not (load_iface_options or load_urltest_options or load_custom_json_options) then
 		-- Special node cannot be use pre-proxy.
 		o:value("1", translate("Preproxy Node"))
 		o:value("3", translate("Outbound Interface"))
 	end
 	o:value("2", translate("Landing Node"))
+	if is_sb_extended and singbox_tags:find("with_wireguard") then
+		o:value("warp", translate("Cloudflare WARP Clean Exit (Zero-Config Anti-Redirect)"))
+	end
 
 	o1 = s:option(ListValue, "preproxy_node", translate("Preproxy Node"), translate("Only support a layer of proxy."))
 	o1:depends({ chain_proxy = "1", hysteria2_realms = false })
@@ -1303,6 +1639,9 @@ if true then
 	o1.validate = function(self, value, section)
 		local cp_val = s.fields["chain_proxy"] and s.fields["chain_proxy"]:formvalue(section) or m:get(section, "chain_proxy") or ""
 		if cp_val == "1" then
+			if value and value ~= "" and (value == section or (api.has_node_cycle and api.has_node_cycle(section, { chain_proxy = "1", preproxy_node = value }))) then
+				return nil, translate("Circular node reference detected in Chain Proxy / URLTest group.")
+			end
 			local ok_c, cerr = api.validate_chain_proxy(section, "1", value)
 			if not ok_c then return nil, cerr end
 		end
@@ -1323,6 +1662,9 @@ if true then
 	o2.validate = function(self, value, section)
 		local cp_val = s.fields["chain_proxy"] and s.fields["chain_proxy"]:formvalue(section) or m:get(section, "chain_proxy") or ""
 		if cp_val == "2" then
+			if value and value ~= "" and (value == section or (api.has_node_cycle and api.has_node_cycle(section, { chain_proxy = "2", to_node = value }))) then
+				return nil, translate("Circular node reference detected in Chain Proxy / URLTest group.")
+			end
 			local ok_c, cerr = api.validate_chain_proxy(section, "2", value)
 			if not ok_c then return nil, cerr end
 		end
@@ -1343,6 +1685,87 @@ if true then
 				end
 			end
 		end
+	end
+
+	local o_ctrack = s:option(DummyValue, "_chain_visual_track", translate("Traffic Path Preview"))
+	o_ctrack:depends({ chain_proxy = "1" })
+	o_ctrack:depends({ chain_proxy = "2" })
+	o_ctrack:depends({ chain_proxy = "warp" })
+	o_ctrack:depends({ chain_proxy = "3" })
+	o_ctrack.rawhtml = true
+	o_ctrack.cfgvalue = function(self, section)
+		return string.format([[
+			<div id="pw_cbi_chain_track" style="display:flex;flex-wrap:wrap;align-items:center;gap:7px;padding:9px 12px;border-radius:8px;border:1px solid var(--pw-sub-border,rgba(127,127,127,0.24));background:var(--pw-sub-surface,rgba(127,127,127,0.05));font-size:12px;"></div>
+			<script type="text/javascript">
+			(function() {
+				function esc(s) {
+					return String(s == null ? "" : s).replace(/[&<>"']/g, function(c) {
+						return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c];
+					});
+				}
+				function selText(sel) {
+					if (!sel || sel.selectedIndex < 0) return "";
+					return sel.options[sel.selectedIndex].text || sel.value || "";
+				}
+				function renderTrack() {
+					var box = document.getElementById("pw_cbi_chain_track");
+					if (!box) return;
+					var cpEl = document.querySelector('select[name$="chain_proxy"]');
+					var rmkEl = document.querySelector('input[name$=".remarks"], input[name$="singbox_remarks"]');
+					var preEl = document.querySelector('select[name$="preproxy_node"]');
+					var toEl = document.querySelector('select[name$="to_node"]');
+					var ifEl = document.querySelector('select[name$="outbound_iface"], input[name$="outbound_iface"]');
+					var mode = cpEl ? cpEl.value : "";
+					var selfName = (rmkEl && rmkEl.value.trim()) ? rmkEl.value.trim() : %q;
+					var lanChip = '<span class="pw-pill pw-pill-slate">🏠 ' + %q + '</span>';
+					var arrow = '<span style="opacity:0.65;font-weight:700;">➔</span>';
+					if (mode === "1") {
+						var preName = selText(preEl) || %q;
+						box.innerHTML = lanChip + arrow
+							+ '<span class="pw-pill pw-pill-amber">🟧 ' + %q + ': <b>' + esc(preName) + '</b></span>' + arrow
+							+ '<span class="pw-pill pw-pill-green">🟩 ' + esc(selfName) + ' · ★ ' + %q + '</span>';
+					} else if (mode === "2") {
+						var toName = selText(toEl) || %q;
+						box.innerHTML = lanChip + arrow
+							+ '<span class="pw-pill pw-pill-blue">🟦 ' + esc(selfName) + '</span>' + arrow
+							+ '<span class="pw-pill pw-pill-green">🛡 ' + %q + ': <b>' + esc(toName) + '</b> · ★ ' + %q + '</span>';
+					} else if (mode === "warp") {
+						box.innerHTML = lanChip + arrow
+							+ '<span class="pw-pill pw-pill-blue">🟦 ' + esc(selfName) + '</span>' + arrow
+							+ '<span class="pw-pill pw-pill-green">☁ Cloudflare WARP · ★ ' + %q + '</span>';
+					} else if (mode === "3") {
+						var ifName = (ifEl && (ifEl.tagName === "SELECT" ? selText(ifEl) : ifEl.value)) || "WAN";
+						box.innerHTML = lanChip + arrow
+							+ '<span class="pw-pill pw-pill-slate">🔌 ' + esc(ifName) + '</span>' + arrow
+							+ '<span class="pw-pill pw-pill-green">🟩 ' + esc(selfName) + ' · ★ ' + %q + '</span>';
+					} else {
+						box.innerHTML = "";
+					}
+				}
+				document.addEventListener("DOMContentLoaded", function() {
+					setTimeout(renderTrack, 80);
+					document.addEventListener("change", function(e) {
+						var nm = (e.target && e.target.name) || "";
+						if (nm.indexOf("chain_proxy") !== -1 || nm.indexOf("preproxy_node") !== -1 || nm.indexOf("to_node") !== -1 || nm.indexOf("outbound_iface") !== -1) renderTrack();
+					});
+					document.addEventListener("input", function(e) {
+						var nm = (e.target && e.target.name) || "";
+						if (nm.indexOf("remarks") !== -1 || nm.indexOf("outbound_iface") !== -1) renderTrack();
+					});
+				});
+			})();
+			</script>
+		]],
+		translate("This Node"),
+		translate("LAN Devices"),
+		translate("Select Hop"),
+		translate("Front Unblocker"),
+		translate("Final Exit IP"),
+		translate("Select Hop"),
+		translate("Landing Shield"),
+		translate("Final Exit IP"),
+		translate("Final Exit IP"),
+		translate("Final Exit IP"))
 	end
 end
 

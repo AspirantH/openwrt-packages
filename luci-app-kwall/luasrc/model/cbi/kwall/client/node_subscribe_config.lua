@@ -102,10 +102,6 @@ o.write = function(self, section, value)
 		end)
 		local fo_ng = rename_encoded_groups(m:get("@global[0]", "failover_node_group"))
 		if fo_ng then self.map:set("@global[0]", "failover_node_group", fo_ng) end
-		m:foreach("socks", function(sk)
-			local s_ng = rename_encoded_groups(sk["backup_node_group"])
-			if s_ng then self.map:set(sk[".name"], "backup_node_group", s_ng) end
-		end)
 	end
 	return Value.write(self, section, value)
 end
@@ -204,6 +200,14 @@ o.cfgvalue = function(self, section)
 	return (v == "3" or v == "6" or v == "12") and v or "12"
 end
 
+o = s:option(ListValue, "post_update_workflow", translate("Post-Update Automated Workflow"),
+	translate("Run single-process batch URL test, sort by real latency, or clean dead nodes automatically after updating this subscription."))
+o.default = "global"
+o:value("global", translate("Follow Global Workflow Setting"))
+o:value("0", translate("Update Nodes Only"))
+o:value("1", translate("Auto URL Test & Sort Fastest-First (Sink Timeouts Safely)"))
+o:value("2", translate("Auto URL Test, Clean Timed-Out Nodes (70% Outage Circuit-Breaker) & Sort"))
+
 -- [[ 3. Per-Subscription Keyword Filter ]] --
 o = s:option(ListValue, "_sub_filter_scope", translate("Keyword Filter"))
 o.default = "global"
@@ -226,10 +230,80 @@ o = s:option(DynamicList, "filter_keep_list", translate("Keep Only Keywords (Whi
 o:depends("_sub_filter_scope", "custom")
 api.preserve_when_hidden(o, "_sub_filter_scope", "custom")
 
+o = s:option(Value, "country_filter", translate("Structured Region Filter (ISO Codes)"),
+	translate("Optional compact region rule: e.g. 'HK,JP,SG' keeps only those regions, while '!RU,!IN' excludes specific regions regardless of keyword mode."))
+o.placeholder = "HK,JP,SG,!RU"
+o.validate = function(self, value)
+	local v = api.trim(tostring(value or "")):upper()
+	if v == "" then return "" end
+	for tok in v:gmatch("[^,%s;|]+") do
+		local cc = (tok:sub(1, 1) == "!" or tok:sub(1, 1) == "-") and tok:sub(2) or tok
+		if not cc:match("^[A-Z][A-Z]$") then
+			return nil, translate("Region filter must use 2-letter ISO codes separated by commas (e.g. HK,JP,!RU).")
+		end
+	end
+	return v
+end
+
+o = s:option(ListValue, "filter_protocol_mode", translate("Protocol Type Filter"),
+	translate("Filter subscription nodes by proxy protocol (e.g. keep only modern VLESS / Hysteria2 / TUIC / AnyTLS or exclude legacy SSR / VMess)."))
+o.default = "0"
+o:value("0", translate("Keep All Protocols (Default)"))
+o:value("keep", translate("Whitelist: Keep Only Selected Protocols"))
+o:value("discard", translate("Blacklist: Exclude Selected Protocols"))
+
+o = s:option(DynamicList, "filter_protocol_list", translate("Selected Protocol Types"))
+o:value("vless", "VLESS")
+o:value("hysteria2", "Hysteria2")
+o:value("tuic", "TUIC")
+o:value("anytls", "AnyTLS")
+o:value("trojan", "Trojan")
+o:value("ss", "Shadowsocks (SS)")
+o:value("vmess", "VMess")
+o:value("wireguard", "WireGuard / WARP")
+o:value("naive", "NaiveProxy")
+o:value("ssr", "ShadowsocksR (SSR)")
+o:value("socks", "SOCKS5")
+o:value("http", "HTTP")
+o:depends("filter_protocol_mode", "keep")
+o:depends("filter_protocol_mode", "discard")
+api.preserve_when_hidden(o, "filter_protocol_mode", { "keep", "discard" })
+o.validate = function(self, value)
+	local arr = type(value) == "table" and value or { value }
+	local out, seen = {}, {}
+	for _, item in ipairs(arr) do
+		local k = api.normalize_node_proto_key and api.normalize_node_proto_key(item) or api.trim(tostring(item or "")):lower()
+		if k ~= "" then
+			if not k:match("^[a-z0-9_%-]+$") then
+				return nil, translate("Invalid protocol identifier.")
+			end
+			if not seen[k] then
+				seen[k] = true
+				out[#out + 1] = k
+			end
+		end
+	end
+	return out
+end
+
+o = s:option(Value, "remark_prefix", translate("Node Remark Prefix"),
+	translate("Idempotently prepend a tag (e.g. '[Primary] ' or 'AirportA·') to nodes from this subscription without changing node IDs, breaking pinned shunt rules, or polluting automatic region pools."))
+o.placeholder = "[Primary] "
+o.cfgvalue = function(self, section)
+	return api.sanitize_sub_remark_prefix and api.sanitize_sub_remark_prefix(self.map:get(section, self.option) or "") or (self.map:get(section, self.option) or "")
+end
+o.write = function(self, section, value)
+	local pfx = api.sanitize_sub_remark_prefix and api.sanitize_sub_remark_prefix(value or "") or api.trim(tostring(value or ""))
+	if pfx == "" then
+		return self.map:del(section, self.option)
+	end
+	return self.map:set(section, self.option, pfx)
+end
+
 -- [[ 4. Collapsible Advanced Subscription Options (Streamlined 4 Core Controls) ]] --
 local adv_fields = {
 	"access_mode", "user_agent",
-	"info_url", "custom_headers",
+	"homepage_url", "info_url", "custom_headers",
 	"chain_proxy", "preproxy_node", "to_node", "outbound_iface",
 	"singbox_flag", "sub_auto_dns", "allowInsecure"
 }
@@ -244,6 +318,7 @@ o.cfgvalue = function(self, section)
 		or (raw_ua ~= "")
 		or ((m:get(section, "sub_auto_dns") or "1") == "0")
 		or ((m:get(section, "singbox_flag") or "0") == "1")
+		or ((m:get(section, "homepage_url") or "") ~= "")
 		or ((m:get(section, "info_url") or "") ~= "")
 		or has_nonempty_list(m:get(section, "custom_headers"))
 		or ((m:get(section, "allowInsecure") or "0") == "1")
@@ -297,6 +372,18 @@ o.remove = function(self, section)
 	return self.map:del(section, self.option)
 end
 
+o = s:option(Value, "homepage_url", translate("Provider Portal / Official Website"),
+	translate("Optional HTTP(S) portal URL shown as a 1-click shortcut on subscription cards."))
+o.placeholder = "https://panel.example.com"
+o.validate = function(self, value)
+	local v = api.trim(tostring(value or ""))
+	if v == "" then return "" end
+	if not v:match("^https?://%S+$") then
+		return nil, translate("Must be a valid HTTP(S) URL.")
+	end
+	return v:gsub("[\r\n%z]+", "")
+end
+
 o = s:option(Value, "info_url", translate("Subscription Quota Info URL"),
 	translate("Optional original airport URL used solely to read Subscription-Userinfo traffic/expiry headers when your main URL passes through Sub-Store or a converter."))
 o.placeholder = "https://..."
@@ -306,7 +393,7 @@ o.validate = function(self, value)
 	if not v:match("^https?://%S+$") then
 		return nil, translate("Quota Info URL must start with http:// or https://.")
 	end
-	return v:gsub("[%r%n%z]+", "")
+	return v:gsub("[\r\n%z]+", "")
 end
 
 o = s:option(DynamicList, "custom_headers", translate("Custom HTTP Headers"),
@@ -316,7 +403,7 @@ o.validate = function(self, value)
 	local items = (type(value) == "table") and value or { value }
 	local out = {}
 	for _, raw in ipairs(items) do
-		local v = api.trim(tostring(raw or "")):gsub("[%r%n%z]+", "")
+		local v = api.trim(tostring(raw or "")):gsub("[\r\n%z]+", "")
 		if v ~= "" then
 			local hn, hv = v:match("^([A-Za-z0-9%-_]+)%s*:%s*(.+)$")
 			if not hn or not hv or api.trim(hv) == "" then
@@ -336,6 +423,9 @@ o = s:option(ListValue, "chain_proxy", translate("Chain Proxy"))
 o:value("", translate("Close(Not use)"))
 o:value("1", translate("Preproxy Node"))
 o:value("2", translate("Landing Node"))
+if api.is_singbox_extended() and (api.get_singbox_tags() or ""):find("with_wireguard", 1, true) then
+	o:value("warp", translate("Cloudflare WARP Clean Exit (Zero-Config Anti-Redirect)"))
+end
 o:value("3", translate("Outbound Interface"))
 
 local descrStr = "Chained proxy works with Sing-Box nodes.<br>"

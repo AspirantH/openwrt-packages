@@ -51,13 +51,7 @@ local function add_node()
 		uci_set(uid, "group", group)
 	end
 
-	if api.finded_com("sing-box") then
-		uci_set(uid, "type", "sing-box")
-	elseif api.finded_com("hysteria") then
-		uci_set(uid, "type", "Hysteria2")
-	elseif api.is_finded("naive") then
-		uci_set(uid, "type", "Naiveproxy")
-	end
+	uci_set(uid, "type", "sing-box")
 
 	if redirect == "1" then
 		uci_save()
@@ -68,11 +62,28 @@ local function add_node()
 	end
 end
 
+local ALLOWED_SET_NODE_OPTS = {
+	node = true,
+	udp_node = true,
+	default_node = true,
+}
+
 local function set_node()
-	local type = http.formvalue("type")
-	local config = http.formvalue("config")
-	local section = http.formvalue("section")
+	local type = api.trim(http.formvalue("type") or "")
+	local config = api.trim(http.formvalue("config") or "")
+	local section = api.trim(http.formvalue("section") or "")
 	local enable_global = http.formvalue("enable_global")
+	if type == "" or not ALLOWED_SET_NODE_OPTS[config] then
+		http.redirect(api.url("node_list"))
+		return
+	end
+	if type ~= "@global[0]" then
+		local tsec = uci_get(type)
+		if not tsec or (tsec[".type"] ~= "nodes" and tsec[".type"] ~= "socks" and tsec[".type"] ~= "simple_shunt_rule") then
+			http.redirect(api.url("node_list"))
+			return
+		end
+	end
 	if type == "@global[0]" then
 		local node_protocol = uci_get(section, "protocol")
 		if node_protocol == "_shunt" then
@@ -124,9 +135,10 @@ local function set_node()
 	end
 	uci_set(type, config, section)
 	uci_save(true, true)
-	local ref = http.getenv("HTTP_REFERER") or ""
+	local ref = (http.getenv("HTTP_REFERER") or ""):gsub("[\r\n]", "")
 	local ref_path = ref:match("^https?://[^/]+(/.*)$") or ref
-	if ref_path ~= "" and ref_path:find("/" .. appname, 1, true) and not ref_path:find("/" .. appname .. "/log", 1, true) then
+	if ref_path ~= "" and ref_path:sub(1, 1) == "/" and ref_path:sub(2, 2) ~= "/"
+		and ref_path:find("/" .. appname, 1, true) and not ref_path:find("/" .. appname .. "/log", 1, true) then
 		http.redirect(ref_path)
 	else
 		http.redirect(api.url("node_list"))
@@ -339,19 +351,174 @@ local function purge_nodes_and_cleanup_refs(selected)
 	return #nodes_to_delete
 end
 
+local function list_contains_id(val, target_id)
+	if not val or not target_id then return false end
+	if type(val) == "table" then
+		for _, v in ipairs(val) do
+			if v == target_id then return true end
+		end
+		return false
+	end
+	for tok in tostring(val):gmatch("%S+") do
+		if tok == target_id then return true end
+	end
+	return false
+end
+
+local function scan_selected_node_refs(selected)
+	if type(selected) ~= "table" or not next(selected) then
+		return {}
+	end
+	local roles_by_id = {}
+	local order_ids = {}
+	local remark_by_id = {}
+
+	local function add_role(nid, role_str)
+		if not nid or not selected[nid] then return end
+		if not roles_by_id[nid] then
+			roles_by_id[nid] = {}
+			order_ids[#order_ids + 1] = nid
+		end
+		for _, ex in ipairs(roles_by_id[nid]) do
+			if ex == role_str then return end
+		end
+		roles_by_id[nid][#roles_by_id[nid] + 1] = role_str
+	end
+
+	uci_foreach("nodes", function(t)
+		local id = t[".name"]
+		if selected[id] then
+			if t.protocol ~= "_shunt" then
+				remark_by_id[id] = t.remarks or api.get_node_remarks(t) or id
+			end
+			return
+		end
+		local t_name = t.remarks or id
+		if t.protocol == "_shunt" then
+			if selected[t.default_node] then
+				add_role(t.default_node, i18n.translate("Simple Shunt Default Outbound"))
+			end
+			if type(t.default_fallback_nodes) == "table" or type(t.default_fallback_nodes) == "string" then
+				for sid in pairs(selected) do
+					if list_contains_id(t.default_fallback_nodes, sid) then
+						add_role(sid, i18n.translate("Simple Shunt Fallback Pool"))
+					end
+				end
+			end
+			if selected[t.default_proxy_tag] then
+				add_role(t.default_proxy_tag, i18n.translate("Simple Shunt Default Preproxy"))
+			end
+			if selected[t.ruleset_download_detour] then
+				add_role(t.ruleset_download_detour, i18n.translate("Rule-Set Download Detour"))
+			end
+		else
+			if t.chain_proxy == "1" and selected[t.preproxy_node] then
+				add_role(t.preproxy_node, i18n.translate("Preproxy of Node") .. " [" .. t_name .. "]")
+			elseif t.chain_proxy == "2" and selected[t.to_node] then
+				add_role(t.to_node, i18n.translate("Landing of Node") .. " [" .. t_name .. "]")
+			end
+			if t.protocol == "_urltest" and t.urltest_node then
+				for sid in pairs(selected) do
+					if list_contains_id(t.urltest_node, sid) then
+						add_role(sid, "URLTest [" .. t_name .. "]")
+					end
+				end
+			end
+		end
+	end)
+
+	local gsec = uci_get("@global[0]") or {}
+	if selected[gsec.node] then
+		add_role(gsec.node, i18n.translate("Global Primary Node"))
+	end
+	if gsec.failover_backup_nodes then
+		for sid in pairs(selected) do
+			if list_contains_id(gsec.failover_backup_nodes, sid) then
+				add_role(sid, i18n.translate("Smart Optimal Backup Pool"))
+			end
+		end
+	end
+
+	uci_foreach("simple_shunt_rule", function(r)
+		local r_lbl = r.remarks or r[".name"] or ""
+		if selected[r.node] then
+			add_role(r.node, i18n.translate("Shunt Channel") .. " [" .. r_lbl .. "]")
+		end
+		if selected[r.proxy_tag] then
+			add_role(r.proxy_tag, i18n.translate("Shunt Preproxy") .. " [" .. r_lbl .. "]")
+		end
+		if r.fallback_nodes then
+			for sid in pairs(selected) do
+				if list_contains_id(r.fallback_nodes, sid) then
+					add_role(sid, i18n.translate("Shunt Fallback") .. " [" .. r_lbl .. "]")
+				end
+			end
+		end
+	end)
+
+	uci_foreach("subscribe_list", function(t)
+		local s_lbl = t.remark or t[".name"] or ""
+		if t.chain_proxy == "1" and selected[t.preproxy_node] then
+			add_role(t.preproxy_node, i18n.translate("Subscription Preproxy") .. " [" .. s_lbl .. "]")
+		elseif t.chain_proxy == "2" and selected[t.to_node] then
+			add_role(t.to_node, i18n.translate("Subscription Landing") .. " [" .. s_lbl .. "]")
+		end
+	end)
+
+	uci_foreach("socks", function(t)
+		local p_lbl = t.port or t[".name"] or ""
+		if selected[t.node] then
+			add_role(t.node, "Socks [:" .. p_lbl .. "]")
+		end
+		if t.autoswitch_backup_node then
+			for sid in pairs(selected) do
+				if list_contains_id(t.autoswitch_backup_node, sid) then
+					add_role(sid, "Socks Failover [:" .. p_lbl .. "]")
+				end
+			end
+		end
+	end)
+
+	local out = {}
+	for _, nid in ipairs(order_ids) do
+		if remark_by_id[nid] then
+			out[#out + 1] = {
+				id = nid,
+				remark = remark_by_id[nid],
+				roles = roles_by_id[nid],
+			}
+		end
+	end
+	return out
+end
+
 local function delete_select_nodes()
 	local ids = http.formvalue("ids") or ""
 	local redirect = http.formvalue("redirect")
+	local force = (http.formvalue("force") == "1")
 	local selected = {}
 	for id in ids:gmatch("[^,]+") do
 		if id ~= "" then
 			selected[id] = true
 		end
 	end
+	if redirect ~= "1" and not force then
+		local ref_items = scan_selected_node_refs(selected)
+		if #ref_items > 0 then
+			http_write_json({
+				ok = true,
+				need_confirm = true,
+				ref_items = ref_items,
+			})
+			return
+		end
+	end
 	local deleted_cnt = purge_nodes_and_cleanup_refs(selected)
 	if deleted_cnt == 0 then
 		if redirect == "1" then
 			http.redirect(api.url("node_list"))
+		else
+			http_write_json({ ok = true, deleted = 0 })
 		end
 		return
 	end
@@ -360,6 +527,7 @@ local function delete_select_nodes()
 		http.redirect(api.url("node_list"))
 	else
 		uci_save(true, true)
+		http_write_json({ ok = true, deleted = deleted_cnt })
 	end
 end
 
@@ -400,15 +568,21 @@ end
 
 local function reassign_group()
 	local ids = http.formvalue("ids") or ""
-	local group = http.formvalue("group") or "default"
-	for id in ids:gmatch("([^,]+)") do
-		if group ~="" and group ~= "default" then
-			api.sh_uci_set(c_config, id, "group", group)
-		else
-			api.sh_uci_del(c_config, id, "group")
+	local group = api.trim(http.formvalue("group") or "default")
+	local changed = false
+	for id in ids:gmatch("([^,%s]+)") do
+		if id:match("^[%w_%-]+$") and uci_get(id) then
+			if group ~= "" and group ~= "default" then
+				uci_set(id, "group", group)
+			else
+				uci_del(id, "group")
+			end
+			changed = true
 		end
 	end
-	api.sh_uci_commit(c_config)
+	if changed then
+		persist_uci_without_procd_reload()
+	end
 	http_write_json({ status = "ok" })
 end
 
@@ -458,11 +632,17 @@ local function sync_renamed_sub_group(old_remark, new_remark)
 end
 
 local function upsert_subscribe_item(section, remark, current_url)
-	current_url = (current_url or ""):gsub("%s+", ""):gsub("%z", "")
-	if not section:match("^[%w_%-]+$") or current_url == "" then
+	if not section or not section:match("^[%w_%-]+$") then
 		return false, i18n.translate("Subscribe URL cannot be empty.")
 	end
 	local existing = uci_get(section)
+	current_url = (current_url or ""):gsub("%s+", ""):gsub("%z", "")
+	if current_url == "" and existing and existing.url then
+		current_url = tostring(existing.url):gsub("%s+", ""):gsub("%z", "")
+	end
+	if current_url == "" then
+		return false, i18n.translate("Subscribe URL cannot be empty.")
+	end
 	remark = api.trim(remark or (existing and existing.remark) or "")
 	if remark == "" then
 		return false, i18n.translate("Remark cannot be empty.")
@@ -596,8 +776,9 @@ local function subscribe_manual()
 			uci_set(section, "user_agent", user_agent)
 		end
 	end
-	uci_save(true, true)
-	start_manual_subscribe("start " .. util.shellquote(section) .. " manual")
+	uci_save(true, false)
+	local once_direct = (http.formvalue("once_direct") == "1") and " once_direct" or ""
+	start_manual_subscribe("start " .. util.shellquote(section) .. " manual" .. once_direct)
 	http_write_json({ success = true, msg = "Subscribe triggered." })
 end
 
@@ -605,6 +786,23 @@ local function subscribe_manual_all()
 	local sections = http.formvalue("sections") or ""
 	local urls = http.formvalue("urls") or ""
 	local remarks_json = http.formvalue("remarks_json") or ""
+	if sections == "" and urls == "" then
+		local has_sub = false
+		uci_foreach("subscribe_list", function(s)
+			if s.url and api.trim(s.url) ~= "" then
+				has_sub = true
+				return false
+			end
+		end)
+		if not has_sub then
+			http_write_json({ success = false, msg = i18n.translate("Subscribe URL cannot be empty.") })
+			return
+		end
+		local once_d = (http.formvalue("once_direct") == "1") and " once_direct" or ""
+		start_manual_subscribe("start all manual" .. once_d)
+		http_write_json({ success = true, msg = "Subscribe triggered." })
+		return
+	end
 	if sections == "" or urls == "" then
 		http_write_json({ success = false, msg = "Missing section or URL, skip." })
 		return
@@ -619,8 +817,9 @@ local function subscribe_manual_all()
 			return
 		end
 	end
-	uci_save(true, true)
-	start_manual_subscribe("start all manual")
+	uci_save(true, false)
+	local once_d2 = (http.formvalue("once_direct") == "1") and " once_direct" or ""
+	start_manual_subscribe("start all manual" .. once_d2)
 	http_write_json({ success = true, msg = "Subscribe triggered." })
 end
 
@@ -691,15 +890,6 @@ local function fetch_cert_info()
 	})
 end
 
-local function gen_wireguard_key()
-	local key = api.gen_wireguard_key()
-	if key then
-		http_write_json_ok(key)
-	else
-		http_write_json_error()
-	end
-end
-
 local function gen_crypto_key()
 	local kind = api.trim(http.formvalue("kind") or "")
 	local param = api.trim(http.formvalue("param") or "")
@@ -722,7 +912,7 @@ local function ensure_default_global_node()
 	return ""
 end
 
-local function select_first_usable_global_node(prefer_groups)
+local function select_first_usable_global_node(prefer_groups, exclude_ids)
 	local cur_nid = uci_get("@global[0]", "node") or ""
 	local cur_sec = (cur_nid ~= "") and uci_get(cur_nid) or nil
 	if cur_sec and (cur_sec.protocol == "_shunt" or cur_sec.protocol == "_urltest") then
@@ -733,10 +923,17 @@ local function select_first_usable_global_node(prefer_groups)
 		end
 		return nil
 	end
-	local best_norm, best_rtt, stats = api.select_optimal_quickstart_node(nil, prefer_groups)
+	local best_norm, best_rtt, stats
+	if type(exclude_ids) == "table" and #exclude_ids > 0 then
+		best_norm, best_rtt, stats = api.select_optimal_quickstart_node(exclude_ids, prefer_groups)
+	end
+	if not best_norm then
+		best_norm, best_rtt, stats = api.select_optimal_quickstart_node(nil, prefer_groups)
+	end
 	if best_norm then
 		if cur_nid ~= best_norm[".name"] then
 			uci_set("@global[0]", "node", best_norm[".name"])
+			uci_set("@global[0]", "flush_set", "1")
 		end
 		api.arm_quickstart_calibration(best_norm[".name"])
 		ensure_normal_dns_mode()
@@ -764,14 +961,18 @@ local function quick_toggle()
 			return
 		end
 		uci_set("@global[0]", "enabled", "1")
-		uci_save(true, true)
+		uci_save(true, false)
 		luci.sys.call("(/etc/init.d/kwall restart) </dev/null >/dev/null 2>&1 &")
 		http_write_json_ok()
 		return
 	elseif act == "stop" then
 		uci_set("@global[0]", "enabled", "0")
-		uci_save(true, true)
-		luci.sys.call("(/etc/init.d/kwall stop) </dev/null >/dev/null 2>&1 &")
+		uci_save(true, false)
+		if uci_get("@global[0]", "socks_enabled") == "1" then
+			luci.sys.call("(/etc/init.d/kwall restart) </dev/null >/dev/null 2>&1 &")
+		else
+			luci.sys.call("(/etc/init.d/kwall stop) </dev/null >/dev/null 2>&1 &")
+		end
 		http_write_json_ok()
 		return
 	elseif act == "restart" then
@@ -856,6 +1057,17 @@ local function quick_setup()
 		setfenv(fn_csc, csc_env)
 		pcall(fn_csc)
 	end
+	if csc_env.detect_wg_quick_format and csc_env.detect_wg_quick_format(raw) then
+		local wg_links = csc_env.parse_wg_quick_to_links(raw, group)
+		if wg_links and #wg_links > 0 then
+			raw = table.concat(wg_links, "\n")
+		end
+	elseif api.extract_importable_links_from_messy_text then
+		local extracted = api.extract_importable_links_from_messy_text(raw)
+		if extracted and #extracted > 0 then
+			raw = table.concat(extracted, "\n")
+		end
+	end
 
 	local lines, sub_urls, sub_names, all_sub = {}, {}, {}, true
 	for line in raw:gmatch("[^\n]+") do
@@ -930,15 +1142,20 @@ local function quick_setup()
 	end
 
 	local before_count = 0
+	local pre_existing_ids = {}
 	uci_foreach("nodes", function(n)
 		if api.has_valid_node_endpoint(n) then
 			before_count = before_count + 1
+			if n[".name"] then
+				pre_existing_ids[#pre_existing_ids + 1] = n[".name"]
+			end
 		end
 	end)
-	local link_file = "/tmp/kwall_links.conf"
+	local link_file = "/tmp/kwall_links_" .. api.gen_random_char(6) .. ".conf"
 	fs.writefile(link_file, raw)
 	local grp = (group ~= "" and group:lower() ~= "default") and group or "default"
-	luci.sys.call("lua /usr/share/kwall/subscribe.lua add " .. util.shellquote(grp))
+	luci.sys.call("lua /usr/share/kwall/subscribe.lua add " .. util.shellquote(grp) .. " " .. util.shellquote(link_file))
+	pcall(fs.remove, link_file)
 	uci:load(c_config)
 	local after_count = 0
 	uci_foreach("nodes", function(n)
@@ -952,7 +1169,7 @@ local function quick_setup()
 	end
 	if auto_start then
 		local pref_grps = (grp ~= "default") and { [grp:lower()] = true } or nil
-		local first_norm, best_rtt, qs_stats = select_first_usable_global_node(pref_grps)
+		local first_norm, best_rtt, qs_stats = select_first_usable_global_node(pref_grps, pre_existing_ids)
 		if not first_norm then
 			http_write_json_error({ message = i18n.translate("No valid nodes were parsed from the input. Please check the link format.") })
 			return
@@ -960,7 +1177,7 @@ local function quick_setup()
 		local added_cnt = after_count - before_count
 		local chosen_lbl = first_norm.remarks or first_norm.address or first_norm[".name"]
 		uci_set("@global[0]", "enabled", "1")
-		uci_save(true, true)
+		uci_save(true, false)
 		luci.sys.call("(/etc/init.d/kwall restart) </dev/null >/dev/null 2>&1 &")
 		http_write_json_ok({
 			mode = "links",
@@ -971,9 +1188,9 @@ local function quick_setup()
 			total_pool = (qs_stats and qs_stats.total) or added_cnt,
 		})
 	else
-		uci_save(true, true)
+		persist_uci_without_procd_reload()
 		local list_url = api.url("node_list") .. (grp ~= "default" and ("?group=" .. api.UrlEncode(grp)) or "")
-		http_write_json_ok({ mode = "links", redirect = list_url })
+		http_write_json_ok({ mode = "links", redirect = list_url, imported_count = after_count - before_count })
 	end
 end
 
@@ -996,17 +1213,35 @@ local function node_overview_data()
 
 	local delays_cache = api.read_delays_cache()
 	local detect_cache = api.read_detect_cache and api.read_detect_cache() or {}
+	local udp_cache = api.read_udp_cache and api.read_udp_cache() or {}
+	local speed_cache = api.read_speed_cache and api.read_speed_cache() or {}
+	local stall_cache = api.read_stall_cache and api.read_stall_cache() or {}
+	local sub_diff_map = api.read_sub_diff_cache and api.read_sub_diff_cache() or {}
+	local unlock_nodes_cache = {}
+	if api.UNLOCK_NODES_CACHE_PATH and fs.access(api.UNLOCK_NODES_CACHE_PATH) then
+		local ok_un, un_tbl = pcall(jsonParse, fs.readfile(api.UNLOCK_NODES_CACHE_PATH) or "")
+		if ok_un and type(un_tbl) == "table" then unlock_nodes_cache = un_tbl end
+	end
+	local sub_diag_map = {}
+	if fs.access(api.TMP_PATH .. "/sub_diag.json") then
+		local ok_sd, sd_tbl = pcall(jsonParse, fs.readfile(api.TMP_PATH .. "/sub_diag.json") or "")
+		if ok_sd and type(sd_tbl) == "table" then sub_diag_map = sd_tbl end
+	end
 	local loc_detail = api.read_node_loc_detail_cache()
 	local locked_nodes = {}
+	local security_flags = {}
+	local no_udp_nodes = {}
 	local group_stats = {}
 	local proto_counts = {}
 	local total_normal = 0
 	local total_tested_ok = 0
+	local total_fav_nodes = 0
 
 	uci_foreach("nodes", function(nd)
 		local proto = nd.protocol or ""
 		if api.has_valid_node_endpoint(nd) then
 			total_normal = total_normal + 1
+			if nd.is_fav == "1" then total_fav_nodes = total_fav_nodes + 1 end
 			local grp = (nd.group and nd.group ~= "") and nd.group:lower() or "default"
 			local gs = group_stats[grp]
 			if not gs then
@@ -1030,6 +1265,13 @@ local function node_overview_data()
 			end
 			if nd.add_mode == "2" and nd.user_edited and nd.user_edited ~= "" then
 				locked_nodes[nd[".name"]] = nd.user_edited
+			end
+			if api.audit_node_security then
+				local sec_res = api.audit_node_security(nd)
+				if sec_res then security_flags[nd[".name"]] = sec_res end
+			end
+			if api.is_node_udp_unsupported and api.is_node_udp_unsupported(nd) then
+				no_udp_nodes[nd[".name"]] = true
 			end
 			local drec = delays_cache[nd[".name"]]
 			if not rec and drec then
@@ -1080,8 +1322,21 @@ local function node_overview_data()
 			update_week_mode = s.update_week_mode or "",
 			update_time_mode = s.update_time_mode or "04:30",
 			update_interval_mode = s.update_interval_mode or "12",
+			post_update_workflow = s.post_update_workflow or "global",
 			filter_discard_list = type(s.filter_discard_list) == "table" and s.filter_discard_list or (s.filter_discard_list and { s.filter_discard_list } or {}),
 			filter_keep_list = type(s.filter_keep_list) == "table" and s.filter_keep_list or (s.filter_keep_list and { s.filter_keep_list } or {}),
+			access_mode = s.access_mode or "",
+			homepage_url = (type(s.homepage_url) == "string" and s.homepage_url:lower():match("^https?://")) and s.homepage_url or "",
+			web_page_url = (type(s.homepage_url) == "string" and s.homepage_url:lower():match("^https?://")) and s.homepage_url
+				or ((type(s.web_page_url) == "string" and s.web_page_url:lower():match("^https?://")) and s.web_page_url or ""),
+			support_url = (type(s.support_url) == "string" and s.support_url:lower():match("^https?://")) and s.support_url or "",
+			suggest_interval = s.suggest_interval or "",
+			panel_text = s.panel_text or "",
+			panel_style = s.panel_style or "info",
+			country_filter = s.country_filter or "",
+			chain_proxy = s.chain_proxy or "",
+			sub_diff = sub_diff_map[sid],
+			fail_diag = sub_diag_map[sid] or nil,
 			skipped = skipped_map[sid] or nil,
 		}
 	end)
@@ -1128,14 +1383,22 @@ local function node_overview_data()
 
 	http_write_json({
 		ok = true,
+		service_running = default_acl_on,
 		total_nodes = total_normal,
+		fav_count = total_fav_nodes,
 		tested_ok = total_tested_ok,
 		subscriptions = subs,
 		pools = pools,
 		protocols = proto_counts,
 		delays_cache = delays_cache,
 		detect_cache = detect_cache,
-		unlock_cache = api.read_unlock_nodes_cache and api.read_unlock_nodes_cache() or {},
+		udp_cache = udp_cache,
+		speed_cache = speed_cache,
+		stall_cache = stall_cache,
+		unlock_cache = unlock_nodes_cache,
+		no_udp_nodes = no_udp_nodes,
+		dangling_refs = api.scan_dangling_node_references and api.scan_dangling_node_references() or nil,
+		security_flags = security_flags,
 		loc_detail = loc_detail,
 		locked_nodes = locked_nodes,
 		server_now = os.time() or 0,
@@ -1173,9 +1436,18 @@ local function preview_node_outbound()
 
 	local ok, res = pcall(function()
 		if core_type == "Hysteria2" then
-			local util_hy2 = require "luci.kwall.util_hysteria2"
-			return util_hy2.gen_config_from_node(node_tbl, { local_socks_address = "127.0.0.1", local_socks_port = "1080" })
-		else
+			node_tbl.type = "sing-box"
+			node_tbl.protocol = "hysteria2"
+			node_tbl.tls = "1"
+			core_type = "sing-box"
+		elseif core_type == "Naiveproxy" then
+			node_tbl.type = "sing-box"
+			if node_tbl.protocol == "quic" then node_tbl.naive_quic = "1" end
+			node_tbl.protocol = "naive"
+			node_tbl.tls = "1"
+			core_type = "sing-box"
+		end
+		do
 			local util_sb = require "luci.kwall.util_sing-box"
 			local preview_tag = (node_tbl.remarks and node_tbl.remarks ~= "") and node_tbl.remarks or (node_tbl[".name"] or "preview")
 			local ob = util_sb.gen_outbound(nil, node_tbl, preview_tag, { raw_tag = true }, true)
@@ -1206,10 +1478,24 @@ local function preview_node_outbound()
 		})
 		return
 	end
+	local chain_adv = nil
+	local cp_mode = tostring(node_tbl.chain_proxy or "")
+	if cp_mode == "1" and node_tbl.preproxy_node and node_tbl.preproxy_node ~= "" then
+		local fsec = uci_get(node_tbl.preproxy_node)
+		if fsec and type(api.assess_chain_protocol_compat) == "function" then
+			chain_adv = api.assess_chain_protocol_compat(fsec, node_tbl)
+		end
+	elseif cp_mode == "2" and node_tbl.to_node and node_tbl.to_node ~= "" then
+		local lsec = uci_get(node_tbl.to_node)
+		if lsec and type(api.assess_chain_protocol_compat) == "function" then
+			chain_adv = api.assess_chain_protocol_compat(node_tbl, lsec)
+		end
+	end
 	http_write_json({
 		ok = true,
 		core = core_type,
 		json = jsonStringify(res, true),
+		chain_advisory = chain_adv,
 	})
 end
 
@@ -1220,7 +1506,7 @@ local DUP_IGNORE_KEYS = {
 	[".name"] = true, [".type"] = true, [".index"] = true, [".anonymous"] = true,
 	remarks = true, group = true, add_mode = true, add_from = true,
 	ping = true, tcping = true, urltest = true,
-	user_edited = true, sub_orig = true,
+	user_edited = true, sub_orig = true, is_fav = true,
 }
 
 local function calc_node_conn_fingerprint(n)
@@ -1390,6 +1676,9 @@ local function delete_dup_nodes()
 	for _, s in ipairs(sets) do
 		for _, d in ipairs(s.drop) do
 			remap[d.id] = s.keep.id
+			if uci_get(d.id, "is_fav") == "1" and uci_get(s.keep.id, "is_fav") ~= "1" then
+				uci_set(s.keep.id, "is_fav", "1")
+			end
 		end
 	end
 
@@ -1494,6 +1783,25 @@ local function smart_import()
 		pcall(fn_csc)
 	end
 
+	if csc_env.unwrap_subscription_payload then
+		local unwrapped_body = csc_env.unwrap_subscription_payload(text)
+		if unwrapped_body and unwrapped_body ~= "" then
+			text = unwrapped_body
+		end
+	end
+
+	local is_wg_conf = (csc_env.detect_wg_quick_format and csc_env.detect_wg_quick_format(text)) and true or false
+	local extracted_from_messy = false
+	if (not is_wg_conf) and api.extract_importable_links_from_messy_text and not (text:sub(1, 1) == "{" or text:sub(1, 1) == "[") then
+		local extracted = api.extract_importable_links_from_messy_text(text)
+		if extracted and #extracted > 0 then
+			if #extracted > 1 or extracted[1] ~= text then
+				extracted_from_messy = true
+			end
+			text = table.concat(extracted, "\n")
+		end
+	end
+
 	-- 1. Single-line Subscription URL or One-Click Protocol URL (clash://, sing-box://, mihomo://, hiddify://, sub://)
 	if not text:find("[\r\n]") and csc_env.unwrap_import_url then
 		local uw = csc_env.unwrap_import_url(text)
@@ -1575,13 +1883,30 @@ local function smart_import()
 		end
 	elseif text:find("proxies:%s*[\r\n]") or text:find("^proxies:") or text:find("proxy%-providers:") then
 		format_label = "Clash YAML"
+	elseif is_wg_conf then
+		format_label = "WireGuard .conf"
+	elseif csc_env.detect_surge_surfboard_format and csc_env.detect_surge_surfboard_format(text) then
+		format_label = "Surge / Surfboard"
 	end
 
-	if csc_env.parseClashNode and (format_label ~= "URI") then
+	if is_wg_conf and csc_env.parse_wg_quick_to_links then
+		local wg_skip = {}
+		local wg_links = csc_env.parse_wg_quick_to_links(text, (custom_name ~= "" and custom_name or nil), function(nm, why)
+			wg_skip[#wg_skip + 1] = { name = tostring(nm or ""), reason = tostring(why or "") }
+		end)
+		if wg_links and #wg_links > 0 then
+			converted_links = table.concat(wg_links, "\n")
+		end
+		skipped = wg_skip
+	elseif csc_env.parseClashNode and (format_label ~= "URI") then
 		local function preview_fetch_prov(p_url)
 			if mode == "preview" then return nil, "preview_deferred" end
+			local clean_pu = api.trim(tostring(p_url or ""))
+			if clean_pu == "" or clean_pu:find("[\r\n%z%s]") or not clean_pu:match("^https?://") then
+				return nil, "invalid_url"
+			end
 			local p_tmp = "/tmp/kwl_imp_prov_" .. api.gen_random_char(6)
-			local rc = api.curl_auto(p_url, p_tmp, { "-skfL", "--connect-timeout 4", "--max-time 10" })
+			local rc = api.curl_auto(clean_pu, p_tmp, { "-skfL", "--connect-timeout 4", "--max-time 10" })
 			local body = (rc == 0 and fs.access(p_tmp)) and fs.readfile(p_tmp) or nil
 			api.remove(p_tmp)
 			return body, (not body) and "fetch_failed" or nil
@@ -1660,11 +1985,12 @@ local function smart_import()
 		return
 	end
 
-	-- Apply batch node import via subscribe.lua add <group>
+	-- Apply batch node import via subscribe.lua add <group> <tmpfile>
 	if group == "" then group = "default" end
-	fs.writefile("/tmp/kwall_links.conf", (converted_links ~= "") and converted_links or text)
-	local rc = luci.sys.call("lua /usr/share/" .. appname .. "/subscribe.lua add " .. util.shellquote(group) .. " >/dev/null 2>&1")
-	api.remove("/tmp/kwall_links.conf")
+	local imp_link_file = "/tmp/kwall_links_" .. api.gen_random_char(6) .. ".conf"
+	fs.writefile(imp_link_file, (converted_links ~= "") and converted_links or text)
+	local rc = luci.sys.call("lua /usr/share/" .. appname .. "/subscribe.lua add " .. util.shellquote(group) .. " " .. util.shellquote(imp_link_file) .. " >/dev/null 2>&1")
+	api.remove(imp_link_file)
 	http_write_json({
 		ok = (rc == 0),
 		kind = "nodes",
@@ -1675,8 +2001,83 @@ local function smart_import()
 end
 
 -- =============================================================================
--- P1-6: Chain Proxy Pre-Save End-to-End Live Test (Latency + Landing IP / ASN)
+-- P1-6 & r58: Chain Proxy Pre-Save End-to-End Live Test + Single-Instance
+--             Alone vs. Chain Dual-Hop Matrix & Self-Target Probe URL Guard
 -- =============================================================================
+
+local DEFAULT_SAFE_CHAIN_PROBE_URL = "https://www.gstatic.com/generate_204"
+
+local function normalize_host_for_self_check(raw_h)
+	local h = api.trim(tostring(raw_h or "")):lower()
+	h = h:gsub("^%[", ""):gsub("%]$", ""):gsub("%.$", "")
+	return h
+end
+
+local function extract_url_host(raw_url)
+	local u = api.trim(tostring(raw_url or ""))
+	local authority = u:match("^https?://([^/%?#]+)")
+	if not authority or authority == "" then return "" end
+	authority = authority:gsub("^[^@]+@", "")
+	if authority:sub(1, 1) == "[" then
+		return normalize_host_for_self_check(authority:match("^%[([^%]]+)%]") or "")
+	end
+	return normalize_host_for_self_check(authority:match("^([^:]+)") or "")
+end
+
+-- Prevent self-target deadlock (meow-rs #1204/#1210): if probe URL points at the landing server's own IP/FQDN,
+-- two-hop [front -> landing] probes would ask the landing server to DIRECT-dial itself and trigger LocalTargetGuard rejection.
+-- Zero local DNS lookups are performed here to preserve strict zero-DNS-leak invariants.
+local function resolve_safe_chain_probe_url(raw_probe_url, landing_node)
+	local url = api.trim(tostring(raw_probe_url or ""))
+	if url == "" then url = DEFAULT_SAFE_CHAIN_PROBE_URL end
+	local uhost = extract_url_host(url)
+	if uhost == "" or type(landing_node) ~= "table" then
+		return url, false
+	end
+	local candidates = {
+		normalize_host_for_self_check(landing_node.address),
+		normalize_host_for_self_check(landing_node.override_address),
+		normalize_host_for_self_check(landing_node.tls_serverName),
+	}
+	for _, ch in ipairs(candidates) do
+		if ch ~= "" and ch == uhost then
+			return DEFAULT_SAFE_CHAIN_PROBE_URL, true
+		end
+	end
+	return url, false
+end
+
+local function switch_group_to_fallback()
+	local gid = api.trim(http.formvalue("group_id") or "")
+	if gid == "" or not gid:match("^[%w_%-]+$") then
+		http_write_json({ ok = false, message = i18n.translate("Invalid policy group ID.") })
+		return
+	end
+	local gsec = uci_get(gid)
+	if not gsec or gsec.protocol ~= "_urltest" then
+		http_write_json({ ok = false, message = i18n.translate("Target group is not an auto-select group.") })
+		return
+	end
+	if not api.is_singbox_extended() then
+		http_write_json({ ok = false, message = i18n.translate("Fallback passive circuit-breaking requires sing-box-extended.") })
+		return
+	end
+	api.uci:set(c_config, gid, "urltest_group_type", "fallback")
+	if not gsec.fallback_blacklist_timeout or gsec.fallback_blacklist_timeout == "" then
+		api.uci:set(c_config, gid, "fallback_blacklist_timeout", "60")
+	end
+	persist_uci_without_procd_reload()
+	local running = (api.get_cache_var("ENABLED_DEFAULT_ACL") == "1")
+	if running then
+		trigger_background_service_reload()
+	end
+	http_write_json({
+		ok = true,
+		group_id = gid,
+		reloaded = running,
+		message = i18n.translate("Switched preproxy group to Fallback passive circuit-breaking (auto-bypasses port-blocked hops for 60s)."),
+	})
+end
 
 local function test_chain_proxy()
 	local id = api.trim(http.formvalue("id") or "")
@@ -1698,25 +2099,43 @@ local function test_chain_proxy()
 	node_tbl[".name"] = (id ~= "") and id or "draft_node"
 	node_tbl[".type"] = "nodes"
 
-	local core_type = tostring(node_tbl.type or "sing-box")
-	if core_type == "Hysteria2" then
-		node_tbl.type = "sing-box"
-		node_tbl.protocol = "hysteria2"
-		core_type = "sing-box"
-	elseif core_type == "Socks" then
-		node_tbl.type = "sing-box"
-		node_tbl.protocol = "socks"
-		core_type = "sing-box"
+	local function normalize_sb_node_copy(src_tbl)
+		local ncopy = {}
+		for k, v in pairs(src_tbl or {}) do ncopy[k] = v end
+		local ct = tostring(ncopy.type or "sing-box")
+		if ct == "Hysteria2" then
+			ncopy.type = "sing-box"
+			ncopy.protocol = "hysteria2"
+			ncopy.tls = "1"
+		elseif ct == "Naiveproxy" then
+			ncopy.type = "sing-box"
+			if ncopy.protocol == "quic" then ncopy.naive_quic = "1" end
+			ncopy.protocol = "naive"
+			ncopy.tls = "1"
+		elseif ct == "Socks" then
+			ncopy.type = "sing-box"
+			ncopy.protocol = "socks"
+		end
+		return ncopy
 	end
-	if core_type ~= "sing-box" then
-		http_write_json({ ok = false, message = i18n.translate("Pre-save live testing currently supports Sing-Box, Hysteria2, and Socks nodes.") })
+
+	node_tbl = normalize_sb_node_copy(node_tbl)
+	local core_type = tostring(node_tbl.type or "sing-box")
+	if core_type ~= "sing-box" or (node_tbl.protocol and tostring(node_tbl.protocol):find("^_")) then
+		http_write_json({ ok = false, message = i18n.translate("Pre-save live testing currently supports standard Sing-Box and Socks nodes.") })
 		return
 	end
 
 	-- Validate chain references if enabled
 	local cp = tostring(node_tbl.chain_proxy or "")
 	local hop_node = nil
+	local hop_is_group = false
+	local hop_group_id = ""
+	local hop_group_is_fallback = false
+	local group_candidates = {}
+	local landing_ref = node_tbl
 	local chain_desc = node_tbl.remarks or node_tbl.address or node_tbl[".name"]
+
 	if cp == "1" then
 		local pre_id = api.trim(tostring(node_tbl.preproxy_node or ""))
 		if pre_id == "" or pre_id == "nil" then
@@ -1732,6 +2151,43 @@ local function test_chain_proxy()
 			http_write_json({ ok = false, message = i18n.translate("Referenced Preproxy Node no longer exists (deleted by subscription update).") })
 			return
 		end
+		if hop_node.protocol == "_urltest" then
+			hop_is_group = true
+			hop_group_id = pre_id
+			hop_group_is_fallback = (tostring(hop_node.urltest_group_type or "") == "fallback")
+			local raw_ut = (hop_node.node_add_mode == "batch") and api.get_batch_nodes(hop_node)
+				or (type(hop_node.urltest_node) == "table" and hop_node.urltest_node or {})
+			local dcache = api.read_delays_cache and api.read_delays_cache() or {}
+			local cand_pool = {}
+			local seen_cid = {}
+			for _, cid in ipairs(raw_ut or {}) do
+				if cid and cid ~= "" and cid ~= node_tbl[".name"] and not seen_cid[cid] then
+					seen_cid[cid] = true
+					local csec = uci_get(cid)
+					if csec and not (csec.protocol and tostring(csec.protocol):find("^_")) and api.has_valid_node_endpoint(csec) then
+						local norm_c = normalize_sb_node_copy(csec)
+						if norm_c.type == "sing-box" then
+							local drec = dcache[cid]
+							local cached_ms = (drec and drec.code == "ok" and tonumber(drec.ms) and tonumber(drec.ms) > 0) and tonumber(drec.ms) or 999999
+							cand_pool[#cand_pool + 1] = { id = cid, node = norm_c, remark = csec.remarks or cid, cached_ms = cached_ms }
+						end
+					end
+				end
+			end
+			table.sort(cand_pool, function(a, b)
+				if a.cached_ms ~= b.cached_ms then return a.cached_ms < b.cached_ms end
+				return tostring(a.remark) < tostring(b.remark)
+			end)
+			for i = 1, math.min(#cand_pool, 6) do
+				group_candidates[i] = cand_pool[i]
+			end
+			if #group_candidates == 0 then
+				http_write_json({ ok = false, message = i18n.translate("Preproxy auto-select group has no testable member nodes.") })
+				return
+			end
+		else
+			hop_node = normalize_sb_node_copy(hop_node)
+		end
 		chain_desc = (hop_node.remarks or pre_id) .. " → " .. chain_desc
 	elseif cp == "2" then
 		local to_id = api.trim(tostring(node_tbl.to_node or ""))
@@ -1744,15 +2200,25 @@ local function test_chain_proxy()
 			return
 		end
 		hop_node = uci_get(to_id)
-		if not hop_node then
-			http_write_json({ ok = false, message = i18n.translate("Referenced Landing Node no longer exists (deleted by subscription update).") })
+		if not hop_node or (hop_node.protocol and tostring(hop_node.protocol):find("^_")) then
+			http_write_json({ ok = false, message = i18n.translate("Referenced Landing Node no longer exists or is an unsupported virtual group.") })
 			return
 		end
+		hop_node = normalize_sb_node_copy(hop_node)
+		landing_ref = hop_node
 		chain_desc = chain_desc .. " → " .. (hop_node.remarks or to_id)
+	elseif cp == "warp" then
+		chain_desc = chain_desc .. " → Cloudflare WARP"
 	end
 
-	-- Allocate ephemeral local SOCKS port
+	-- Allocate ephemeral local SOCKS port (+ ephemeral Clash API port when supported for single-process Alone vs Chain matrix)
 	local tmp_port = tonumber(api.trim(luci.sys.exec('. /usr/share/kwall/utils.sh; get_new_port 49520 tcp 2>/dev/null') or "")) or (49520 + (os.time() % 300))
+	local has_capi = api.singbox_has_clash_api and api.singbox_has_clash_api() or false
+	local api_port = nil
+	if has_capi and (cp == "1" or cp == "2" or cp == "warp") then
+		api_port = tonumber(api.trim(luci.sys.exec('. /usr/share/kwall/utils.sh; get_new_port ' .. tostring(tmp_port + 1) .. ' tcp 2>/dev/null') or "")) or (tmp_port + 17)
+	end
+
 	local test_id = "chain_probe_" .. api.gen_random_char(6)
 	fs.mkdirr("/tmp/etc/kwall_tmp")
 	local cfg_file = "/tmp/etc/kwall_tmp/" .. test_id .. ".json"
@@ -1764,6 +2230,7 @@ local function test_chain_proxy()
 		return
 	end
 
+	local hop_probe_specs = {}
 	local ok_gen, cfg_json = pcall(function()
 		local util_sb = require "luci.kwall.util_sing-box"
 		local outbounds, endpoints = {}, {}
@@ -1806,12 +2273,64 @@ local function test_chain_proxy()
 			outbounds[#outbounds + 1] = ob
 		end
 
-		if cp == "1" and hop_node then
+		if cp == "1" and hop_is_group then
+			local chain_tags = {}
+			for idx, cand in ipairs(group_candidates) do
+				local a_tag = "hop_alone_" .. idx
+				local c_tag = "hop_chain_" .. idx
+				push_sb_ob(cand.node, a_tag, nil)
+				push_sb_ob(node_tbl, c_tag, a_tag)
+				chain_tags[#chain_tags + 1] = c_tag
+				hop_probe_specs[#hop_probe_specs + 1] = {
+					id = cand.id,
+					remark = cand.remark,
+					alone_tag = a_tag,
+					chain_tag = c_tag,
+				}
+			end
+			if hop_group_is_fallback and api.is_singbox_extended() then
+				outbounds[#outbounds + 1] = {
+					type = "fallback",
+					tag = main_tag,
+					outbounds = chain_tags,
+					blacklist_timeout = "1m",
+				}
+			else
+				outbounds[#outbounds + 1] = {
+					type = "urltest",
+					tag = main_tag,
+					outbounds = chain_tags,
+					url = DEFAULT_SAFE_CHAIN_PROBE_URL,
+					interval = "5m",
+				}
+			end
+		elseif cp == "1" and hop_node then
 			push_sb_ob(hop_node, "hop_pre", nil)
 			push_sb_ob(node_tbl, main_tag, "hop_pre")
+			hop_probe_specs[1] = {
+				id = hop_node[".name"] or "pre",
+				remark = hop_node.remarks or hop_node.address or "Preproxy",
+				alone_tag = "hop_pre",
+				chain_tag = main_tag,
+			}
 		elseif cp == "2" and hop_node then
 			push_sb_ob(node_tbl, "hop_entry", nil)
 			push_sb_ob(hop_node, main_tag, "hop_entry")
+			hop_probe_specs[1] = {
+				id = node_tbl[".name"] or "entry",
+				remark = node_tbl.remarks or node_tbl.address or "Transit",
+				alone_tag = "hop_entry",
+				chain_tag = main_tag,
+			}
+		elseif cp == "warp" and api.is_singbox_extended() then
+			push_sb_ob(node_tbl, "hop_entry", nil)
+			outbounds[#outbounds + 1] = { type = "warp", tag = main_tag, detour = "hop_entry", profile = { detour = "hop_entry" } }
+			hop_probe_specs[1] = {
+				id = node_tbl[".name"] or "entry",
+				remark = node_tbl.remarks or node_tbl.address or "Transit",
+				alone_tag = "hop_entry",
+				chain_tag = main_tag,
+			}
 		else
 			push_sb_ob(node_tbl, main_tag, nil)
 		end
@@ -1857,14 +2376,23 @@ local function test_chain_proxy()
 		util_sb.extract_endpoints(outbounds, endpoints)
 		outbounds[#outbounds + 1] = { type = "direct", tag = "direct", routing_mark = 255 }
 
-		local exp_cfg = (need_warp_db or need_masque_db) and {
-			cache_file = {
-				enabled = true,
-				path = "/tmp/kwl_chaintest_" .. test_id .. ".db",
-				store_warp_config = need_warp_db or nil,
-				store_masque_config = need_masque_db or nil,
-			}
-		} or nil
+		local exp_cfg = nil
+		if need_warp_db or need_masque_db or api_port then
+			exp_cfg = {}
+			if need_warp_db or need_masque_db then
+				exp_cfg.cache_file = {
+					enabled = true,
+					path = "/tmp/kwl_chaintest_" .. test_id .. ".db",
+					store_warp_config = need_warp_db or nil,
+					store_masque_config = need_masque_db or nil,
+				}
+			end
+			if api_port then
+				exp_cfg.clash_api = {
+					external_controller = "127.0.0.1:" .. tostring(api_port),
+				}
+			end
+		end
 		local full_cfg = {
 			log = { level = "error" },
 			dns = dns_cfg,
@@ -1923,16 +2451,76 @@ local function test_chain_proxy()
 		luci.sys.call("sleep 0.2 2>/dev/null || sleep 1")
 	end
 
-	local probe_url = api.get_probe_url()
+	local raw_probe_url = api.get_probe_url()
+	local chain_probe_url, self_target_fallback = resolve_safe_chain_probe_url(raw_probe_url, landing_ref)
 	local rtt_ms, http_code, exit_ip, country, isp = nil, 0, "", "", ""
+	local hop_matrix = {}
+	local port_audit_suspected = false
+
 	if ready then
+		-- 1) Concurrent single-instance Alone vs. Chain dual-hop probe via ephemeral loopback Clash API
+		if api_port and #hop_probe_specs > 0 then
+			local sh_cmds = {}
+			local out_dir = "/tmp/etc/kwall_tmp/" .. test_id .. "_m"
+			fs.mkdirr(out_dir)
+			local enc_alone_u = util.urlencode(raw_probe_url)
+			local enc_chain_u = util.urlencode(chain_probe_url)
+			for idx, sp in ipairs(hop_probe_specs) do
+				local a_url = string.format("http://127.0.0.1:%d/proxies/%s/delay?url=%s&timeout=3200",
+					api_port, util.urlencode(sp.alone_tag), enc_alone_u)
+				local c_url = string.format("http://127.0.0.1:%d/proxies/%s/delay?url=%s&timeout=4500",
+					api_port, util.urlencode(sp.chain_tag), enc_chain_u)
+				sh_cmds[#sh_cmds + 1] = string.format(
+					"/usr/bin/curl --noproxy '*' -s --max-time 4 %s > %s 2>/dev/null &",
+					util.shellquote(a_url), util.shellquote(out_dir .. "/a_" .. idx))
+				sh_cmds[#sh_cmds + 1] = string.format(
+					"/usr/bin/curl --noproxy '*' -s --max-time 5 %s > %s 2>/dev/null &",
+					util.shellquote(c_url), util.shellquote(out_dir .. "/c_" .. idx))
+			end
+			sh_cmds[#sh_cmds + 1] = "wait"
+			luci.sys.call(table.concat(sh_cmds, " "))
+
+			local any_alone_ok, any_chain_ok = false, false
+			for idx, sp in ipairs(hop_probe_specs) do
+				local a_ok, a_obj = pcall(jsonParse, fs.readfile(out_dir .. "/a_" .. idx) or "")
+				local c_ok, c_obj = pcall(jsonParse, fs.readfile(out_dir .. "/c_" .. idx) or "")
+				local a_ms = (a_ok and type(a_obj) == "table" and tonumber(a_obj.delay) and tonumber(a_obj.delay) > 0) and math.floor(tonumber(a_obj.delay)) or nil
+				local c_ms = (c_ok and type(c_obj) == "table" and tonumber(c_obj.delay) and tonumber(c_obj.delay) > 0) and math.floor(tonumber(c_obj.delay)) or nil
+				local c_err = (c_ok and type(c_obj) == "table" and tostring(c_obj.message or "")) or ""
+				if a_ms then any_alone_ok = true end
+				if c_ms then
+					any_chain_ok = true
+					if not rtt_ms or c_ms < rtt_ms then rtt_ms = c_ms end
+				end
+				local verdict = "ok"
+				if not a_ms and not c_ms then
+					verdict = "hop_dead"
+				elseif a_ms and not c_ms then
+					verdict = "chain_blocked"
+					port_audit_suspected = true
+				end
+				hop_matrix[#hop_matrix + 1] = {
+					id = sp.id,
+					remark = sp.remark,
+					alone_ms = a_ms,
+					chain_ms = c_ms,
+					verdict = verdict,
+					err = (not c_ms and c_err ~= "") and c_err:sub(1, 90) or nil,
+				}
+			end
+			luci.sys.call("rm -rf " .. util.shellquote(out_dir) .. " 2>/dev/null")
+		end
+
+		-- 2) End-to-end SOCKS probe (measures final chain HTTP RTT if Clash API wasn't used, and resolves real Landing Exit IP / Country / ASN)
 		local socks_u = util.shellquote("socks5h://127.0.0.1:" .. tostring(tmp_port))
-		local t_out = luci.sys.exec('/usr/bin/curl --connect-timeout 4 --max-time 7 -o /dev/null -I -sk -A "Mozilla/5.0" -w "%{http_code}:%{time_pretransfer}:%{time_starttransfer}" -x ' .. socks_u .. ' ' .. util.shellquote(probe_url) .. ' 2>/dev/null') or ""
-		local c_s, pre_s, st_s = t_out:match("^%s*(%d+):([%d%.]+):([%d%.]+)%s*$")
-		http_code = tonumber(c_s) or 0
-		local pre, st = tonumber(pre_s), tonumber(st_s)
-		if http_code >= 200 and http_code < 600 and pre and st and st >= pre then
-			rtt_ms = math.max(1, math.floor((st - pre) * 1000 + 0.5))
+		if not rtt_ms then
+			local t_out = luci.sys.exec('/usr/bin/curl --connect-timeout 4 --max-time 7 -o /dev/null -I -sk -A "Mozilla/5.0" -w "%{http_code}:%{time_pretransfer}:%{time_starttransfer}" -x ' .. socks_u .. ' ' .. util.shellquote(chain_probe_url) .. ' 2>/dev/null') or ""
+			local c_s, pre_s, st_s = t_out:match("^%s*(%d+):([%d%.]+):([%d%.]+)%s*$")
+			http_code = tonumber(c_s) or 0
+			local pre, st = tonumber(pre_s), tonumber(st_s)
+			if http_code >= 200 and http_code < 600 and pre and st and st >= pre then
+				rtt_ms = math.max(1, math.floor((st - pre) * 1000 + 0.5))
+			end
 		end
 
 		if rtt_ms then
@@ -1976,6 +2564,8 @@ local function test_chain_proxy()
 	api.remove(pid_file)
 	api.remove("/tmp/kwl_chaintest_" .. test_id .. ".db")
 
+	local can_offer_fallback = (hop_is_group and not hop_group_is_fallback and api.is_singbox_extended() and port_audit_suspected) and true or false
+
 	if not ready then
 		local base_msg = i18n.translate("Temporary core failed to start; check TLS / protocol / port fields.")
 		if core_err ~= "" then
@@ -1985,11 +2575,26 @@ local function test_chain_proxy()
 		return
 	end
 	if not rtt_ms then
+		local diag_msg = (http_code > 0) and ("HTTP " .. tostring(http_code)) or i18n.translate("Handshake timed out through this chain.")
+		if #hop_matrix == 1 then
+			local hm = hop_matrix[1]
+			if hm.verdict == "hop_dead" then
+				diag_msg = i18n.translate("Front transit hop itself is unreachable; switch or repair the front node first.")
+			elseif hm.verdict == "chain_blocked" then
+				diag_msg = string.format(i18n.translate("Front transit hop is online (%d ms), but failed to reach the landing server port (likely port-blocked by transit audit or landing firewall)."), hm.alone_ms or 0)
+			end
+		elseif #hop_matrix > 1 and port_audit_suspected then
+			diag_msg = i18n.translate("Tested front hops are online alone, but none could reach the landing port (check landing port/credentials or transit port audit).")
+		end
 		http_write_json({
 			ok = false,
 			chain = chain_desc,
 			http_code = http_code,
-			message = (http_code > 0) and ("HTTP " .. tostring(http_code)) or i18n.translate("Handshake timed out through this chain."),
+			message = diag_msg,
+			hop_matrix = (#hop_matrix > 0) and hop_matrix or nil,
+			hop_group_id = hop_is_group and hop_group_id or nil,
+			can_switch_fallback = can_offer_fallback,
+			self_target_fallback = self_target_fallback or nil,
 		})
 		return
 	end
@@ -2001,6 +2606,10 @@ local function test_chain_proxy()
 		ip = exit_ip,
 		country = country,
 		isp = isp,
+		hop_matrix = (#hop_matrix > 0) and hop_matrix or nil,
+		hop_group_id = hop_is_group and hop_group_id or nil,
+		can_switch_fallback = can_offer_fallback,
+		self_target_fallback = self_target_fallback or nil,
 	})
 end
 
@@ -2008,51 +2617,21 @@ end
 -- P2-10: One-Click Add Unexempted Virtual Overlay Subnet to Direct Bypass List
 -- =============================================================================
 
-local function rename_subscription_group_refs(old_rmk, new_rmk)
-	if not old_rmk or old_rmk == "" or not new_rmk or new_rmk == "" or old_rmk == new_rmk then
-		return
-	end
-	local function rename_encoded_groups(raw)
-		if not raw or raw == "" then return nil end
-		local gs = ""
-		local changed = false
-		for g in tostring(raw):gmatch("%S+") do
-			if api.UrlDecode(g):lower() == old_rmk:lower() then
-				gs = gs .. " " .. api.UrlEncode(new_rmk)
-				changed = true
-			else
-				gs = gs .. " " .. g
-			end
-		end
-		return changed and api.trim(gs) or nil
-	end
-	uci_foreach("nodes", function(e)
-		if e.group and e.group:lower() == old_rmk:lower() then
-			uci_set(e[".name"], "group", new_rmk)
-		end
-		if e.protocol == "_urltest" and e.node_group then
-			local gs = rename_encoded_groups(e.node_group)
-			if gs then uci_set(e[".name"], "node_group", gs) end
-		end
-	end)
-	local fo_ng = rename_encoded_groups(uci_get("@global[0]", "failover_node_group"))
-	if fo_ng then uci_set("@global[0]", "failover_node_group", fo_ng) end
-	uci_foreach("socks", function(sk)
-		local s_ng = rename_encoded_groups(sk.backup_node_group)
-		if s_ng then uci_set(sk[".name"], "backup_node_group", s_ng) end
-	end)
-end
+local rename_subscription_group_refs = sync_renamed_sub_group
 
 local function save_subscribe_quick()
 	local id = api.trim(http.formvalue("id") or "")
 	local remark = api.trim(http.formvalue("remark") or "")
 	local raw_url = api.trim(http.formvalue("url") or "")
+	local raw_homepage = http.formvalue("homepage_url")
+	local homepage_url = raw_homepage and api.trim(raw_homepage):gsub("[\r\n%z]+", "") or nil
 	local raw_ua_param = http.formvalue("user_agent")
 	local user_agent = raw_ua_param and api.trim(raw_ua_param) or nil
 	local week_mode = api.trim(http.formvalue("update_week_mode") or "")
 	local time_mode = api.trim(http.formvalue("update_time_mode") or "04:30")
 	local iv_mode = api.trim(http.formvalue("update_interval_mode") or "12")
 	local sub_auto_dns = (http.formvalue("sub_auto_dns") == "0") and "0" or "1"
+	local post_wf = api.trim(http.formvalue("post_update_workflow") or "global")
 	local discard_raw = http.formvalue("filter_discard_list") or ""
 	local keep_raw = http.formvalue("filter_keep_list") or ""
 
@@ -2079,6 +2658,10 @@ local function save_subscribe_quick()
 	end
 
 	if not raw_url:lower():find("^https?://") and not fs.access(raw_url) then
+		http_write_json({ ok = false, message = i18n.translate("Must be a valid HTTP(S) URL.") })
+		return
+	end
+	if homepage_url and homepage_url ~= "" and not homepage_url:lower():find("^https?://%S+$") then
 		http_write_json({ ok = false, message = i18n.translate("Must be a valid HTTP(S) URL.") })
 		return
 	end
@@ -2125,6 +2708,13 @@ local function save_subscribe_quick()
 
 	uci_set(sid, "remark", remark)
 	uci_set(sid, "url", raw_url)
+	if homepage_url ~= nil then
+		if homepage_url == "" then
+			pcall(function() uci:delete(c_config, sid, "homepage_url") end)
+		else
+			uci_set(sid, "homepage_url", homepage_url)
+		end
+	end
 	if user_agent ~= nil then
 		if user_agent == "" then
 			uci:delete(c_config, sid, "user_agent")
@@ -2132,7 +2722,17 @@ local function save_subscribe_quick()
 			uci_set(sid, "user_agent", user_agent)
 		end
 	end
+	local raw_amode = http.formvalue("access_mode")
+	if raw_amode ~= nil then
+		local am = api.trim(raw_amode)
+		if am == "direct" or am == "proxy" then
+			uci_set(sid, "access_mode", am)
+		else
+			pcall(function() uci:delete(c_config, sid, "access_mode") end)
+		end
+	end
 	uci_set(sid, "sub_auto_dns", sub_auto_dns)
+	if post_wf == "0" or post_wf == "1" or post_wf == "2" or post_wf == "global" then uci_set(sid, "post_update_workflow", post_wf) end
 	if week_mode == "" then
 		uci:delete(c_config, sid, "update_week_mode")
 	else
@@ -2165,6 +2765,25 @@ local function save_subscribe_quick()
 	else
 		-- Inherit global filter mode when per-subscription lists are empty
 		fmode = "5"
+	end
+	local raw_cf = http.formvalue("country_filter")
+	if raw_cf ~= nil then
+		local cf = api.trim(raw_cf):upper():gsub("%s+", "")
+		if cf ~= "" then uci_set(sid, "country_filter", cf) else uci:delete(c_config, sid, "country_filter") end
+	end
+	local raw_scp = http.formvalue("chain_proxy")
+	if raw_scp ~= nil then
+		local scp = api.trim(raw_scp)
+		if scp == "warp" then
+			uci_set(sid, "chain_proxy", "warp")
+			uci:delete(c_config, sid, "preproxy_node")
+			uci:delete(c_config, sid, "to_node")
+		elseif scp == "" then
+			local prev_cp = tostring(uci_get(sid, "chain_proxy") or "")
+			if prev_cp == "warp" or prev_cp == "" then
+				uci:delete(c_config, sid, "chain_proxy")
+			end
+		end
 	end
 	uci_set(sid, "filter_keyword_mode", fmode)
 	uci:delete(c_config, sid, "md5")
@@ -2238,6 +2857,7 @@ local function save_node_quick()
 	local old_rmk = tostring(sec.remarks or "")
 	local old_grp = tostring(sec.group or "")
 	local old_addr = tostring(sec.address or "")
+	local old_ov_addr = tostring(sec.override_address or "")
 	local old_port = tostring(sec.port or "")
 	local old_cp = tostring(sec.chain_proxy or "")
 	local old_pre = tostring(sec.preproxy_node or "")
@@ -2254,6 +2874,11 @@ local function save_node_quick()
 	if not is_virtual then
 		local addr = api.normalize_net_token(http.formvalue("address") or "", "nospace"):gsub("^%[", ""):gsub("%]$", "")
 		local port = api.normalize_net_token(http.formvalue("port") or "", "nospace")
+		local ov_addr = http.formvalue("override_address")
+		if ov_addr ~= nil then
+			ov_addr = api.normalize_net_token(ov_addr, "nospace"):gsub("^%[", ""):gsub("%]$", "")
+			if ov_addr ~= "" then uci_set(id, "override_address", ov_addr) else uci:delete(c_config, id, "override_address") end
+		end
 		if addr ~= "" then
 			uci_set(id, "address", addr)
 		end
@@ -2286,6 +2911,10 @@ local function save_node_quick()
 			uci_set(id, "chain_proxy", "2")
 			uci_set(id, "to_node", to_id)
 			uci:delete(c_config, id, "preproxy_node")
+		elseif cp == "warp" then
+			uci_set(id, "chain_proxy", "warp")
+			uci:delete(c_config, id, "preproxy_node")
+			uci:delete(c_config, id, "to_node")
 		elseif cp == "3" then
 			uci_set(id, "chain_proxy", "3")
 			uci:delete(c_config, id, "preproxy_node")
@@ -2300,6 +2929,7 @@ local function save_node_quick()
 	local new_sec = uci_get(id) or {}
 	local conn_changed = (not is_virtual) and (
 		tostring(new_sec.address or "") ~= old_addr
+		or tostring(new_sec.override_address or "") ~= old_ov_addr
 		or tostring(new_sec.port or "") ~= old_port
 		or tostring(new_sec.chain_proxy or "") ~= old_cp
 		or tostring(new_sec.preproxy_node or "") ~= old_pre
@@ -2324,6 +2954,7 @@ local function save_node_quick()
 		check_track("remarks", old_rmk, new_sec.remarks)
 		check_track("group", old_grp, new_sec.group)
 		check_track("address", old_addr, new_sec.address)
+		check_track("override_address", old_ov_addr, new_sec.override_address)
 		check_track("port", old_port, new_sec.port)
 		check_track("chain_proxy", old_cp, new_sec.chain_proxy)
 		check_track("preproxy_node", old_pre, new_sec.preproxy_node)
@@ -2568,11 +3199,64 @@ local function verify_node_region(test_opts)
 	})
 end
 
+local function toggle_node_fav()
+	local raw_ids = api.trim(http.formvalue("ids") or http.formvalue("id") or "")
+	local req_fav = http.formvalue("fav")
+	if raw_ids == "" then
+		http_write_json({ ok = false, message = i18n.translate("Invalid node ID.") })
+		return
+	end
+	local changed = {}
+	local touched = false
+	for nid in raw_ids:gmatch("[^,%s]+") do
+		if nid:match("^[%w_%-]+$") then
+			local nsec = uci_get(nid)
+			if nsec and nsec[".type"] == "nodes" and not tostring(nsec.protocol or ""):find("^_") then
+				local cur = (nsec.is_fav == "1")
+				local target
+				if req_fav == "1" then
+					target = true
+				elseif req_fav == "0" then
+					target = false
+				else
+					target = not cur
+				end
+				if target ~= cur then
+					if target then
+						uci_set(nid, "is_fav", "1")
+					else
+						uci_del(nid, "is_fav")
+					end
+					touched = true
+				end
+				changed[nid] = target and "1" or "0"
+			end
+		end
+	end
+	local uci_cnt = 0
+	if touched then
+		uci_cnt = persist_uci_without_procd_reload() or 0
+	end
+	local fav_count = 0
+	uci_foreach("nodes", function(nd)
+		if nd.is_fav == "1" and not tostring(nd.protocol or ""):find("^_") then
+			fav_count = fav_count + 1
+		end
+	end)
+	http_write_json({
+		ok = true,
+		changed = changed,
+		fav_count = fav_count,
+		uci_changes_count = uci_cnt,
+	})
+end
+
 M.gen_client_config = gen_client_config
 M.add_node = add_node
 M.set_node = set_node
 M.copy_node = copy_node
 M.clear_all_nodes = clear_all_nodes
+M._scan_selected_node_refs = scan_selected_node_refs
 M.delete_select_nodes = delete_select_nodes
 M.get_node = get_node
 M.reassign_group = reassign_group
@@ -2583,7 +3267,6 @@ M.subscribe_manual = subscribe_manual
 M.subscribe_manual_all = subscribe_manual_all
 M.fetch_certsha256 = fetch_certsha256
 M.fetch_cert_info = fetch_cert_info
-M.gen_wireguard_key = gen_wireguard_key
 M.gen_crypto_key = gen_crypto_key
 M.quick_toggle = quick_toggle
 M.quick_setup = quick_setup
@@ -2598,5 +3281,707 @@ M.delete_subscribe_quick = delete_subscribe_quick
 M.save_node_quick = save_node_quick
 M.reset_node_overrides = reset_node_overrides
 M.verify_node_region = verify_node_region
+
+local function preview_batch_group()
+	local id = api.trim(http.formvalue("id") or "")
+	local node_group = api.trim(http.formvalue("node_group") or "")
+	local rule = api.trim(http.formvalue("node_match_rule") or "")
+	local ex_info = (http.formvalue("urltest_exclude_info") ~= "0") and "1" or "0"
+	local ex_mult = (http.formvalue("urltest_exclude_mult") == "1") and "1" or "0"
+	local safe_only = (http.formvalue("urltest_safe_only") == "1") and "1" or "0"
+	local keep_top = tostring(tonumber(http.formvalue("urltest_keep_top") or "0") or 0)
+	local matched_ids = api.get_batch_nodes({
+		[".name"] = id,
+		node_add_mode = "batch",
+		node_group = node_group,
+		node_match_rule = rule,
+		urltest_exclude_info = ex_info,
+		urltest_exclude_mult = ex_mult,
+		urltest_safe_only = safe_only,
+		urltest_keep_top = keep_top,
+	})
+	local prio_rule = api.trim(http.formvalue("urltest_priority_filter") or "")
+	local samples = {}
+	local t1_cnt, t2_cnt = 0, 0
+	for i = 1, #matched_ids do
+		local sec = uci_get(matched_ids[i])
+		local rmk = (sec and sec.remarks) or matched_ids[i]
+		if i <= 10 then samples[#samples + 1] = rmk end
+		if prio_rule ~= "" and type(api.match_node_rule) == "function" then
+			if api.match_node_rule(rmk, prio_rule) then t1_cnt = t1_cnt + 1 else t2_cnt = t2_cnt + 1 end
+		end
+	end
+	http_write_json({
+		ok = true,
+		count = #matched_ids,
+		samples = samples,
+		tier1_count = t1_cnt,
+		tier2_count = t2_cnt,
+	})
+end
+
+local function clean_timeout_nodes()
+	local mode = api.trim(http.formvalue("mode") or "preview")
+	local group_filter = api.trim(http.formvalue("group") or "")
+	local client_ids_raw = api.trim(http.formvalue("client_timeout_ids") or "")
+	local client_timeout_set = {}
+	for cid in client_ids_raw:gmatch("[^,%s]+") do
+		if cid ~= "" then client_timeout_set[cid] = true end
+	end
+
+	local delays = api.read_delays_cache()
+	local detects = api.read_detect_cache and api.read_detect_cache() or {}
+
+	-- Gather all normal candidate timeout nodes first
+	local cand_set = {}
+	local protected_fav_cnt = 0
+	local protected_ref_cnt = 0
+
+	uci_foreach("nodes", function(nd)
+		local nid = nd[".name"]
+		local proto = tostring(nd.protocol or "")
+		if not nid or proto:sub(1, 1) == "_" then return end
+		if group_filter ~= "" then
+			local gn = (nd.group and nd.group ~= "") and nd.group or "default"
+			if gn:lower() ~= group_filter:lower() then return end
+		end
+		if api.is_failover_info_node(nd.remarks or "") then return end
+
+		local drec = delays[nid]
+		local trec = detects[nid]
+		local is_timed_out = false
+		if drec then
+			if drec.code == "ok" and tonumber(drec.ms) and tonumber(drec.ms) > 0 then
+				is_timed_out = false
+			elseif drec.code and drec.code ~= "ok" then
+				is_timed_out = true
+			end
+		elseif trec then
+			if tonumber(trec.ping) == -1 then
+				is_timed_out = true
+			end
+		elseif client_timeout_set[nid] then
+			is_timed_out = true
+		end
+
+		if is_timed_out then
+			if nd.is_fav == "1" then
+				protected_fav_cnt = protected_fav_cnt + 1
+			else
+				cand_set[nid] = true
+			end
+		end
+	end)
+
+	-- Exclude any node referenced by Global, Simple Shunt, Socks, URLTest, or Chain Proxy
+	local ref_items = scan_selected_node_refs(cand_set)
+	for _, r in ipairs(ref_items) do
+		if r.id and cand_set[r.id] then
+			cand_set[r.id] = nil
+			protected_ref_cnt = protected_ref_cnt + 1
+		end
+	end
+
+	local final_ids = {}
+	local sample_names = {}
+	uci_foreach("nodes", function(nd)
+		local nid = nd[".name"]
+		if cand_set[nid] then
+			final_ids[#final_ids + 1] = nid
+			if #sample_names < 6 then
+				sample_names[#sample_names + 1] = nd.remarks or nid
+			end
+		end
+	end)
+
+	if mode == "preview" then
+		http_write_json({
+			ok = true,
+			count = #final_ids,
+			protected_fav = protected_fav_cnt,
+			protected_ref = protected_ref_cnt,
+			samples = sample_names,
+		})
+		return
+	end
+
+	if #final_ids == 0 then
+		http_write_json({ ok = true, deleted = 0 })
+		return
+	end
+	local deleted_cnt = purge_nodes_and_cleanup_refs(cand_set)
+	local uci_cnt = persist_uci_without_procd_reload()
+	http_write_json({
+		ok = true,
+		deleted = deleted_cnt,
+		uci_changes_count = uci_cnt,
+	})
+end
+
+
+local function sub_retry_via_proxy()
+	local sid = api.trim(http.formvalue("section") or http.formvalue("id") or "")
+	local ssec = (sid ~= "") and uci_get(sid) or nil
+	if not ssec or ssec[".type"] ~= "subscribe_list" then
+		http_write_json({ ok = false, message = i18n.translate("Subscription not found.") })
+		return
+	end
+	uci_set(sid, "access_mode", "proxy")
+	persist_uci_without_procd_reload()
+	luci.sys.call(string.format("(lua /usr/share/kwall/subscribe.lua start %s manual) </dev/null >/dev/null 2>&1 &", util.shellquote(sid)))
+	http_write_json({ ok = true, section = sid, access_mode = "proxy" })
+end
+
+M.toggle_node_fav = toggle_node_fav
+M.clean_timeout_nodes = clean_timeout_nodes
+M.preview_batch_group = preview_batch_group
+local function dangling_refs_action()
+	local act = api.trim(http.formvalue("act") or "scan")
+	if act == "repair" then
+		local target = api.trim(http.formvalue("target") or "")
+		local res = api.repair_dangling_node_references(target)
+		if res and res.ok and (tonumber(res.repaired) or 0) > 0 and uci_get("@global[0]", "enabled") == "1" then
+			trigger_background_service_reload()
+		end
+		local fresh = api.scan_dangling_node_references()
+		http_write_json({ ok = true, repaired = (res and res.repaired) or 0, scan = fresh })
+		return
+	end
+	http_write_json({ ok = true, scan = api.scan_dangling_node_references() })
+end
+
+local function probe_warp_endpoints()
+	local mode = api.trim(http.formvalue("protocol") or "warp")
+	local list = api.probe_warp_clean_endpoints(mode)
+	http_write_json({ ok = true, protocol = mode, endpoints = list or {} })
+end
+
+local function sub_retry_once_direct()
+	local sid = api.trim(http.formvalue("section") or http.formvalue("id") or "")
+	local ssec = (sid ~= "") and uci_get(sid) or nil
+	if not ssec or ssec[".type"] ~= "subscribe_list" then
+		http_write_json({ ok = false, message = i18n.translate("Subscription not found.") })
+		return
+	end
+	start_manual_subscribe("start " .. util.shellquote(sid) .. " manual once_direct")
+	http_write_json({ ok = true, section = sid, once_direct = true })
+end
+
+local function batch_assign_urltest_group()
+	local gid = api.trim(http.formvalue("group_id") or "")
+	local act = api.trim(http.formvalue("act") or "add")
+	local raw_ids = http.formvalue("ids") or ""
+	local gsec = (gid ~= "" and gid:match("^[%w_%-]+$")) and uci_get(gid) or nil
+	if not gsec or tostring(gsec.protocol or "") ~= "_urltest" then
+		http_write_json({ ok = false, message = i18n.translate("Target URLTest / Fallback policy group not found.") })
+		return
+	end
+	if tostring(gsec.node_add_mode or "") == "batch" then
+		http_write_json({
+			ok = false,
+			message = i18n.translate("This policy group uses automatic keyword matching mode; switch its Add Mode to Manual in group config to manage fixed members."),
+		})
+		return
+	end
+
+	local cur = gsec.urltest_node
+	local cur_list = {}
+	if type(cur) == "table" then
+		for _, x in ipairs(cur) do
+			local tx = api.trim(tostring(x or ""))
+			if tx ~= "" then cur_list[#cur_list + 1] = tx end
+		end
+	elseif type(cur) == "string" and cur ~= "" then
+		for tx in cur:gmatch("%S+") do cur_list[#cur_list + 1] = tx end
+	end
+
+	local cur_set = {}
+	for _, x in ipairs(cur_list) do cur_set[x] = true end
+
+	local req_ids = {}
+	local req_set = {}
+	for id in raw_ids:gmatch("[^,%s]+") do
+		if id ~= gid and id:match("^[%w_%-]+$") and not req_set[id] then
+			local nsec = uci_get(id)
+			if nsec and not tostring(nsec.protocol or ""):find("^_") then
+				req_set[id] = true
+				req_ids[#req_ids + 1] = id
+			end
+		end
+	end
+	if #req_ids == 0 then
+		http_write_json({ ok = false, message = i18n.translate("No eligible standard proxy nodes selected.") })
+		return
+	end
+
+	local changed_cnt = 0
+	local skipped_cycle = {}
+	local next_list = {}
+
+	if act == "remove" then
+		for _, x in ipairs(cur_list) do
+			if req_set[x] then
+				changed_cnt = changed_cnt + 1
+			else
+				next_list[#next_list + 1] = x
+			end
+		end
+	else
+		for _, x in ipairs(cur_list) do next_list[#next_list + 1] = x end
+		for _, id in ipairs(req_ids) do
+			if not cur_set[id] then
+				local trial = {}
+				for _, x in ipairs(next_list) do trial[#trial + 1] = x end
+				trial[#trial + 1] = id
+				local has_cyc = api.has_node_cycle and api.has_node_cycle(gid, { node_add_mode = "manual", urltest_node = trial })
+				local nsec = uci_get(id) or {}
+				local uses_self_pre = (tostring(nsec.chain_proxy or "") == "1" and api.trim(tostring(nsec.preproxy_node or "")) == gid)
+				if has_cyc or uses_self_pre then
+					skipped_cycle[#skipped_cycle + 1] = nsec.remarks or id
+				else
+					cur_set[id] = true
+					next_list[#next_list + 1] = id
+					changed_cnt = changed_cnt + 1
+				end
+			end
+		end
+	end
+
+	if #next_list > 0 then
+		uci_set(gid, "urltest_node", next_list)
+	else
+		uci_del(gid, "urltest_node")
+	end
+	local rem_changes = persist_uci_without_procd_reload()
+	http_write_json({
+		ok = true,
+		group_id = gid,
+		group_remark = gsec.remarks or gid,
+		act = act,
+		changed_count = changed_cnt,
+		total_members = #next_list,
+		skipped_cycle = (#skipped_cycle > 0) and skipped_cycle or nil,
+		uci_changes_count = rem_changes,
+		urltest_node = next_list,
+	})
+end
+
+local function lan_socks_share_info()
+	local lan_ip = api.get_router_lan_ipv4()
+	local socks_main_on = (uci_get("@global[0]", "socks_enabled") == "1")
+	local has_sb = (api.finded_com("sing-box") ~= nil and api.finded_com("sing-box") ~= false)
+	local node_map = build_node_remark_map()
+	local items = {}
+	uci_foreach("socks", function(sk)
+		local sid = sk[".name"]
+		local port = tonumber(sk.port) or 0
+		if port > 0 then
+			local http_port = tonumber(sk.http_port or 0) or 0
+			local bind_local = (sk.bind_local == "1")
+			local cfg_nid = sk.node or "default"
+			local nsec = (cfg_nid ~= "default" and cfg_nid ~= "") and uci_get(cfg_nid) or nil
+			local ntype = nsec and tostring(nsec.type or ""):lower() or ""
+			local is_mixed = (ntype == "sing-box" or ((ntype == "socks" or ntype == "") and has_sb)) and ((sk.mixed or "1") ~= "0")
+			local has_auth = (sk.enable_auth == "1" and api.trim(tostring(sk.username or "")) ~= "" and tostring(sk.password or "") ~= "")
+			items[#items + 1] = {
+				id = sid,
+				enabled = (socks_main_on and sk.enabled == "1"),
+				port = port,
+				http_port = http_port,
+				is_mixed = is_mixed,
+				bind_local = bind_local,
+				has_auth = has_auth,
+				username = has_auth and api.trim(tostring(sk.username)) or "",
+				password = has_auth and tostring(sk.password) or "",
+				node_label = (cfg_nid == "default") and i18n.translate("Follow Current Main Node") or (node_map[cfg_nid] or cfg_nid),
+			}
+		end
+	end)
+	http_write_json({
+		ok = true,
+		lan_ip = lan_ip,
+		socks_enabled = socks_main_on,
+		instances = items,
+	})
+end
+
+local function is_ssrf_local_or_private_host(raw_url)
+	local host = extract_url_host(raw_url)
+	if host == "" or host == "localhost" or host:match("%.lan$") or host:match("%.local$") then
+		return true
+	end
+	if host == "::1" or host == "::" or host:lower():find("^fe80:") or host:lower():find("^fc00:") or host:lower():find("^fd") then
+		return true
+	end
+	local a, b = host:match("^(%d+)%.(%d+)%.%d+%.%d+$")
+	a, b = tonumber(a), tonumber(b)
+	if a and b then
+		if a == 0 or a == 10 or a == 127 then return true end
+		if a == 169 and b == 254 then return true end
+		if a == 172 and b >= 16 and b <= 31 then return true end
+		if a == 192 and b == 168 then return true end
+		if a == 198 and (b == 18 or b == 19) then return true end
+	end
+	return false
+end
+
+local PROTO_PRETTY_MAP = {
+	vless = "VLESS", vmess = "VMess", trojan = "Trojan",
+	ss = "Shadowsocks", ssr = "SSR",
+	hysteria2 = "Hysteria2", hy2 = "Hysteria2", hysteria = "Hysteria",
+	tuic = "TUIC", anytls = "AnyTLS", wireguard = "WireGuard",
+	warp = "WARP", masque = "MASQUE", socks = "SOCKS5", socks5 = "SOCKS5",
+	http = "HTTP", https = "HTTPS", snell = "Snell", naive = "NaiveProxy",
+	mieru = "Mieru", shadowtls = "ShadowTLS",
+}
+
+local function preview_subscribe_url()
+	local raw_url = api.trim(http.formvalue("url") or "")
+	local access_mode = api.trim(http.formvalue("access_mode") or "")
+	local ua = api.trim(http.formvalue("user_agent") or "")
+	if ua == "" then
+		ua = uci_get("@global_subscribe[0]", "user_agent") or "v2rayN/9.99"
+	end
+	if raw_url == "" then
+		http_write_json({ ok = false, message = i18n.translate("Subscribe URL cannot be empty.") })
+		return
+	end
+
+	local csc_env = setmetatable({}, { __index = _G })
+	local fn_csc = loadfile("/usr/share/kwall/clash_subconverter.lua")
+	if fn_csc then
+		setfenv(fn_csc, csc_env)
+		pcall(fn_csc)
+	end
+
+	local unwrapped_name = ""
+	if csc_env.unwrap_import_url then
+		local uw = csc_env.unwrap_import_url(raw_url)
+		if uw and uw.url and uw.url ~= "" then
+			raw_url = uw.url
+			unwrapped_name = uw.name or ""
+		end
+	end
+	if csc_env.normalize_malformed_sub_url then
+		raw_url = csc_env.normalize_malformed_sub_url(raw_url)
+	end
+	if not raw_url:lower():find("^https?://") or raw_url:find("[\r\n%z%s]") then
+		http_write_json({ ok = false, message = i18n.translate("Must be a valid HTTP(S) URL.") })
+		return
+	end
+	if is_ssrf_local_or_private_host(raw_url) then
+		http_write_json({ ok = false, message = i18n.translate("Local or private LAN addresses are not permitted for subscription preview.") })
+		return
+	end
+
+	local socks_server = api.get_cache_var("GLOBAL_SOCKS_server")
+	local proxy_avail = (socks_server and socks_server ~= "") and true or false
+	local tmp_base = "/tmp/kwl_subprev_" .. api.gen_random_char(8)
+	local tmp_body = tmp_base .. ".body"
+	local tmp_hdr = tmp_base .. ".hdr"
+
+	local HTTP2_RETRY_CODES = { [16] = true, [35] = true, [52] = true, [56] = true, [92] = true }
+	local function run_bounded_fetch(mode_try, force_h1)
+		local args = {
+			"-skL",
+			"--connect-timeout 3",
+			"--max-time 5",
+			"--max-filesize 2097152",
+			"-D " .. util.shellquote(tmp_hdr),
+			"-A " .. util.shellquote(ua),
+			"-w '%{http_code}'",
+		}
+		if force_h1 then args[#args + 1] = "--http1.1" end
+		local rc, out
+		if mode_try == "proxy" then
+			rc, out = api.curl_proxy(raw_url, tmp_body, args)
+		elseif mode_try == "direct" then
+			rc, out = api.curl_direct(raw_url, tmp_body, args)
+		else
+			rc, out = api.curl_logic(raw_url, tmp_body, args)
+		end
+		local hc = tonumber(tostring(out or ""):match("(%d%d%d)%s*$")) or 0
+		if rc ~= 0 and hc == 0 and (not force_h1) and HTTP2_RETRY_CODES[tonumber(rc) or -1] then
+			return run_bounded_fetch(mode_try, true)
+		end
+		return tonumber(rc) or 1, hc
+	end
+
+	local eff_mode = (access_mode == "direct" or access_mode == "proxy") and access_mode or "auto"
+	local rc, hc = 1, 0
+	local body_raw, hdr_raw = "", ""
+	local ok_exec, exec_err = pcall(function()
+		rc, hc = run_bounded_fetch(eff_mode, false)
+		body_raw = fs.access(tmp_body) and (fs.readfile(tmp_body) or "") or ""
+		hdr_raw = fs.access(tmp_hdr) and (fs.readfile(tmp_hdr) or "") or ""
+	end)
+	api.remove(tmp_body)
+	api.remove(tmp_hdr)
+
+	if not ok_exec then
+		http_write_json({ ok = false, message = tostring(exec_err or "Preview error") })
+		return
+	end
+
+	if rc ~= 0 or hc ~= 200 or api.trim(body_raw) == "" then
+		local diag = csc_env.classify_sub_download_failure
+			and csc_env.classify_sub_download_failure(rc, hc, body_raw:sub(1, 512), eff_mode == "proxy" and "proxy" or "direct")
+			or { title = "HTTP " .. tostring(hc) .. " (curl " .. tostring(rc) .. ")" }
+		http_write_json({
+			ok = false,
+			http_code = hc,
+			curl_rc = rc,
+			error_code = diag.code or "",
+			message = diag.title or i18n.translate("Subscription fetch failed."),
+			advice = diag.tip or "",
+			suggest_proxy = (eff_mode ~= "proxy" and proxy_avail) and true or false,
+		})
+		return
+	end
+
+	local text = body_raw
+	if csc_env.unwrap_subscription_payload then
+		text = csc_env.unwrap_subscription_payload(text)
+	end
+	local format_label = "Base64 / URI"
+	local converted_links = ""
+	local skipped = {}
+
+	local det_lbl = csc_env.detect_structured_sub_format and csc_env.detect_structured_sub_format(text) or nil
+	if det_lbl then
+		format_label = det_lbl
+	elseif text:find("proxies:%s*[\r\n]") or text:find("^proxies:") or text:find("proxy%-providers:") then
+		format_label = "Clash YAML"
+	end
+
+	if format_label ~= "Base64 / URI" and csc_env.parseClashNode then
+		local c_out, _, c_skip = csc_env.parseClashNode(text, "preview", false, function() return nil, "preview_deferred" end)
+		if c_out and c_out ~= "" then converted_links = c_out end
+		skipped = c_skip or {}
+	else
+		local cand = api.trim(text)
+		if not cand:find("://") then
+			local ok_b, dec = pcall(api.base64Decode, cand)
+			if ok_b and dec and dec:find("://") then
+				cand = dec
+				format_label = "Base64 URI"
+			end
+		end
+		local ulines = {}
+		for ln in cand:gmatch("[^\r\n]+") do
+			local cl = api.trim(ln)
+			if cl:match("^[%w%+%-]+://.+") then ulines[#ulines + 1] = cl end
+		end
+		converted_links = table.concat(ulines, "\n")
+	end
+
+	local total_nodes = 0
+	local proto_counts, proto_order = {}, {}
+	local samples = {}
+	for ln in tostring(converted_links):gmatch("[^\r\n]+") do
+		local cl = api.trim(ln)
+		if cl ~= "" then
+			local raw_p = (cl:match("^([%w%+%-]+)://") or "other"):lower()
+			local p_mode = api.trim(http.formvalue("filter_protocol_mode") or "0")
+			local p_list = http.formvalue("filter_protocol_list") or ""
+			local r_pfx = http.formvalue("remark_prefix") or ""
+			if not api.passes_sub_protocol_filter or api.passes_sub_protocol_filter(raw_p, p_mode, p_list) then
+				total_nodes = total_nodes + 1
+				local plbl = PROTO_PRETTY_MAP[raw_p] or raw_p:upper()
+				if not proto_counts[plbl] then
+					proto_counts[plbl] = 0
+					proto_order[#proto_order + 1] = plbl
+				end
+				proto_counts[plbl] = proto_counts[plbl] + 1
+				if #samples < 5 then
+					local nm = api.UrlDecode(cl:match("#(.*)$") or "")
+					if nm == "" and raw_p == "vmess" then
+						local ok_v, vj = pcall(jsonParse, api.base64Decode(cl:sub(9)) or "")
+						if ok_v and type(vj) == "table" and vj.ps then nm = tostring(vj.ps) end
+					end
+					local base_nm = (nm ~= "") and nm or (plbl .. "-" .. tostring(total_nodes))
+					if r_pfx ~= "" and api.apply_sub_remark_prefix then
+						base_nm = api.apply_sub_remark_prefix(base_nm, r_pfx)
+					end
+					samples[#samples + 1] = base_nm
+				end
+			else
+				skipped[#skipped + 1] = raw_p
+			end
+		end
+	end
+
+	if total_nodes == 0 then
+		local pmsg = csc_env.extract_sub_provider_error_msg and csc_env.extract_sub_provider_error_msg(body_raw:sub(1, 512)) or nil
+		http_write_json({
+			ok = false,
+			error_code = pmsg and "PROVIDER_MSG" or "EMPTY_NODES",
+			message = pmsg and (i18n.translate("Provider returned message:") .. " " .. pmsg) or i18n.translate("Fetched HTTP 200, but 0 recognizable proxy nodes were found."),
+			suggest_proxy = (eff_mode ~= "proxy" and proxy_avail) and true or false,
+		})
+		return
+	end
+
+	local protos_list = {}
+	for _, pk in ipairs(proto_order) do
+		protos_list[#protos_list + 1] = pk .. " ×" .. tostring(proto_counts[pk])
+	end
+
+	local quota_summary = ""
+	if csc_env.parse_clash_sub_info and hdr_raw ~= "" then
+		local qi = csc_env.parse_clash_sub_info(hdr_raw)
+		if type(qi) == "table" then
+			local parts = {}
+			if qi.used_traffic and qi.total_traffic then
+				parts[#parts + 1] = tostring(qi.used_traffic) .. " / " .. tostring(qi.total_traffic)
+			end
+			if qi.expired_date and qi.expired_date ~= "" then
+				parts[#parts + 1] = tostring(qi.expired_date)
+			end
+			quota_summary = table.concat(parts, " · ")
+		end
+	end
+	if unwrapped_name == "" and csc_env.parse_hiddify_sub_metadata then
+		local hmeta = csc_env.parse_hiddify_sub_metadata(hdr_raw, body_raw:sub(1, 1024), api.base64Decode)
+		if type(hmeta) == "table" and hmeta.title and hmeta.title ~= "" then
+			unwrapped_name = hmeta.title
+		end
+	end
+
+	http_write_json({
+		ok = true,
+		normalized_url = raw_url,
+		suggested_name = unwrapped_name,
+		format = format_label,
+		count = total_nodes,
+		skipped_count = #skipped,
+		protocols = protos_list,
+		samples = samples,
+		quota_summary = quota_summary,
+		used_mode = eff_mode,
+	})
+end
+
+local function validate_singbox_json()
+	local kind = api.trim(http.formvalue("kind") or "outbound")
+	local raw = api.trim(http.formvalue("content") or "")
+	if raw == "" then
+		http_write_json({ ok = false, message = i18n.translate("Paste a JSON object first.") })
+		return
+	end
+
+	local probe_cfg = nil
+	local endpoint_txt = nil
+	if kind == "override" then
+		local parsed = jsonParse(raw)
+		if type(parsed) ~= "table" or (#parsed > 0) or raw:sub(1, 1) ~= "{" then
+			http_write_json({ ok = false, message = i18n.translate("Custom Override JSON must be a valid JSON object ({ ... }).") })
+			return
+		end
+		local skeleton = {
+			log = { level = "error" },
+			dns = {
+				servers = { { tag = "direct", type = "udp", server = "223.5.5.5" } },
+				rules = {},
+				final = "direct",
+			},
+			inbounds = {},
+			outbounds = {
+				{ type = "direct", tag = "direct" },
+			},
+			route = {
+				rules = {},
+				final = "direct",
+			},
+		}
+		local ov_mode = api.trim(http.formvalue("override_mode") or "override")
+		local ok_sb, sb_util = pcall(require, "luci.kwall.util_sing-box")
+		if ok_sb and sb_util and sb_util.apply_singbox_override_for_probe then
+			probe_cfg = sb_util.apply_singbox_override_for_probe(skeleton, raw, ov_mode)
+		else
+			probe_cfg = skeleton
+		end
+	else
+		local ob, eps, err = api.parse_custom_outbound_json(raw, "kwl-probe-out", "", "")
+		if not ob then
+			local msg = i18n.translate("Invalid JSON syntax in Custom Sing-Box Outbound JSON.")
+			if err == "missing_type" then
+				msg = i18n.translate("Custom outbound JSON must include a valid outbound \"type\" field.")
+			elseif err == "invalid_server_port" then
+				msg = i18n.translate("Invalid \"server_port\": must be an integer between 1 and 65535 (not a string).")
+			elseif err == "missing_server" or err == "missing_server_port" then
+				msg = i18n.translate("Standard proxy outbound requires non-empty \"server\" and integer \"server_port\".")
+			elseif tostring(err):find("^reserved_tag:") then
+				msg = i18n.translate("Outbound \"tag\" conflicts with a reserved system tag; use {{tag}} or another name.")
+			elseif tostring(err):find("^invalid_object_field:") then
+				msg = i18n.translate("Outbound sub-field (tls / transport / multiplex / uot) must be a JSON object.")
+			end
+			http_write_json({ ok = false, message = msg })
+			return
+		end
+		if eps and eps[1] and eps[1].server then
+			endpoint_txt = tostring(eps[1].server) .. ":" .. tostring(eps[1].port or 443)
+		end
+		local ob_list = { { type = "direct", tag = "direct" } }
+		local ep_list = nil
+		if tostring(ob.type) == "wireguard" then
+			ep_list = { ob }
+		else
+			table.insert(ob_list, 1, ob)
+		end
+		probe_cfg = {
+			log = { level = "error" },
+			inbounds = {},
+			outbounds = ob_list,
+			endpoints = ep_list,
+			route = { final = "direct" },
+		}
+	end
+
+	local sb_bin = api.finded_com("sing-box")
+	if not sb_bin or sb_bin == "" then
+		http_write_json({
+			ok = true,
+			core_checked = false,
+			endpoint = endpoint_txt,
+			message = i18n.translate("JSON schema check passed (Sing-Box binary not installed on host)."),
+		})
+		return
+	end
+
+	local tmp_cfg = "/tmp/kwl_sbchk_" .. api.gen_random_char(8) .. ".json"
+	fs.writefile(tmp_cfg, api.json_stringify(probe_cfg, 1))
+	local out = luci.sys.exec(util.shellquote(sb_bin) .. " check -c " .. util.shellquote(tmp_cfg) .. " 2>&1; printf '\\n__RC=%d' $?") or ""
+	api.remove(tmp_cfg)
+
+	local rc = tonumber(out:match("__RC=(%d+)%s*$")) or 1
+	local clean_msg = api.trim(out:gsub("__RC=%d+%s*$", ""):gsub("[\r\n]+", " "))
+	-- Strip internal temporary path from user-facing error output
+	clean_msg = clean_msg:gsub("/tmp/kwl_sbchk_[%w]+%.json:?", "")
+	if rc == 0 then
+		http_write_json({
+			ok = true,
+			core_checked = true,
+			endpoint = endpoint_txt,
+			message = i18n.translate("Sing-Box core check passed (0 syntax/schema errors)."),
+		})
+	else
+		http_write_json({
+			ok = false,
+			core_checked = true,
+			message = (clean_msg ~= "" and clean_msg or i18n.translate("Sing-Box rejected this JSON configuration.")),
+		})
+	end
+end
+
+M.sub_retry_via_proxy = sub_retry_via_proxy
+M.sub_retry_once_direct = sub_retry_once_direct
+M.batch_assign_urltest_group = batch_assign_urltest_group
+M.lan_socks_share_info = lan_socks_share_info
+M.dangling_refs_action = dangling_refs_action
+M.probe_warp_endpoints = probe_warp_endpoints
+M.switch_group_to_fallback = switch_group_to_fallback
+M.preview_subscribe_url = preview_subscribe_url
+M.validate_singbox_json = validate_singbox_json
 
 return M

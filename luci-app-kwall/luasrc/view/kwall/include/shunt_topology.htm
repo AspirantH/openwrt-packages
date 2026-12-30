@@ -154,6 +154,10 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 	opacity: 0.76;
 	padding: 0 4px;
 }
+.pw-tp-proxy-head.has-clients {
+	grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.06fr) minmax(0, 1.03fr) minmax(0, 0.96fr);
+	column-gap: clamp(18px, 3vw, 44px);
+}
 .pw-tp-proxy-grid {
 	position: relative;
 	z-index: 2;
@@ -161,6 +165,10 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 	grid-template-columns: minmax(0, 1.08fr) minmax(0, 1.05fr) minmax(0, 0.95fr);
 	column-gap: clamp(28px, 4.5vw, 68px);
 	align-items: stretch;
+}
+.pw-tp-proxy-grid.has-clients {
+	grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.06fr) minmax(0, 1.03fr) minmax(0, 0.96fr);
+	column-gap: clamp(18px, 3vw, 44px);
 }
 .pw-tp-col {
 	display: flex;
@@ -287,6 +295,7 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 				<span class="pw-tp-leg-item"><span style="width:14px;border-top:1.6px dashed var(--tp-line);display:inline-block;"></span><%:Match Path%></span>
 				<span class="pw-tp-leg-item"><span style="width:8px;height:8px;border-radius:50%;background:var(--tp-green);display:inline-block;"></span><%:Active Exit%></span>
 			</div>
+			<button type="button" id="pw_tp_pause_btn" class="btn cbi-button cbi-button-neutral" style="margin:0 !important;padding:2px 10px;font-size:12px;" onclick="window.pwTopoTogglePause && window.pwTopoTogglePause()">⏸ <%:Freeze%></button>
 			<button type="button" class="btn cbi-button cbi-button-neutral" style="margin:0 !important;padding:2px 10px;font-size:12px;" onclick="window.pwTopoRefresh && window.pwTopoRefresh(true)">↻ <%:Refresh%></button>
 		</div>
 	</div>
@@ -311,14 +320,16 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 			<span>🔀 <%:Rule Shunt & Physical Exit Convergence%></span>
 			<span style="font-size:11.5px;font-weight:500;opacity:0.72;"><%:Hover or click any rule, channel, or exit node to trace its path; click Selector to hot-switch%></span>
 		</div>
-		<div class="pw-tp-proxy-head">
+		<div class="pw-tp-proxy-head" id="pw_tp_proxy_head">
+			<div id="pw_tp_head_clients" style="display:none;">• <%:Active LAN Devices%></div>
 			<div>• <%:Routing Rules%></div>
 			<div>• <%:Shunt Channel / Strategy%></div>
 			<div>• <%:Physical Exit Nodes%></div>
 		</div>
 		<div class="pw-tp-stage" id="pw_tp_proxy_stage">
 			<svg class="pw-tp-svg-layer" id="pw_tp_proxy_svg"></svg>
-			<div class="pw-tp-proxy-grid">
+			<div class="pw-tp-proxy-grid" id="pw_tp_proxy_grid">
+				<div class="pw-tp-col" id="pw_tp_col_clients" style="display:none;"></div>
 				<div class="pw-tp-col" id="pw_tp_col_rules"></div>
 				<div class="pw-tp-col" id="pw_tp_col_groups"></div>
 				<div class="pw-tp-col" id="pw_tp_col_leaves"></div>
@@ -337,6 +348,7 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 	var lockedFocus = null;
 	var hoverFocus = null;
 	var pickerPop = null;
+	var topoPaused = false;
 
 	function esc(s) {
 		return String(s == null ? "" : s).replace(/[&<>"']/g, function(c) {
@@ -386,6 +398,18 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 		if (sRect.width < 100) return;
 		svg.setAttribute("viewBox", "0 0 " + sRect.width + " " + sRect.height);
 		var paths = [];
+		(topoData && topoData.clients || []).forEach(function(cl) {
+			var cEl = stage.querySelector('[data-tp-client="' + cl.id + '"]');
+			if (!cEl) return;
+			var bc = cEl.getBoundingClientRect();
+			(cl.lane_ids || []).forEach(function(lid) {
+				var rEl = stage.querySelector('[data-tp-rule="' + lid + '"]');
+				if (!rEl) return;
+				var br = rEl.getBoundingClientRect();
+				paths.push('<path class="pw-tp-edge" data-client="' + esc(cl.id) + '" data-lane="' + esc(lid) + '" d="'
+					+ bezierPath(bc.right - sRect.left, bc.top + bc.height / 2 - sRect.top, br.left - sRect.left, br.top + br.height / 2 - sRect.top) + '"></path>');
+			});
+		});
 		(topoData && topoData.proxy_lanes || []).forEach(function(ln) {
 			var rEl = stage.querySelector('[data-tp-rule="' + ln.id + '"]');
 			var gEl = stage.querySelector('[data-tp-grp="' + ln.id + '"]');
@@ -418,25 +442,50 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 			allEdges.forEach(function(el) { el.classList.remove("is-hot", "is-hot-green", "is-dim"); });
 			return;
 		}
+		var hotClients = {};
 		var hotLanes = {};
 		var hotLeaves = {};
-		(topoData && topoData.proxy_lanes || []).forEach(function(ln) {
-			if ((act.type === "lane" && ln.id === act.id) || (act.type === "leaf" && ln.leaf_id === act.id)) {
-				hotLanes[ln.id] = true;
-				hotLeaves[ln.leaf_id] = true;
-			}
-		});
+		if (act.type === "client") {
+			hotClients[act.id] = true;
+			(topoData && topoData.clients || []).forEach(function(cl) {
+				if (cl.id === act.id) {
+					(cl.lane_ids || []).forEach(function(lid) { hotLanes[lid] = true; });
+				}
+			});
+			(topoData && topoData.proxy_lanes || []).forEach(function(ln) {
+				if (hotLanes[ln.id]) hotLeaves[ln.leaf_id] = true;
+			});
+		} else {
+			(topoData && topoData.proxy_lanes || []).forEach(function(ln) {
+				if ((act.type === "lane" && ln.id === act.id) || (act.type === "leaf" && ln.leaf_id === act.id)) {
+					hotLanes[ln.id] = true;
+					hotLeaves[ln.leaf_id] = true;
+				}
+			});
+			(topoData && topoData.clients || []).forEach(function(cl) {
+				for (var i = 0; i < (cl.lane_ids || []).length; i++) {
+					if (hotLanes[cl.lane_ids[i]]) { hotClients[cl.id] = true; break; }
+				}
+			});
+		}
 		allCards.forEach(function(el) {
+			var cid = el.getAttribute("data-tp-client");
 			var lid = el.getAttribute("data-tp-rule") || el.getAttribute("data-tp-grp");
 			var leafId = el.getAttribute("data-tp-leaf");
-			var isMatch = (lid && hotLanes[lid]) || (leafId && hotLeaves[leafId]);
+			var isMatch = (cid && hotClients[cid]) || (lid && hotLanes[lid]) || (leafId && hotLeaves[leafId]);
 			el.classList.toggle("is-hot", !!isMatch);
 			el.classList.toggle("is-dim", !isMatch);
 		});
 		allEdges.forEach(function(el) {
+			var eCid = el.getAttribute("data-client");
 			var lid = el.getAttribute("data-lane");
-			var isMatch = !!(lid && hotLanes[lid]);
-			el.classList.toggle("is-hot", isMatch && act.type === "lane");
+			var isMatch = false;
+			if (eCid) {
+				isMatch = !!(hotClients[eCid] && lid && hotLanes[lid]);
+			} else {
+				isMatch = !!(lid && hotLanes[lid]);
+			}
+			el.classList.toggle("is-hot", isMatch && act.type !== "leaf");
 			el.classList.toggle("is-hot-green", isMatch && act.type === "leaf");
 			el.classList.toggle("is-dim", !isMatch);
 		});
@@ -539,6 +588,28 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 		if (xBtn) xBtn.onclick = closePicker;
 	}
 
+	function fmtTopoBytes(b) {
+		b = Number(b) || 0;
+		if (b <= 0) return "";
+		var u = ["B", "KB", "MB", "GB", "TB"], i = 0;
+		while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+		return (i === 0 ? b : b.toFixed(b >= 100 ? 0 : 1)) + " " + u[i];
+	}
+
+	window.pwTopoJumpConns = function(kw, ev) {
+		if (ev) { ev.stopPropagation(); ev.preventDefault(); }
+		var url = '<%=api.url("log")%>?type=conns' + (kw ? ('&q=' + encodeURIComponent(kw)) : '');
+		window.location.href = url;
+	};
+
+	function buildTopoHeatBadge(cnt, bytes, filterKw) {
+		cnt = Number(cnt) || 0;
+		if (cnt <= 0) return "";
+		var bStr = fmtTopoBytes(bytes);
+		var txt = "🔥 " + cnt + (bStr ? (" · " + bStr) : "");
+		return '<button type="button" class="pw-bare-btn pw-tp-chip tone-amber" style="cursor:pointer;flex-shrink:0;" data-kw="' + esc(filterKw || "") + '" onclick="window.pwTopoJumpConns(this.getAttribute(\'data-kw\'), event)" title="<%:Click to inspect matching live connections%>">' + esc(txt) + '</button>';
+	}
+
 	function renderTopology(res) {
 		topoData = res;
 		var dot = document.getElementById("pw_tp_dot");
@@ -552,7 +623,8 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 			var modeTxt = res.running
 				? (res.is_shunt ? "<%:Running · Simple Shunt%>" : "<%:Running · Global Node%>")
 				: "<%:Standby · Saved Preview%>";
-			sum.textContent = modeTxt + " · " + pLanes.length + " <%:channels%> → " + leaves.length + " <%:exit nodes%>";
+			var actTail = (Number(res.total_active_conns) > 0) ? (" · 🔥 " + res.total_active_conns + " <%:active conns%>") : "";
+			sum.textContent = modeTxt + " · " + pLanes.length + " <%:channels%> → " + leaves.length + " <%:exit nodes%>" + actTail;
 		}
 
 		// 1) Direct & Block Panel
@@ -562,9 +634,10 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 		var hasDir = false, hasBlk = false;
 		dLeft.innerHTML = dLanes.map(function(dl) {
 			if (dl.target === "block") hasBlk = true; else hasDir = true;
+			var heat = buildTopoHeatBadge(dl.active_conns, dl.active_bytes, dl.filter_kw || dl.title);
 			return '<div class="pw-tp-node" data-tp-dsrc="' + esc(dl.id) + '" data-tp-dtgt="' + esc(dl.target) + '" style="cursor:default;">'
-				+ '<div style="min-width:0;"><div class="pw-tp-title">' + esc(dl.title) + '</div><div class="pw-tp-mono">' + esc(dl.expr) + '</div></div>'
-				+ '</div>';
+				+ '<div style="min-width:0;flex:1;"><div class="pw-tp-title">' + esc(dl.title) + '</div><div class="pw-tp-mono">' + esc(dl.expr) + '</div></div>'
+				+ heat + '</div>';
 		}).join("");
 		var drHtml = "";
 		if (hasDir) {
@@ -579,16 +652,38 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 		}
 		dRight.innerHTML = drHtml;
 
-		// 2) 3-Column Proxy Canvas
+		// 2) Adaptive 4-Column (with Top-6 LAN Clients) / 3-Column Proxy Canvas
+		var clients = Array.isArray(res.clients) ? res.clients : [];
+		var hasClients = clients.length > 0;
+		var pHead = document.getElementById("pw_tp_proxy_head");
+		var pGrid = document.getElementById("pw_tp_proxy_grid");
+		var hClients = document.getElementById("pw_tp_head_clients");
+		var cClients = document.getElementById("pw_tp_col_clients");
+		if (pHead) pHead.classList.toggle("has-clients", hasClients);
+		if (pGrid) pGrid.classList.toggle("has-clients", hasClients);
+		if (hClients) hClients.style.display = hasClients ? "" : "none";
+		if (cClients) {
+			cClients.style.display = hasClients ? "" : "none";
+			cClients.innerHTML = hasClients ? clients.map(function(cl) {
+				var heat = buildTopoHeatBadge(cl.active_conns, cl.active_bytes, cl.filter_kw || "");
+				var ico = cl.is_others ? "🖧 " : "💻 ";
+				return '<div class="pw-tp-node" data-tp-client="' + esc(cl.id) + '">'
+					+ '<div style="min-width:0;flex:1;"><div class="pw-tp-title" title="' + esc(cl.title) + '">' + ico + esc(cl.title) + '</div>'
+					+ '<div class="pw-tp-mono">' + esc(cl.sub || "") + '</div></div>'
+					+ heat + '</div>';
+			}).join("") : "";
+		}
 		var cRules = document.getElementById("pw_tp_col_rules");
 		var cGroups = document.getElementById("pw_tp_col_groups");
 		var cLeaves = document.getElementById("pw_tp_col_leaves");
 		var mList = document.getElementById("pw_tp_mobile_list");
 
 		cRules.innerHTML = pLanes.map(function(ln) {
+			var heat = buildTopoHeatBadge(ln.active_conns, ln.active_bytes, ln.filter_kw || ln.rule_title);
 			return '<div class="pw-tp-node" data-tp-rule="' + esc(ln.id) + '">'
-				+ '<div style="min-width:0;width:100%;"><div class="pw-tp-title">' + esc(ln.rule_title) + '</div>'
-				+ '<div class="pw-tp-mono" title="' + esc(ln.rule_expr) + '">' + esc(ln.rule_expr) + '</div></div></div>';
+				+ '<div style="min-width:0;flex:1;"><div class="pw-tp-title">' + esc(ln.rule_title) + '</div>'
+				+ '<div class="pw-tp-mono" title="' + esc(ln.rule_expr) + '">' + esc(ln.rule_expr) + '</div></div>'
+				+ heat + '</div>';
 		}).join("");
 
 		cGroups.innerHTML = "";
@@ -622,13 +717,14 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 			if (lf.score > 0) metaBits.push("★ " + lf.score);
 			var grpTag = lf.group ? ('<div class="pw-tp-mono" style="font-size:10px;opacity:0.7;">[' + esc(lf.group) + ']</div>') : '';
 			var leafCls = (lf.kind === "direct") ? "is-direct-target" : ((lf.kind === "block") ? "is-block-target" : "is-leaf");
+			var leafHeat = buildTopoHeatBadge(lf.active_conns, lf.active_bytes, lf.filter_kw || lf.remark);
 			return '<div class="pw-tp-node ' + leafCls + '" data-tp-leaf="' + esc(lf.id) + '">'
 				+ '<div style="display:flex;align-items:center;gap:9px;min-width:0;flex:1;">'
 				+ '<span style="width:8px;height:8px;border-radius:50%;background:var(--tp-green);flex-shrink:0;"></span>'
 				+ '<div style="min-width:0;flex:1;">' + grpTag
 				+ '<div class="pw-tp-title" title="' + esc(lf.remark) + '">' + esc(lf.remark) + '</div>'
 				+ '<div class="pw-tp-mono">' + esc(metaBits.join(" · ") || "<%:Current selection%>") + '</div></div></div>'
-				+ '<span class="pw-tp-chip tone-green">' + (lf.lane_count || 1) + ' <%:ch%></span></div>';
+				+ '<span style="display:inline-flex;align-items:center;gap:5px;flex-shrink:0;">' + leafHeat + '<span class="pw-tp-chip tone-green">' + (lf.lane_count || 1) + ' <%:ch%></span></span></div>';
 		}).join("");
 
 		// Mobile stacked cards (<860px)
@@ -636,10 +732,11 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 			mList.innerHTML = pLanes.map(function(ln) {
 				var lf = leafMap[ln.leaf_id] || {};
 				var lfName = (lf.group ? ("[" + lf.group + "] ") : "") + (lf.remark || ln.leaf_id);
+				var mHeat = buildTopoHeatBadge(ln.active_conns, ln.active_bytes, ln.filter_kw || ln.rule_title);
 				return '<div class="pw-tp-node" style="flex-direction:column;align-items:stretch;cursor:default;">'
 					+ '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">'
 					+ '<span class="pw-tp-title">' + esc(ln.rule_title) + '</span>'
-					+ '<span class="pw-tp-chip tone-' + esc(ln.badge_tone || "blue") + '">' + esc(ln.badge) + '</span></div>'
+					+ '<span style="display:inline-flex;align-items:center;gap:5px;">' + mHeat + '<span class="pw-tp-chip tone-' + esc(ln.badge_tone || "blue") + '">' + esc(ln.badge) + '</span></span></div>'
 					+ '<div class="pw-tp-mono">' + esc(ln.rule_expr) + '</div>'
 					+ '<div style="margin-top:4px;padding-top:5px;border-top:1px dashed var(--tp-border);font-size:12px;font-weight:600;color:var(--tp-green);">➔ '
 					+ esc(lfName) + (lf.rtt > 0 ? (" · " + lf.rtt + " ms") : "") + '</div></div>';
@@ -648,9 +745,10 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 
 		// Attach hover & click highlight listeners
 		document.querySelectorAll("#pw_tp_proxy_stage .pw-tp-node").forEach(function(el) {
+			var cid = el.getAttribute("data-tp-client");
 			var lid = el.getAttribute("data-tp-rule") || el.getAttribute("data-tp-grp");
 			var leafId = el.getAttribute("data-tp-leaf");
-			var fObj = lid ? { type: "lane", id: lid } : (leafId ? { type: "leaf", id: leafId } : null);
+			var fObj = cid ? { type: "client", id: cid } : (lid ? { type: "lane", id: lid } : (leafId ? { type: "leaf", id: leafId } : null));
 			if (!fObj) return;
 			el.onmouseenter = function() { hoverFocus = fObj; applyHighlight(); };
 			el.onmouseleave = function() { hoverFocus = null; applyHighlight(); };
@@ -670,11 +768,34 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 		});
 	}
 
+	var topoBusy = false;
+	window.pwTopoTogglePause = function() {
+		topoPaused = !topoPaused;
+		var pBtn = document.getElementById("pw_tp_pause_btn");
+		var dot = document.getElementById("pw_tp_dot");
+		if (pBtn) {
+			pBtn.textContent = topoPaused ? "▶ <%:Resume%>" : "⏸ <%:Freeze%>";
+			pBtn.className = topoPaused ? "btn cbi-button cbi-button-apply" : "btn cbi-button cbi-button-neutral";
+		}
+		if (dot && topoPaused) {
+			dot.style.background = "var(--tp-amber)";
+		}
+		if (!topoPaused) {
+			window.pwTopoRefresh(true);
+		}
+	};
+
 	window.pwTopoRefresh = function(force) {
-		if (!force && !isTopoVisible()) return;
+		if (!force && (topoPaused || topoBusy || !isTopoVisible())) return;
+		topoBusy = true;
 		XHR.get(TOPO_URL, null, function(x, res) {
+			topoBusy = false;
 			if (x && x.status === 200 && res && res.ok) {
 				renderTopology(res);
+				if (topoPaused) {
+					var dot = document.getElementById("pw_tp_dot");
+					if (dot) dot.style.background = "var(--tp-amber)";
+				}
 			}
 		});
 	};
@@ -697,9 +818,12 @@ html[data-pw-dark="1"] .pw-tp-wrap {
 
 	document.addEventListener("DOMContentLoaded", function() {
 		setTimeout(function() { if (isTopoVisible()) window.pwTopoRefresh(true); }, 60);
-		setInterval(function() {
+		var _pwTopoTimer = setInterval(function() {
 			if (isTopoVisible()) window.pwTopoRefresh(false);
 		}, 5000);
+		window.addEventListener("pagehide", function() {
+			if (_pwTopoTimer) { clearInterval(_pwTopoTimer); _pwTopoTimer = null; }
+		});
 		document.addEventListener("visibilitychange", function() {
 			if (!document.hidden && isTopoVisible()) window.pwTopoRefresh(true);
 		});

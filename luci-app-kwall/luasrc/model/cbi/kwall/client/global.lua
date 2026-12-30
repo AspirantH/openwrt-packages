@@ -77,13 +77,10 @@ local doh_validate = function(self, value, t)
 		if not url or not url:match("^https://[^/]+") then
 			flag = 1
 		end
-		val[1] = nil
-		for i = 1, #val do
+		for i = 2, #val do
 			local v = val[i]
-			if v then
-				if not datatypes.ipmask4(v) and not datatypes.ipmask6(v) then
-					flag = 1
-				end
+			if not v or v == "" or not datatypes.ipaddr(v) then
+				flag = 1
 			end
 		end
 		if flag == 0 then
@@ -121,17 +118,24 @@ end
 local l4_dns_validate = function(self, value, t)
 	local v = api.normalize_net_token(value or "", "nospace")
 	if v == "" then return "" end
+	local norm = nil
 	local h, p = v:match("^%[([^%]]+)%]:(%d+)$")
 	if not h then h, p = v:match("^([^:]+)#(%d+)$") end
 	if not h and select(2, v:gsub(":", "")) == 1 then h, p = v:match("^([^:]+):(%d+)$") end
 	if h and p then
 		if datatypes.ipaddr(h) and datatypes.port(p) then
-			return datatypes.ip6addr(h) and ("[" .. h .. "]:" .. p) or (h .. ":" .. p)
+			norm = datatypes.ip6addr(h) and ("[" .. h .. "]:" .. p) or (h .. ":" .. p)
 		end
 	elseif datatypes.ipaddr(v) then
-		return v
+		norm = v
 	end
-	return nil, translate("Not valid IP or IP:Port format, please re-enter!")
+	if not norm then
+		return nil, translate("Not valid IP or IP:Port format, please re-enter!")
+	end
+	if api.is_self_dns_port53_loop and api.is_self_dns_port53_loop(norm) then
+		return nil, translate("DNS upstream cannot point to router port 53 (127.0.0.1 / ::1 / LAN IP), which causes an infinite dnsmasq <-> Sing-Box forwarding loop. Use an external DNS IP or a non-53 custom local port.")
+	end
+	return norm
 end
 
 local OVERSEAS_REMOTE_DNS = {
@@ -531,7 +535,6 @@ if has_singbox and #nodes_table > 0 and #normal_list == 0 and #iface_list == 0 t
 	tips.cfgvalue = function(t, n)
 		return string.format('<a class="pw-text-warn" style="font-weight: 600;" href="#_pw_quickstart_box" onclick="window.pwOpenQuickSetup &amp;&amp; window.pwOpenQuickSetup(); return false;">%s</a>', translate("No proxy nodes yet - click Quick Import above to paste a subscription URL or node link."))
 	end
-	tips:depends({ node = "", ['!reverse'] = true })
 end
 
 -- Hidden dependency trackers (must precede dependent options)
@@ -830,8 +833,11 @@ o.write = function(self, section, value)
 end
 o.remove = function() end
 
+o = s:option(DummyValue, "_underlay_bar", "")
+o.template = m:template_path("/global/underlay_bar")
+
 ---- Group 2: Forwarding Ports (Localhost / Client scope & port exemptions live in Advanced Settings -> Forwarding Settings)
-local COMMON_TCP_PORTS = "22,25,53,80,143,443,465,587,853,873,993,995,5222,8080,8443,9418"
+local COMMON_TCP_PORTS = "22,25,53,80,143,443,853,873,5222,8080,8443,9418"
 
 local function get_fwd_sec_id()
 	local sid = nil
@@ -974,6 +980,38 @@ o.write = function(self, section, value)
 		self.map.changed = true
 	end
 	m:set(fsec, "udp_redir_ports", value)
+end
+o.remove = function() end
+
+o = s:option(Flag, "_basic_disable_proxy_quic", translate("Disable Proxy QUIC (UDP 443)"),
+	translate("Block UDP 443 on proxied traffic so YouTube, Chrome, and overseas sites fall back to TCP/TLS seamlessly, avoiding evening ISP UDP QoS throttling while keeping domestic direct HTTP/3 untouched."))
+o.default = "1"
+o.forcewrite = true
+o.rmempty = false
+o.cfgvalue = function(self)
+	local fsec = get_fwd_sec_id()
+	local v = fsec and m:get(fsec, "udp_proxy_drop_ports") or nil
+	if v == nil then return "1" end
+	return (v ~= "disable" and v ~= "" and v ~= "0") and "1" or "0"
+end
+o.write = function(self, section, value)
+	local fsec = ensure_fwd_sec_id()
+	local cur = m:get(fsec, "udp_proxy_drop_ports")
+	local on = (tostring(value or "0") == "1")
+	local next_val
+	if on then
+		if cur and cur ~= "disable" and cur ~= "" and cur ~= "0" then
+			next_val = cur
+		else
+			next_val = "443"
+		end
+	else
+		next_val = "disable"
+	end
+	if cur ~= next_val then
+		self.map.changed = true
+		m:set(fsec, "udp_proxy_drop_ports", next_val)
+	end
 end
 o.remove = function() end
 

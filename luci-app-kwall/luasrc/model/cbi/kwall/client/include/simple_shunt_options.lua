@@ -5,6 +5,7 @@ if not data.node or not data.node[".name"] then
 end
 
 local api = m.api
+local appname = api.appname
 local util = require "luci.util"
 local ok_xml, luci_xml = pcall(require, "luci.xml")
 local pcdata = (ok_xml and luci_xml and luci_xml.pcdata) or util.pcdata
@@ -167,6 +168,40 @@ if not is_returnhome then
 	o:value("0", translate("Disable (Route all via core)"))
 	o.default = "auto"
 	o.rmempty = false
+	o:depends("simple_takeover", "1")
+	o.remove = function() end
+end
+
+if not is_returnhome then
+	o = add_option(Flag, "_spl_disable_proxy_quic", translate("Disable Proxy QUIC (UDP 443)"),
+		translate("Block UDP 443 on proxied channels so YouTube, Chrome, and overseas sites fall back to TCP/TLS seamlessly, avoiding evening ISP UDP QoS throttling while keeping domestic direct HTTP/3 untouched."))
+	o.default = "1"
+	o.forcewrite = true
+	o.rmempty = false
+	local function resolve_fwd_sec()
+		local fid = "@global_forwarding[0]"
+		m:foreach("global_forwarding", function(s0)
+			if s0[".name"] then fid = s0[".name"]; return false end
+		end)
+		return fid
+	end
+	o.cfgvalue = function(self)
+		local fid = resolve_fwd_sec()
+		local v = m:get(fid, "udp_proxy_drop_ports")
+		if v == nil then return "1" end
+		return (v ~= "disable" and v ~= "" and v ~= "0") and "1" or "0"
+	end
+	o.write = function(self, section, value)
+		local fid = resolve_fwd_sec()
+		local cur = m:get(fid, "udp_proxy_drop_ports")
+		local on = (tostring(value or "0") == "1")
+		local next_val = on and ((cur and cur ~= "disable" and cur ~= "" and cur ~= "0") and cur or "443") or "disable"
+		if cur ~= next_val then
+			self.map.changed = true
+			m:set(fid, "udp_proxy_drop_ports", next_val)
+		end
+	end
+	o.remove = function() end
 end
 
 if has_singbox then
@@ -221,11 +256,12 @@ o = add_option(Flag, "fakedns", '<a style="color:#FF8C00">FakeDNS</a>' .. " " ..
 if not is_returnhome then
 	o = add_option(Flag, "default_fakedns", translate("Default Outbound FakeDNS"),
 		translate("Enable FakeDNS for unmatched traffic routed through a proxy default outbound."))
+	o:depends("fakedns", "1")
+	o.remove = function() end
 end
 
 local spl_adv_fields = {
-	"health_check_interval", "failback_tolerance",
-	"domainStrategy", "domainMatcher"
+	"health_check_interval", "failback_tolerance"
 }
 local spl_adv_js = '["' .. table.concat(spl_adv_fields, '","') .. '"]'
 
@@ -234,10 +270,8 @@ o.rawhtml = true
 o.cfgvalue = function(self, section)
 	local cur_hc = api.trim(tostring(m:get(current_node_id, "health_check_interval") or ""))
 	local cur_ft = api.trim(tostring(m:get(current_node_id, "failback_tolerance") or ""))
-	local cur_ds = api.trim(tostring(m:get(current_node_id, "domainStrategy") or ""))
 	local has_custom = (cur_hc ~= "" and cur_hc ~= simple_util.DEFAULT_HEALTH_INTERVAL)
 		or (cur_ft ~= "" and cur_ft ~= tostring(simple_util.DEFAULT_FAILBACK_TOLERANCE))
-		or (cur_ds ~= "" and cur_ds ~= "IPIfNonMatch")
 	return string.format([[
 		<button type="button" class="btn cbi-button cbi-button-neutral pw-collapse-btn" id="pw_btn_spl_engine_adv"
 			onclick='window.pwToggleCollapsible("pw_btn_spl_engine_adv", %s)'
@@ -287,7 +321,7 @@ if not is_returnhome then
 	end
 end
 
-for _, k1 in ipairs({ "normal_list", "urltest_list", "balancing_list", "socks_list", "iface_list" }) do
+for _, k1 in ipairs({ "normal_list", "urltest_list", "socks_list", "iface_list" }) do
 	for _, v in ipairs(node_list[k1] or {}) do
 		local grp = (v.group and v.group ~= "") and v.group or translate("default")
 		def_node:value(v.id, v.remark)
@@ -326,7 +360,7 @@ s2.anonymous = true
 s2.addremove = true
 s2.extedit = api.url("simple_shunt_rules", "%s") .. "?" .. from_query
 
-local desc_html = translate("Rules are matched from top to bottom (drag ⠿ to reorder). Click a rule name or Quick Edit to configure rule sets, LAN devices, domains, and IPs in place.")
+local desc_html = translate("Rules are matched from top to bottom (drag ⠿ to reorder). Click a rule name, Quick Edit, or Quick Add to configure rule sets, LAN devices, domains, and IPs in place.")
 if rule_count == 0 then
 	local preset_url = string.format("%s?%s", api.url("init_simple_shunt_presets"), from_query)
 	local load_lbl = is_returnhome and translate("Load Return-to-China Presets") or translate("Load Common Rule Presets")
@@ -415,10 +449,23 @@ s2.create = function(self, section)
 		default_rmk = base_title .. " " .. tostring(idx)
 	end
 
+	local catchall_idx = nil
+	m:foreach("simple_shunt_rule", function(r)
+		local sname = r[".name"]
+		if sname == "spl_proxy" or sname == "spl_rh_cn" then
+			local ri = tonumber(r[".index"])
+			if ri and (not catchall_idx or ri < catchall_idx) then
+				catchall_idx = ri
+			end
+		end
+	end)
 	TypedSection.create(self, uid)
 	m:set(uid, "enabled", "1")
 	m:set(uid, "remarks", default_rmk)
 	m:set(uid, "node", "_default")
+	if catchall_idx then
+		pcall(function() m.uci:reorder(m.config, uid, catchall_idx) end)
+	end
 	m.uci:save(m.config)
 	luci.http.redirect(self.extedit:format(uid))
 end
@@ -439,6 +486,12 @@ o.cfgvalue = function(self, section)
 	local summary = pcdata(simple_util.summarize_rule(r))
 	local edit_href = s2.extedit:format(section)
 	local badges = ""
+	if tostring(r.warp_exit or "0") == "1" then
+		badges = badges .. string.format(
+			' <button type="button" class="pw-bare-btn pw-pill pw-pill-green" style="font-size:11px;padding:1px 6px;cursor:pointer;" data-rid="%s" onclick="window.pwToggleShuntRowWarp&&window.pwToggleShuntRowWarp(this.getAttribute(\'data-rid\'),this,event)" title="%s">☁ WARP</button>',
+			pcdata(section),
+			pcdata(translate("Wrapped with Cloudflare WARP Clean Exit. Click to toggle off.")))
+	end
 	if #(simple_util.to_array(r.sources)) > 0 then
 		badges = badges .. string.format(
 			' <span class="pw-pill pw-pill-purple" style="font-size:11px;padding:1px 6px;">%s</span>',
@@ -521,7 +574,7 @@ end
 o = s2:option(Flag, "fakedns", '<span style="color:#FF8C00">FakeDNS</span>')
 o.rmempty = true
 
-for _, k1 in ipairs({ "normal_list", "urltest_list", "balancing_list", "socks_list", "iface_list" }) do
+for _, k1 in ipairs({ "normal_list", "urltest_list", "socks_list", "iface_list" }) do
 	for _, v in ipairs(node_list[k1] or {}) do
 		r_node:value(v.id, v.remark)
 		r_node.group[#r_node.group + 1] = (v.group and v.group ~= "") and v.group or translate("default")
@@ -531,6 +584,56 @@ for _, k1 in ipairs({ "normal_list", "urltest_list", "balancing_list", "socks_li
 		end
 	end
 end
+
+local rule_shadow_meta = {}
+m.uci:foreach(appname, s2.sectiontype, function(sec)
+	local sid = sec[".name"]
+	if not sid then return end
+	local function norm_tokens(val, lower_it)
+		local out = {}
+		for _, item in ipairs(simple_util.to_array(val)) do
+			for tok in tostring(item):gmatch("[^,%s]+") do
+				local t = api.trim(tok)
+				if t ~= "" and t:sub(1, 1) ~= "#" then
+					out[#out + 1] = lower_it and t:lower() or t
+				end
+			end
+		end
+		table.sort(out)
+		return out
+	end
+	local rs = norm_tokens(sec.rule_sets, true)
+	local rsu = norm_tokens(sec.rule_set_urls, true)
+	for _, u in ipairs(rsu) do rs[#rs + 1] = "url:" .. u end
+	table.sort(rs)
+	local doms = norm_tokens(sec.domains, true)
+	local cidrs = norm_tokens(sec.ip_cidrs, true)
+	local srcs = norm_tokens(sec.sources, true)
+	local inb = norm_tokens(sec.inbound, true)
+	local proto = norm_tokens(sec.protocol, true)
+	local net = norm_tokens(sec.network, true)
+	if #net == 2 and net[1] == "tcp" and net[2] == "udp" then net = {} end
+	local ports = norm_tokens(sec.port, true)
+	rule_shadow_meta[sid] = {
+		remarks = sec.remarks or sid,
+		invert = (tostring(sec.invert or "0") == "1"),
+		warp_exit = (tostring(sec.warp_exit or "0") == "1"),
+		proxy_tag = api.trim(sec.proxy_tag or ""),
+		sources = srcs,
+		inbound = inb,
+		protocol = proto,
+		network = net,
+		ports = ports,
+		targets = (function()
+			local t = {}
+			for _, x in ipairs(rs) do t[#t + 1] = "rs:" .. x end
+			for _, x in ipairs(doms) do t[#t + 1] = "dom:" .. x end
+			for _, x in ipairs(cidrs) do t[#t + 1] = "ip:" .. x end
+			return t
+		end)(),
+		rule_sets = rs,
+	}
+end)
 
 m:appendTemplate("/cbi/sortable", { sectiontype = s2.sectiontype })
 m:appendTemplate("/include/simple_shunt_options", {
@@ -543,5 +646,8 @@ m:appendTemplate("/include/simple_shunt_options", {
 	extedit_base = api.url("simple_shunt_rules"),
 	from_query = from_query,
 	is_active_shunt = is_global_running,
+	block_browser_doh = (m:get("@global[0]", "block_browser_doh") == "1"),
+	is_returnhome = is_returnhome,
 	drawer_node_opts = drawer_node_opts,
+	rule_shadow_meta = rule_shadow_meta,
 })

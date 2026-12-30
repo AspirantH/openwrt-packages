@@ -22,9 +22,6 @@ end
 m:appendTemplate("/cbi/nodes_dynamiclist_com")
 m:appendTemplate("/cbi/nodes_listvalue_com")
 
-function m.on_before_save(self)
-end
-
 m.description = (m.description or "") .. "\n" .. [[
 	<style>
 		div[id^="cbid.kwall."] .cbi-value-field {
@@ -78,6 +75,12 @@ o = s:option(Flag, "enabled", translate("Enable"))
 o.default = "1"
 o.rmempty = false
 
+if api.is_singbox_extended() and (api.get_singbox_tags() or ""):find("with_wireguard", 1, true) then
+	o = s:option(Flag, "warp_exit", translate("Wrap with Cloudflare WARP Clean Exit"),
+		translate("Tunnel this channel's traffic through a zero-config free Cloudflare WARP exit inside your selected proxy node to prevent Google CN-redirect ('送中'), Captchas, and ChatGPT datacenter IP blocks."))
+	o.default = "0"
+end
+
 local remarks = s:option(Value, "remarks", translate("Remarks"))
 remarks.default = arg[1]
 remarks.rmempty = false
@@ -124,6 +127,113 @@ custom_rs.validate = function(self, value, t)
 	return value
 end
 
+local rs_hub_opt = s:option(DummyValue, "_custom_rs_quick_hub", " ")
+rs_hub_opt.rawhtml = true
+rs_hub_opt.cfgvalue = function()
+	return string.format([=[
+		<div id="pw_rshub_box" style="display:flex;flex-direction:column;gap:7px;padding:9px 11px;border-radius:8px;border:1px solid var(--pw-sub-border,rgba(127,127,127,0.24));background:var(--pw-sub-surface,rgba(127,127,127,0.045));max-width:720px;">
+			<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 10px;">
+				<span style="font-size:12px;font-weight:700;">📦 %s</span>
+				<input type="search" id="pw_rshub_search" class="cbi-input-text" style="width:210px !important;max-width:100%%;height:28px !important;min-height:28px !important;margin:0 !important;padding:0 8px !important;font-size:12px;" placeholder="🔍 %s" oninput="window.pwFilterRsQuickHub(this.value)" />
+			</div>
+			<div id="pw_rshub_pills" style="display:flex;flex-wrap:wrap;gap:5px;"></div>
+		</div>
+		<script type="text/javascript">//<![CDATA[
+		(function() {
+			var CATALOG = [
+				{ id: "geosite/openai", desc: "OpenAI / ChatGPT" },
+				{ id: "geosite/anthropic", desc: "Claude / Anthropic" },
+				{ id: "geosite/google-gemini", desc: "Google Gemini" },
+				{ id: "geosite/perplexity", desc: "Perplexity AI" },
+				{ id: "geosite/netflix", desc: "Netflix" },
+				{ id: "geosite/youtube", desc: "YouTube" },
+				{ id: "geosite/disney", desc: "Disney+" },
+				{ id: "geosite/tiktok", desc: "TikTok" },
+				{ id: "geosite/spotify", desc: "Spotify" },
+				{ id: "geosite/bahamut", desc: "Bahamut" },
+				{ id: "geosite/telegram", desc: "Telegram" },
+				{ id: "geosite/twitter", desc: "X / Twitter" },
+				{ id: "geosite/github", desc: "GitHub" },
+				{ id: "geosite/docker", desc: "Docker Hub" },
+				{ id: "geosite/steam", desc: "Steam" },
+				{ id: "geosite/epicgames", desc: "Epic Games" },
+				{ id: "geosite/bilibili", desc: "Bilibili" },
+				{ id: "geosite/apple", desc: "Apple" },
+				{ id: "geosite/microsoft", desc: "Microsoft" },
+				{ id: "geosite/cloudflare", desc: "Cloudflare" },
+				{ id: "geosite/category-ads-all", desc: "Ads Block" },
+				{ id: "geoip/telegram", desc: "Telegram IP" },
+				{ id: "geoip/netflix", desc: "Netflix IP" },
+				{ id: "geoip/google", desc: "Google IP" },
+				{ id: "geoip/cloudflare", desc: "Cloudflare IP" },
+				{ id: "geoip/cn", desc: "Mainland CN IP" },
+				{ id: "geoip/private", desc: "LAN Private IP" }
+			];
+			function readExistingRuleSetUrls() {
+				var set = {};
+				var root = document.querySelector('[id^="cbi-kwall-"][id$="-rule_set_urls"]');
+				if (!root) return set;
+				root.querySelectorAll('input[type="hidden"], input[type="text"], li[data-value]').forEach(function(el) {
+					var v = (el.getAttribute("data-value") || el.value || "").trim().toLowerCase();
+					if (v) set[v] = true;
+				});
+				return set;
+			}
+			window.pwAddRsQuickHubItem = function(ident) {
+				var root = document.querySelector('[id^="cbi-kwall-"][id$="-rule_set_urls"]');
+				if (!root || !ident) return;
+				var exist = readExistingRuleSetUrls();
+				if (exist[ident.toLowerCase()]) {
+					if (window.pwToast) window.pwToast("✓ " + ident, "ok");
+					return;
+				}
+				var txtInp = root.querySelector('input[type="text"]');
+				var addBtn = root.querySelector('.cbi-button-add, button.add, input.cbi-input-add');
+				if (txtInp && addBtn) {
+					txtInp.value = ident;
+					txtInp.dispatchEvent(new Event("input", { bubbles: true }));
+					txtInp.dispatchEvent(new Event("change", { bubbles: true }));
+					addBtn.click();
+					setTimeout(function() { window.pwFilterRsQuickHub(document.getElementById("pw_rshub_search")?.value || ""); }, 40);
+					if (window.pwToast) window.pwToast("+ " + ident, "ok");
+					return;
+				}
+				var hiddenProto = root.querySelector('input[name^="cbid.kwall."]');
+				if (hiddenProto) {
+					var clone = document.createElement("input");
+					clone.type = "text";
+					clone.className = "cbi-input-text";
+					clone.name = hiddenProto.name;
+					clone.value = ident;
+					clone.style.marginTop = "4px";
+					hiddenProto.parentNode.insertBefore(clone, hiddenProto);
+					window.pwFilterRsQuickHub(document.getElementById("pw_rshub_search")?.value || "");
+				}
+			};
+			window.pwFilterRsQuickHub = function(q) {
+				var wrap = document.getElementById("pw_rshub_pills");
+				if (!wrap) return;
+				var kw = String(q || "").trim().toLowerCase();
+				var exist = readExistingRuleSetUrls();
+				var html = "";
+				CATALOG.forEach(function(it) {
+					if (kw && it.id.toLowerCase().indexOf(kw) === -1 && it.desc.toLowerCase().indexOf(kw) === -1) return;
+					var on = !!exist[it.id.toLowerCase()];
+					var cls = on ? "pw-pill-green" : (it.id.indexOf("geoip/") === 0 ? "pw-pill-blue" : "pw-pill-slate");
+					html += '<button type="button" class="pw-bare-btn pw-pill ' + cls + '" style="font-size:11.5px;cursor:pointer;" title="' + it.desc + '" onclick="window.pwAddRsQuickHubItem(\'' + it.id + '\')">'
+						+ (on ? "✓ " : "+ ") + it.id + ' <span style="opacity:0.7;">(' + it.desc + ')</span></button>';
+				});
+				wrap.innerHTML = html || '<span style="font-size:11.5px;opacity:0.7;">-</span>';
+			};
+			document.addEventListener("DOMContentLoaded", function() { window.pwFilterRsQuickHub(""); });
+			setTimeout(function() { window.pwFilterRsQuickHub(""); }, 80);
+		})();
+		//]]></script>
+	]=],
+	translate("Quick-Pick Standard geosite / geoip Identifiers"),
+	translate("Filter e.g. openai, steam, telegram..."))
+end
+
 -- 3. Custom Domains (bulk multi-line textarea backed by clean UCI list)
 local dom_opt = s:option(TextValue, "domains", translate("Custom Domains"))
 dom_opt.rows = 6
@@ -143,7 +253,8 @@ end
 local function clean_domain_lines(val)
 	local out, seen = {}, {}
 	for _, raw in ipairs(clean_lines(val)) do
-		local line = (raw:sub(1, 1) == "#") and raw or api.sanitize_domain_entry(raw)
+		local norm = (api.canonicalize_quick_rule_line and select(1, api.canonicalize_quick_rule_line(raw, "domain"))) or raw
+		local line = (norm:sub(1, 1) == "#") and norm or api.sanitize_domain_entry(norm)
 		if line ~= "" then
 			if line:sub(1, 1) == "#" then
 				out[#out + 1] = line
@@ -263,6 +374,14 @@ if not is_rh_rule then
 		translate("Match subscription nodes whose remarks contain any keyword (use '|' to separate multiple keywords, e.g. IEPL|专线|家宽). Automatically updates when subscriptions refresh."))
 	r_kw.placeholder = "IEPL|专线|新加坡"
 	r_kw:depends("node", "_auto_keyword")
+	api.preserve_when_hidden(r_kw, "node", "_auto_keyword")
+	r_kw.validate = function(self, value, section)
+		local kw = api.trim(tostring(value or ""))
+		if (r_node:formvalue(section) or "") == "_auto_keyword" and kw == "" then
+			return nil, translate("Dynamic Match Keywords cannot be empty when Custom Keyword Auto-Pool is selected.")
+		end
+		return kw
+	end
 end
 
 local r_fb = s:option(DynamicList, "fallback_nodes", translate("Fallback Nodes"),
@@ -299,7 +418,7 @@ r_pre.template = m:template_path("/cbi/nodes_listvalue")
 r_pre.group = { "" }
 r_pre:value("", translate("Close (Not use)"))
 
-for _, k1 in ipairs({ "normal_list", "urltest_list", "balancing_list", "socks_list", "iface_list" }) do
+for _, k1 in ipairs({ "normal_list", "urltest_list", "socks_list", "iface_list" }) do
 	for _, v in ipairs(node_list[k1] or {}) do
 		r_node:value(v.id, v.remark)
 		r_node.group[#r_node.group + 1] = (v.group and v.group ~= "") and v.group or translate("default")
@@ -362,6 +481,29 @@ net.default = "tcp,udp"
 
 o = s:option(Value, "port", translate("Port"),
 	translate("Optional target ports or ranges separated by commas, e.g. 80,443,1000:2000."))
+o.validate = function(self, value)
+	local v = api.normalize_net_token(value or "", "ports")
+	if v == "" then
+		return ""
+	end
+	for part in v:gmatch("[^,]+") do
+		local p1, p2 = part:match("^(%d+):(%d+)$")
+		if p1 and p2 then
+			local n1, n2 = tonumber(p1), tonumber(p2)
+			if not (n1 and n2 and n1 >= 1 and n2 <= 65535 and n1 <= n2) then
+				return nil, translate("Invalid port or port range (e.g. 80,443,1000:2000)")
+			end
+		elseif part:match("^%d+$") then
+			local n = tonumber(part)
+			if not (n and n >= 1 and n <= 65535) then
+				return nil, translate("Invalid port or port range (e.g. 80,443,1000:2000)")
+			end
+		else
+			return nil, translate("Invalid port or port range (e.g. 80,443,1000:2000)")
+		end
+	end
+	return v
+end
 
 o = s:option(Flag, "invert", translate("Invert"),
 	translate("Match traffic NOT hitting the conditions above (Sing-Box only)."))

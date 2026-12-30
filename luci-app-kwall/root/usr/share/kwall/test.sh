@@ -2,29 +2,6 @@
 
 . /usr/share/kwall/utils.sh
 
-test_url() {
-	local url=$1
-	local try=1
-	[ -n "$2" ] && try=$2
-	local timeout=2
-	[ -n "$3" ] && timeout=$3
-	local extra_params=$4
-	local status
-	local max_time=$((timeout + 3))
-	local retry_max_time=$((max_time * (try + 1) + try))
-	curl --help all | grep "\-\-retry-all-errors" > /dev/null
-	[ $? -eq 0 ] && extra_params="--retry-all-errors ${extra_params}"
-	status=$(/usr/bin/curl -I -o /dev/null -skL $extra_params --connect-timeout ${timeout} --max-time ${max_time} --retry ${try} --retry-delay 1 --retry-max-time ${retry_max_time} -w %{http_code} "$url") || status=000
-	case "$status" in
-		204|\
-		200)
-			status=200
-		;;
-	esac
-	printf '%s' "$status"
-}
-
-
 url_test_node() (
 	local result=0
 	local node_id=$1
@@ -35,6 +12,18 @@ url_test_node() (
 	[ "$_sec_type" = "socks" ] && _type="socks"
 	local _proto=$(config_n_get "$node_id" protocol)
 	local _use_live_global=0
+	local _spawned_ephemeral=0
+
+	cleanup_url_ephemeral() {
+		if [ "$_spawned_ephemeral" = "1" ]; then
+			busybox pgrep -af "${TMP_PATH}/${test_flag}[._]" 2>/dev/null | awk '! /test\.sh/{print $1}' | xargs -r kill -9 >/dev/null 2>&1 || true
+			if [ -s "${TMP_PATH2}/singbox_${test_flag}.db" ] && [ ! -s "${TMP_PATH2}/singbox_global.db" ]; then
+				cp -f "${TMP_PATH2}/singbox_${test_flag}.db" "${TMP_PATH2}/singbox_urltest_seed.db" 2>/dev/null || true
+			fi
+			rm -f "$TMP_PATH/${test_flag}".* "$TMP_PATH/${test_flag}"_*.* "${TMP_PATH2}/singbox_${test_flag}.db" 2>/dev/null || true
+		fi
+	}
+	trap cleanup_url_ephemeral EXIT INT TERM
 
 	set --
 	[ -n "${_type}" ] && {
@@ -78,6 +67,7 @@ url_test_node() (
 			flock -x 8 || { echo 0; return 1; }
 			mkdir -p "$TMP_BIN_PATH" || { echo 0; return 1; }
 			_tmp_port=$(get_new_port $((48900 + $$ % 201)) tcp,udp) || { echo 0; return 1; }
+			_spawned_ephemeral=1
 			if [ "${_type}" = "sing-box" ] && [ "$_proto" = "_shunt" ]; then
 				mkdir -p "$TMP_PATH2" 2>/dev/null
 				if [ -s "${TMP_PATH2}/singbox_global.db" ]; then
@@ -111,6 +101,13 @@ url_test_node() (
 			if [ "$(check_port_exists "$_tmp_port" tcp)" -gt 0 ]; then
 				flock -u 8
 				exec 8>&-
+			else
+				cleanup_url_ephemeral
+				_spawned_ephemeral=0
+				flock -u 8 2>/dev/null || true
+				exec 8>&-
+				printf '000:0:0:7'
+				return 1
 			fi
 		fi
 		probeUrl=$(get_probe_url)
@@ -123,13 +120,8 @@ url_test_node() (
 		else
 			result="${result}:0"
 		fi
-		if [ "$_type" != "socks" ] && [ "$_use_live_global" != "1" ]; then
-			busybox pgrep -af "${TMP_PATH}/${test_flag}[._]" | awk '! /test\.sh/{print $1}' | xargs -r kill -9 >/dev/null 2>&1
-			if [ -s "${TMP_PATH2}/singbox_${test_flag}.db" ] && [ ! -s "${TMP_PATH2}/singbox_global.db" ]; then
-				cp -f "${TMP_PATH2}/singbox_${test_flag}.db" "${TMP_PATH2}/singbox_urltest_seed.db" 2>/dev/null
-			fi
-			rm -f "$TMP_PATH/${test_flag}".* "$TMP_PATH/${test_flag}"_*.* "${TMP_PATH2}/singbox_${test_flag}.db"
-		fi
+		cleanup_url_ephemeral
+		_spawned_ephemeral=0
 	}
 	printf '%s' "$result"
 )
@@ -238,6 +230,7 @@ unlock_test_node() (
 	(curl -s "$@" -x "$curlx" -A "$U" --connect-timeout 4 --max-time 7 -w "\n__PW_META__:%{http_code}:%{time_pretransfer}:%{time_starttransfer}\n" "https://claude.ai/cdn-cgi/trace" 2>/dev/null > "$D/cld_tr"; curl -s -o /dev/null -w "%{http_code}:%{time_pretransfer}:%{time_starttransfer}" "$@" -x "$curlx" -A "$U" --connect-timeout 4 --max-time 7 "https://api.anthropic.com/v1/models" 2>/dev/null > "$D/cld_st") &
 	(curl $C -sL "$@" -x "$curlx" -A "$U" -H "Accept-Language: en-US,en;q=0.9" --connect-timeout 4 --max-time 9 -w "\n__PW_META__:%{http_code}:%{time_pretransfer}:%{time_starttransfer}:%{time_redirect}:%{url_effective}\n" "https://gemini.google.com/app" 2>/dev/null | grep -oE ',2,1,200,"[A-Z]{3}"|WIZ_global_data|unsupported_country|not available in your country|__PW_META__:[0-9]+:[^[:space:]]+' > "$D/gemini") &
 	(curl -s "$@" -x "$curlx" -A "$U" --connect-timeout 4 --max-time 7 -X POST -w "\n__PW_META__:%{http_code}:%{time_pretransfer}:%{time_starttransfer}\n" "https://www.tiktok.com/passport/web/store_region/" 2>/dev/null > "$D/tk_api"; curl -sL -r 0-1023 -o /dev/null "$@" -x "$curlx" -A "$U" --connect-timeout 4 --max-time 7 -w "__PW_META__:%{http_code}:%{time_pretransfer}:%{time_starttransfer}:%{time_redirect}:%{url_effective}\n" "https://www.tiktok.com/" 2>/dev/null > "$D/tk_web") &
+	(curl -s -o /dev/null -D "$D/gs_hdr" "$@" -x "$curlx" -A "$U" -H "Cookie: SOCS=CAI" --connect-timeout 4 --max-time 6 -w "__PW_META__:%{http_code}:%{time_pretransfer}:%{time_starttransfer}\n" "https://www.google.com/search?q=weather&hl=en" 2>/dev/null > "$D/gs_meta") &
 	wait
 	printf 'OK'
 )
@@ -245,9 +238,6 @@ unlock_test_node() (
 arg1=$1
 shift
 case $arg1 in
-test_url)
-	test_url "$@"
-	;;
 url_test_node)
 	url_test_node "$@"
 	;;

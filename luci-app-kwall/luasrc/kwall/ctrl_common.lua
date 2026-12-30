@@ -98,12 +98,38 @@ local function detect_neighbor_proxy_conflict(force_refresh)
 		end
 	end
 
+	local function is_nft_neighbor_table_active(fam, tbl)
+		if not fam or not tbl or not fam:match("^[%w_]+$") or not tbl:match("^[%w_%-]+$") then
+			return false
+		end
+		local dump = luci.sys.exec("nft list table " .. fam .. " " .. tbl .. " 2>/dev/null") or ""
+		if dump == "" then return false end
+		for rl in dump:gmatch("[^\r\n]+") do
+			local s = api.trim(rl)
+			if s ~= "" and s ~= "}" and not s:find("^#")
+				and not s:find("^table%s") and not s:find("^chain%s")
+				and not s:find("^set%s") and not s:find("^map%s")
+				and not s:find("^type%s") and not s:find("^flags%s")
+				and not s:find("^elements%s*=") and not s:find("^auto%-merge")
+				and not s:find("^timeout%s") and not s:find("^gc%-interval%s")
+				and not s:find("^size%s") and not s:find("^policy%s") then
+				if s:find("tproxy", 1, true) or s:find("redirect", 1, true)
+					or s:find("dnat", 1, true) or s:find("jump ", 1, true)
+					or s:find("goto ", 1, true) or s:find("mark set", 1, true)
+					or s:find("queue", 1, true) then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
 	local nft_out = luci.sys.exec("nft list tables 2>/dev/null") or ""
 	for line in nft_out:gmatch("[^\r\n]+") do
-		local tbl = line:match("^table%s+%S+%s+(%S+)")
-		if tbl then
+		local fam, tbl = line:match("^table%s+(%S+)%s+(%S+)")
+		if fam and tbl then
 			local tlow = tbl:lower()
-			if tlow ~= appname and NEIGHBOR_NFT_MAP[tlow] then
+			if tlow ~= appname and NEIGHBOR_NFT_MAP[tlow] and is_nft_neighbor_table_active(fam, tbl) then
 				add_hit(NEIGHBOR_NFT_MAP[tlow])
 			end
 		end
@@ -152,6 +178,23 @@ local function detect_runtime_fault()
 	-- Do not report transient states while app.sh is actively starting/reloading
 	if luci.sys.call("busybox pgrep -f '/usr/share/kwall/app.sh' >/dev/null 2>&1") == 0 then
 		return nil
+	end
+	local rejected_file = api.TMP_PATH .. "/config_check_rejected"
+	if fs.access(rejected_file) then
+		local raw_rej = api.trim(fs.readfile(rejected_file) or "")
+		local rej_ts_s, rej_msg = raw_rej:match("^(%d+)|(.*)$")
+		if not rej_msg then rej_msg = raw_rej end
+		rej_msg = api.trim(rej_msg or "")
+		local adv = i18n.translate("KWall intercepted an invalid new configuration before stopping the service, keeping your previous healthy proxy session online without interruption. Fix the node/settings or switch outbound node to clear.")
+		if rej_msg ~= "" then
+			adv = adv .. " (" .. rej_msg:sub(1, 180) .. ")"
+		end
+		return {
+			code = "KW-CFG-REJECTED",
+			title = i18n.translate("New Configuration Rejected · Previous Healthy Proxy Preserved"),
+			advice = adv,
+			ts = tonumber(rej_ts_s) or 0,
+		}
 	end
 	if luci.sys.call("busybox pgrep -af '%s/bin/' 2>/dev/null | grep 'default' | grep -q 'global'" % api.TMP_PATH) == 0 then
 		return nil
@@ -387,41 +430,6 @@ local function ipv4_in_cidr(ip_u32, cidr_str)
 	return math.floor(ip_u32 / div) == math.floor(net_u32 / div)
 end
 
-local function is_ip_in_chnroute(ip_or_u32)
-	local u32 = (type(ip_or_u32) == "number") and ip_or_u32 or ipv4_to_u32(ip_or_u32)
-	if not u32 then return false end
-	local chn_file = "/usr/share/kwall/rules/chnroute"
-	if not fs.access(chn_file) then return false end
-	for line in io.lines(chn_file) do
-		local c = api.trim((line or ""):gsub("#.*$", ""))
-		if c ~= "" and ipv4_in_cidr(u32, c) then
-			return true
-		end
-	end
-	return false
-end
-
-local BUILTIN_GEOSITE_HINTS = {
-	["geosite/openai"] = { "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "sora.com" },
-	["geosite/anthropic"] = { "anthropic.com", "claude.ai", "claudeusercontent.com" },
-	["geosite/apple-intelligence"] = { "apple-relay.cloudflare.com", "apple-relay.fastly-edge.com", "cp4.cloudflare.com" },
-	["geosite/category-ai-!cn"] = { "openai.com", "chatgpt.com", "claude.ai", "anthropic.com", "gemini.google.com", "perplexity.ai", "grok.com", "x.ai", "poe.com", "copilot.microsoft.com", "huggingface.co", "midjourney.com", "cursor.sh", "cursor.com", "githubcopilot.com" },
-	["geosite/youtube"] = { "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com" },
-	["geosite/netflix"] = { "netflix.com", "nflxvideo.net", "nflximg.net", "nflxso.net", "nflxext.com", "fast.com" },
-	["geosite/disney"] = { "disneyplus.com", "disney-plus.net", "dssott.com", "bamgrid.com", "disney.com" },
-	["geosite/spotify"] = { "spotify.com", "scdn.co", "spotifycdn.com", "pscdn.co" },
-	["geosite/tiktok"] = { "tiktok.com", "tiktokv.com", "tiktokcdn.com", "byteoversea.com", "musical.ly" },
-	["geosite/telegram"] = { "telegram.org", "t.me", "tdesktop.com", "telegra.ph", "telesco.pe", "telegram.me" },
-	["geosite/google"] = { "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "1e100.net", "gmail.com" },
-	["geosite/github"] = { "github.com", "githubusercontent.com", "githubassets.com", "ghcr.io", "github.io" },
-}
-
-local function domain_matches_suffix(host, sfx)
-	host = host:lower()
-	sfx = sfx:lower():gsub("^%.+", "")
-	return host == sfx or (host:sub(-(#sfx + 1)) == ("." .. sfx))
-end
-
 local function ipv6_to_words(ip6)
 	ip6 = api.trim(tostring(ip6 or "")):lower()
 	if ip6 == "" or not ip6:find(":", 1, true) then return nil end
@@ -487,6 +495,149 @@ local function ipv6_in_cidr(ip_words, cidr_str)
 		end
 	end
 	return true
+end
+
+local function ipv6_words_to_hex(w)
+	return string.format("%04x%04x%04x%04x%04x%04x%04x%04x", w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8])
+end
+
+local function merge_sorted_intervals(iv)
+	if #iv <= 1 then return iv end
+	table.sort(iv, function(a, b)
+		if a[1] ~= b[1] then return a[1] < b[1] end
+		return a[2] < b[2]
+	end)
+	local merged = { iv[1] }
+	for i = 2, #iv do
+		local cur = iv[i]
+		local top = merged[#merged]
+		if cur[1] <= top[2] then
+			if cur[2] > top[2] then top[2] = cur[2] end
+		else
+			merged[#merged + 1] = cur
+		end
+	end
+	return merged
+end
+
+local _chn4_intervals = nil
+local function _get_chnroute_intervals()
+	if _chn4_intervals then return _chn4_intervals end
+	local chn_file = fs.access("/etc/kwall/rules/chnroute") and "/etc/kwall/rules/chnroute" or "/usr/share/kwall/rules/chnroute"
+	local iv = {}
+	if fs.access(chn_file) then
+		for line in io.lines(chn_file) do
+			local c = api.trim((line or ""):gsub("#.*$", ""))
+			if c ~= "" then
+				local net_ip, pfx = c:match("^([%d%.]+)/(%d+)$")
+				local net_u32 = ipv4_to_u32(net_ip or c)
+				local bits = net_ip and tonumber(pfx) or 32
+				if net_u32 and bits and bits >= 0 and bits <= 32 then
+					local span = (bits == 0) and 4294967296 or (2 ^ (32 - bits))
+					local lo = math.floor(net_u32 / span) * span
+					iv[#iv + 1] = { lo, lo + span - 1 }
+				end
+			end
+		end
+		iv = merge_sorted_intervals(iv)
+	end
+	_chn4_intervals = iv
+	return iv
+end
+
+local _chn6_intervals = nil
+local function _get_chnroute6_intervals()
+	if _chn6_intervals then return _chn6_intervals end
+	local chn6_file = fs.access("/etc/kwall/rules/chnroute6") and "/etc/kwall/rules/chnroute6" or "/usr/share/kwall/rules/chnroute6"
+	local iv = {}
+	if fs.access(chn6_file) then
+		for line in io.lines(chn6_file) do
+			local c = api.trim((line or ""):gsub("#.*$", ""))
+			if c ~= "" then
+				local net_ip, pfx = c:match("^([^/]+)/(%d+)$")
+				local nw = ipv6_to_words(net_ip or c)
+				local bits = net_ip and tonumber(pfx) or 128
+				if nw and bits and bits >= 0 and bits <= 128 then
+					local lo_w, hi_w = {}, {}
+					for i = 1, 8 do
+						if i * 16 <= bits then
+							lo_w[i], hi_w[i] = nw[i], nw[i]
+						elseif (i - 1) * 16 >= bits then
+							lo_w[i], hi_w[i] = 0, 65535
+						else
+							local rem = bits - (i - 1) * 16
+							local span = 2 ^ (16 - rem)
+							local lo = math.floor(nw[i] / span) * span
+							lo_w[i], hi_w[i] = lo, lo + span - 1
+						end
+					end
+					iv[#iv + 1] = { ipv6_words_to_hex(lo_w), ipv6_words_to_hex(hi_w) }
+				end
+			end
+		end
+		iv = merge_sorted_intervals(iv)
+	end
+	_chn6_intervals = iv
+	return iv
+end
+
+local function is_ip_in_chnroute(ip_or_u32)
+	local u32 = (type(ip_or_u32) == "number") and ip_or_u32 or ipv4_to_u32(ip_or_u32)
+	if not u32 then
+		local w6 = (type(ip_or_u32) == "string" and ip_or_u32:find(":", 1, true)) and ipv6_to_words(ip_or_u32) or nil
+		if not w6 then return false end
+		local target6 = ipv6_words_to_hex(w6)
+		local iv6 = _get_chnroute6_intervals()
+		local lo, hi = 1, #iv6
+		while lo <= hi do
+			local mid = math.floor((lo + hi) / 2)
+			local seg = iv6[mid]
+			if target6 < seg[1] then
+				hi = mid - 1
+			elseif target6 > seg[2] then
+				lo = mid + 1
+			else
+				return true
+			end
+		end
+		return false
+	end
+	local iv = _get_chnroute_intervals()
+	local lo, hi = 1, #iv
+	while lo <= hi do
+		local mid = math.floor((lo + hi) / 2)
+		local seg = iv[mid]
+		if u32 < seg[1] then
+			hi = mid - 1
+		elseif u32 > seg[2] then
+			lo = mid + 1
+		else
+			return true
+		end
+	end
+	return false
+end
+
+local BUILTIN_GEOSITE_HINTS = {
+	["geosite/category-ads-all"] = { "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com", "admob.com", "app-measurement.com", "pos.baidu.com", "cpro.baidustatic.com", "hm.baidu.com", "e.qq.com", "gdt.qq.com", "ad.xiaomi.com", "mistat.xiaomi.com", "ads.tiktok.com", "pangolin-sdk-toutiao.com", "tanx.com", "umeng.com" },
+	["geosite/openai"] = { "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "sora.com" },
+	["geosite/anthropic"] = { "anthropic.com", "claude.ai", "claudeusercontent.com" },
+	["geosite/apple-intelligence"] = { "apple-relay.cloudflare.com", "apple-relay.fastly-edge.com", "cp4.cloudflare.com" },
+	["geosite/category-ai-!cn"] = { "openai.com", "chatgpt.com", "claude.ai", "anthropic.com", "gemini.google.com", "perplexity.ai", "grok.com", "x.ai", "poe.com", "copilot.microsoft.com", "huggingface.co", "midjourney.com", "cursor.sh", "cursor.com", "githubcopilot.com" },
+	["geosite/youtube"] = { "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com" },
+	["geosite/netflix"] = { "netflix.com", "nflxvideo.net", "nflximg.net", "nflxso.net", "nflxext.com", "fast.com" },
+	["geosite/disney"] = { "disneyplus.com", "disney-plus.net", "dssott.com", "bamgrid.com", "disney.com" },
+	["geosite/spotify"] = { "spotify.com", "scdn.co", "spotifycdn.com", "pscdn.co" },
+	["geosite/tiktok"] = { "tiktok.com", "tiktokv.com", "tiktokcdn.com", "byteoversea.com", "musical.ly" },
+	["geosite/telegram"] = { "telegram.org", "t.me", "tdesktop.com", "telegra.ph", "telesco.pe", "telegram.me" },
+	["geosite/google"] = { "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "1e100.net", "gmail.com" },
+	["geosite/github"] = { "github.com", "githubusercontent.com", "githubassets.com", "ghcr.io", "github.io" },
+}
+
+local function domain_matches_suffix(host, sfx)
+	host = host:lower()
+	sfx = sfx:lower():gsub("^%.+", "")
+	return host == sfx or (host:sub(-(#sfx + 1)) == ("." .. sfx))
 end
 
 local function ip_matches_cidr_list(ip_str, cidr_list)
@@ -652,70 +803,113 @@ local function match_custom_rule_lists(clean_target, is_ip_target, resolved_ips,
 	return nil
 end
 
-local function match_simple_rule_for_target(r, host, ip_u32)
+local function match_simple_rule_for_target(r, host, ip_u32, raw_ip_str, skip_deferred_geoip)
 	local function to_arr(v)
 		if type(v) == "table" then return v end
-		if type(v) == "string" and v ~= "" then return api.split(v, " ") end
+		if type(v) == "string" and v ~= "" then
+			local out = {}
+			for tok in v:gmatch("[^\r\n,%s]+") do
+				if tok ~= "" then out[#out + 1] = tok end
+			end
+			return out
+		end
 		return {}
+	end
+	local matched, reason = false, nil
+	local function check_geosite_tag(hlow, rs)
+		rs = rs:lower():gsub("^geosite:", "geosite/")
+		local hints = BUILTIN_GEOSITE_HINTS[rs]
+		if hints then
+			for _, sfx in ipairs(hints) do
+				if domain_matches_suffix(hlow, sfx) then
+					return true, rs
+				end
+			end
+		end
+		if rs == "geosite/cn" or rs == "geosite/geolocation-cn" then
+			if hlow:match("%.cn$") or domain_in_list_file(hlow, "/usr/share/kwall/rules/chnlist") then
+				return true, rs
+			end
+		elseif rs == "geosite/gfw" or rs == "geosite/geolocation-!cn" then
+			if domain_in_list_file(hlow, "/usr/share/kwall/rules/gfwlist") then
+				return true, rs
+			end
+		end
+		return false, nil
 	end
 	if host and host ~= "" then
 		local hlow = host:lower()
 		for _, d in ipairs(to_arr(r.domains)) do
 			local line = api.trim((d or ""):gsub("#.*$", ""))
 			if line ~= "" then
-				if line:find("^full:") then
-					if hlow == api.trim(line:sub(6)):lower() then return true, "domain: " .. line end
+				if line:lower():find("^geosite[/:]") then
+					local ok_g, rs_g = check_geosite_tag(hlow, line)
+					if ok_g then matched, reason = true, rs_g; break end
+				elseif line:find("^full:") then
+					if hlow == api.trim(line:sub(6)):lower() then matched, reason = true, "domain: " .. line; break end
 				elseif line:find("^keyword:") then
 					local kw = api.trim(line:sub(9)):lower()
-					if kw ~= "" and hlow:find(kw, 1, true) then return true, "keyword: " .. kw end
+					if kw ~= "" and hlow:find(kw, 1, true) then matched, reason = true, "keyword: " .. kw; break end
 				elseif line:find("^regexp:") then
 					local re_pat = api.trim(line:sub(8))
 					local ok, m = pcall(function() return hlow:find(re_pat) ~= nil end)
-					if ok and m then return true, "regexp: " .. re_pat end
-				elseif not line:find("^geosite") and not line:find("^rule%-set:") then
+					if ok and m then matched, reason = true, "regexp: " .. re_pat; break end
+				elseif not line:find("^rule%-set:") then
 					local std = api.get_std_domain(line:gsub("^domain:", ""))
 					if std ~= "" and domain_matches_suffix(hlow, std) then
-						return true, "domain: " .. std
+						matched, reason = true, "domain: " .. std
+						break
 					end
 				end
 			end
 		end
-		for _, rs in ipairs(to_arr(r.rule_sets)) do
-			local hints = BUILTIN_GEOSITE_HINTS[rs]
-			if hints then
-				for _, sfx in ipairs(hints) do
-					if domain_matches_suffix(hlow, sfx) then
-						return true, rs
-					end
-				end
-			end
-			if rs == "geosite/cn" or rs == "geosite/geolocation-cn" then
-				if hlow:match("%.cn$") or domain_in_list_file(hlow, "/usr/share/kwall/rules/chnlist") then
-					return true, rs
-				end
-			elseif rs == "geosite/gfw" or rs == "geosite/geolocation-!cn" then
-				if domain_in_list_file(hlow, "/usr/share/kwall/rules/gfwlist") then
-					return true, rs
-				end
+		if not matched then
+			for _, rs in ipairs(to_arr(r.rule_sets)) do
+				local ok_g, rs_g = check_geosite_tag(hlow, rs)
+				if ok_g then matched, reason = true, rs_g; break end
 			end
 		end
 	end
-	if ip_u32 then
+	local ip6_words = (not ip_u32 and raw_ip_str and raw_ip_str:find(":", 1, true)) and ipv6_to_words(raw_ip_str) or nil
+	if not matched and (ip_u32 or ip6_words) then
 		for _, c in ipairs(to_arr(r.ip_cidrs)) do
 			local line = api.trim((c or ""):gsub("#.*$", ""))
-			if line ~= "" and not line:find("^geoip") and not line:find("^rule%-set:") then
-				if ipv4_in_cidr(ip_u32, line) then
-					return true, "ip: " .. line
+			if line ~= "" and not line:find("^rule%-set:") then
+				local llow = line:lower()
+				if llow == "geoip:cn" or llow == "geoip/cn" then
+					if not skip_deferred_geoip and is_ip_in_chnroute(ip_u32 or raw_ip_str) then
+						matched, reason = true, "geoip/cn"; break
+					end
+				elseif llow == "geoip:private" or llow == "geoip/private" then
+					if (ip_u32 and (ipv4_in_cidr(ip_u32, "10.0.0.0/8") or ipv4_in_cidr(ip_u32, "172.16.0.0/12") or ipv4_in_cidr(ip_u32, "192.168.0.0/16") or ipv4_in_cidr(ip_u32, "127.0.0.0/8") or ipv4_in_cidr(ip_u32, "100.64.0.0/10")))
+						or (ip6_words and (ipv6_in_cidr(ip6_words, "fc00::/7") or ipv6_in_cidr(ip6_words, "fe80::/10") or ipv6_in_cidr(ip6_words, "::1/128"))) then
+						matched, reason = true, "geoip/private"; break
+					end
+				elseif not llow:find("^geoip") then
+					if ip_u32 and not line:find(":", 1, true) and ipv4_in_cidr(ip_u32, line) then
+						matched, reason = true, "ip: " .. line; break
+					elseif ip6_words and line:find(":", 1, true) and ipv6_in_cidr(ip6_words, line) then
+						matched, reason = true, "ip6: " .. line; break
+					end
 				end
 			end
 		end
-		for _, rs in ipairs(to_arr(r.rule_sets)) do
-			if rs == "geoip/cn" and is_ip_in_chnroute(ip_u32) then
-				return true, "geoip/cn"
+		if not matched and not skip_deferred_geoip then
+			for _, rs in ipairs(to_arr(r.rule_sets)) do
+				local rlow = rs:lower():gsub("^geoip:", "geoip/")
+				if rlow == "geoip/cn" and is_ip_in_chnroute(ip_u32 or raw_ip_str) then
+					matched, reason = true, "geoip/cn"; break
+				end
 			end
 		end
 	end
-	return false, nil
+	if r.invert == "1" then
+		if matched then
+			return false, nil
+		end
+		return true, "invert (!match)"
+	end
+	return matched, reason
 end
 
 M.http_write_json = http_write_json

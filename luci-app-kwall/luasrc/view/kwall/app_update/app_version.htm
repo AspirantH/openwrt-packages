@@ -1,388 +1,441 @@
 <%
 local map = self.map
 local api = map.api
-local com = self.com or require "luci.kwall.com"
+local xml = require "luci.xml"
 local free_kb = tonumber(api.trim(api.sys.exec("df -Pk /overlay / 2>/dev/null | awk 'NR==2{print $4}'")) or "") or 0
 local free_mb_str = (free_kb > 0) and string.format("%.1f MB", free_kb / 1024) or ""
+
+local kwall_ver = api.trim(api.get_app_version("kwall") or api.get_version() or "")
+local sb_ver = api.trim(api.get_app_version("sing-box") or "")
+local sb_path = api.trim(api.get_app_path("sing-box") or "/usr/bin/sing-box")
+local sb_pkg = (api.get_installed_singbox_pkg_fast and api.get_installed_singbox_pkg_fast()) or "sing-box-extended"
+local cdns_ver = api.trim(api.get_app_version("chinadns-ng") or "")
+local dnsmasq_info = api.trim(api.sys.exec("dnsmasq -v 2>/dev/null | head -n 2 | tr '\n' ' '") or "")
+local dnsmasq_ver = dnsmasq_info:match("Dnsmasq version ([%w%.%-_]+)") or ""
+local dnsmasq_has_nft = dnsmasq_info:find("nftset", 1, true) ~= nil
+local nft_ver = api.trim(api.sys.exec("nft -v 2>/dev/null | awk '{print $2}'") or "")
+local pm_name = (api.detect_pkg_manager and api.detect_pkg_manager()) or "opkg"
 -%>
-<div id="app_version" class="cbi-section">
-	<h3><%:App Update%></h3>
-	<div class="cbi-section-descr">
-		<%:Check installed core component versions or update binaries in the background (safe to leave this page while updating).%>
-		<% if free_mb_str ~= "" then %>
-		<span class="pw-pill <%=free_kb < 15360 and 'pw-pill-amber' or 'pw-pill-green'%>" style="margin-left:8px;"><%:Available Flash Space%>: <%=free_mb_str%></span>
-		<% end %>
-	</div>
-
-<script type="text/javascript">
-	//<![CDATA[
-	var appInfoList = {};
-	var bgPollTimers = {};
-	var tokenStr = '<%=token%>';
-	var checkUpdateText = '<%:Check update%>';
-	var forceUpdateText = '<%:Force update%>';
-	var retryText = '<%:Retry%>';
-	var noUpdateText = '<%:It is the latest version%>';
-	var updateSuccessText = '<%:Update successful%>';
-	var clickToUpdateText = '<%:Click to update%>';
-	var inProgressText = '<%:Updating...%>';
-	var downloadingText = '<%:Downloading...%>';
-	var decompressioningText = '<%:Unpacking...%>';
-	var movingText = '<%:Moving...%>';
-	var pkgUpdatingText = '<%:Updating via package manager...%>';
-	var updateFailedText = '<%:Update failed%>';
-	var pwFreeFlashKb = <%=free_kb%>;
-	var lowSpaceConfirmTpl = '<%:Available flash space is low (< 15 MB). Updating into /usr/bin may fill up overlay storage. Continue anyway?%>';
-
-	function setButtonDisabled(btn, disabled) {
-		if (btn) btn.disabled = !!disabled;
-	}
-
-	function escHtml(s) {
-		return String(s == null ? "" : s).replace(/[&<>"']/g, function(c) {
-			return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c];
-		});
-	}
-
-	function onUpdateSuccess(btn, app, newVer) {
-		if (btn) {
-			btn.value = updateSuccessText;
-			btn.placeholder = updateSuccessText;
-			setButtonDisabled(btn, true);
-		}
-		if (newVer) {
-			var verSpans = document.querySelectorAll('.com_version[key="' + app + '"]');
-			verSpans.forEach(function(sp) { sp.textContent = newVer; });
-		}
-		if (window.pwToast) {
-			window.pwToast("✓ " + app + ": " + updateSuccessText + (newVer ? (" (" + newVer + ")") : ""), "ok");
-		}
-		if (Object.keys(bgPollTimers).length === 0) {
-			window.setTimeout(function () {
-				if (Object.keys(bgPollTimers).length === 0) {
-					if (window.pwReloadKeepingTab) window.pwReloadKeepingTab("app_update");
-					else window.location.reload();
-				}
-			}, 1100);
-		}
-	}
-
-	function onRequestError(btn, errorMessage) {
-		if (!btn) return;
-		setButtonDisabled(btn, false);
-		btn.value = retryText;
-
-		var app = btn.getAttribute('data-update-app');
-		var ckeckDetailElm = document.getElementById('_' + app + '-check_btn-detail');
-		if (errorMessage && ckeckDetailElm) {
-			ckeckDetailElm.textContent = errorMessage;
-			ckeckDetailElm.className = "pw-text-danger";
-		}
-		if (errorMessage && window.pwToast) {
-			window.pwToast(errorMessage, "err", 5500, { autoLogOnErr: true });
-		}
-	}
-
-	function onBtnClick(btn, app) {
-		if (appInfoList[app] === undefined) {
-			checkUpdate(btn, app);
-		} else {
-			doUpdate(btn, app, false);
-		}
-	}
-
-	function checkUpdate(btn, app) {
-		setButtonDisabled(btn, true);
-		btn.value = inProgressText;
-
-		var ckeckDetailElm = document.getElementById(btn.id + '-detail');
-		if (ckeckDetailElm) {
-			ckeckDetailElm.textContent = "";
-			ckeckDetailElm.className = "";
-		}
-		XHR.get('<%=api.url("check_")%>' + app, {
-			token: tokenStr,
-			arch: ''
-		}, function (x, json) {
-			if (!json || json.code) {
-				appInfoList[app] = undefined;
-				onRequestError(btn, json && json.error);
-			} else {
-				appInfoList[app] = json;
-				if (json.has_update) {
-					setButtonDisabled(btn, false);
-					btn.value = clickToUpdateText;
-					btn.placeholder = clickToUpdateText;
-
-					if (ckeckDetailElm) {
-						var urlNode = '';
-						if (json.remote_version) {
-							var escVer = escHtml(json.remote_version);
-							var pmTag = json.pkg_manager ? (' (' + escHtml(String(json.pkg_manager).toUpperCase() + ': ' + (json.pkg_name || app)) + ')') : '';
-							urlNode = '<span class="pw-pill pw-pill-amber">↑ ' + escVer + pmTag + '</span>';
-							if (json.html_url) {
-								urlNode = '<a href="' + escHtml(json.html_url) + '" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">' + urlNode + '</a>';
-							}
-						}
-						ckeckDetailElm.innerHTML = urlNode;
-					}
-				} else {
-					setButtonDisabled(btn, true);
-					btn.value = noUpdateText;
-					var forceBtn = document.getElementById('_' + app + '-force_btn');
-					if (forceBtn) {
-						forceBtn.style.display = "inline-block";
-					}
-				}
-			}
-		}, 300);
-	}
-
-	function formatPhaseLabel(st) {
-		if (!st) return inProgressText;
-		if (st.phase === "pkg_upgrade") return pkgUpdatingText;
-		if (st.phase === "extracting") return decompressioningText;
-		if (st.phase === "moving") return movingText;
-		if (st.phase === "downloading") {
-			return (typeof st.percent === "number" && st.percent > 0)
-				? (downloadingText + " " + st.percent + "%")
-				: downloadingText;
-		}
-		return inProgressText;
-	}
-
-	function attachBgUpdatePoller(app, btn) {
-		if (!btn) btn = document.getElementById('_' + app + '-check_btn');
-		if (!btn) return;
-		if (bgPollTimers[app]) {
-			clearInterval(bgPollTimers[app]);
-			delete bgPollTimers[app];
-		}
-		setButtonDisabled(btn, true);
-		var forceBtn = document.getElementById('_' + app + '-force_btn');
-		if (forceBtn) setButtonDisabled(forceBtn, true);
-		var pending = false;
-		var appUpdateUrl = '<%=api.url("update_")%>' + app;
-
-		function pollOnce() {
-			if (pending || document.hidden) return;
-			pending = true;
-			XHR.get(appUpdateUrl, {
-				token: tokenStr,
-				task: 'bg_status'
-			}, function (x, st) {
-				pending = false;
-				if (!st || st.code) return;
-				if (st.running) {
-					btn.value = formatPhaseLabel(st);
-					return;
-				}
-				if (bgPollTimers[app]) {
-					clearInterval(bgPollTimers[app]);
-					delete bgPollTimers[app];
-				}
-				if (forceBtn) setButtonDisabled(forceBtn, false);
-				if (st.status === "ok") {
-					onUpdateSuccess(btn, app, st.version);
-				} else if (st.status === "error") {
-					onRequestError(btn, st.error || updateFailedText);
-				}
-			}, 300);
-		}
-
-		pollOnce();
-		bgPollTimers[app] = setInterval(pollOnce, 1000);
-	}
-
-	function doUpdate(btn, app, isForce) {
-		var checkBtn = document.getElementById('_' + app + '-check_btn') || btn;
-		var appInfo = appInfoList[app];
-		var isPkg = !!(appInfo && appInfo.pkg_manager);
-		if (isPkg) {
-			var minFreeKb = (app === 'kwall') ? 2048 : 15360;
-			if (pwFreeFlashKb > 0 && pwFreeFlashKb < minFreeKb) {
-				if (!confirm(lowSpaceConfirmTpl)) return;
-			}
-		} else {
-			if (!appInfo || !appInfo.data || !appInfo.data.browser_download_url) {
-				onRequestError(checkBtn, updateFailedText);
-				return;
-			}
-			var pathInput = document.querySelector('input[name$=".' + app.replace(/-/g, '_') + '_file"]');
-			var targetPath = pathInput ? pathInput.value.trim() : ('/usr/bin/' + app);
-			if (pwFreeFlashKb > 0 && pwFreeFlashKb < 15360 && targetPath.indexOf('/tmp/') !== 0) {
-				if (!confirm(lowSpaceConfirmTpl)) return;
-			}
-		}
-
-		setButtonDisabled(checkBtn, true);
-		if (btn !== checkBtn) setButtonDisabled(btn, true);
-		checkBtn.value = isPkg ? pkgUpdatingText : downloadingText;
-		var detailElm = document.getElementById('_' + app + '-check_btn-detail');
-		if (detailElm && detailElm.classList.contains("pw-text-danger")) {
-			detailElm.textContent = "";
-			detailElm.className = "";
-		}
-
-		var params = {
-			token: tokenStr,
-			task: 'start_bg',
-			force: isForce ? '1' : '0'
-		};
-		if (!isPkg && appInfo && appInfo.data) {
-			params.url = appInfo.data.browser_download_url;
-			params.size = (Number(appInfo.data.size) || 0) / 1024;
-			params.total_size = Number(appInfo.data.size) || 0;
-			params.subfix = appInfo.type || '';
-		}
-
-		XHR.get('<%=api.url("update_")%>' + app, params, function (x, json) {
-			if (!json || json.code) {
-				if (btn !== checkBtn) setButtonDisabled(btn, false);
-				onRequestError(checkBtn, json ? (json.error || updateFailedText) : updateFailedText);
-				return;
-			}
-			attachBgUpdatePoller(app, checkBtn);
-		}, 300);
-	}
-	//]]>
-</script>
-
 <style>
-	#app_version .app-version-sub {
-		display: block;
-		font-size: 12px;
-		font-weight: normal;
-		font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-		opacity: 0.72;
-		margin-top: 2px;
+	#app_version {
+		margin-bottom: 18px !important;
+		padding-bottom: 18px !important;
+		border-bottom: 1px solid var(--line, var(--pw-sub-border, rgba(127, 127, 127, 0.18))) !important;
 	}
-	#app_version .app-update-actions {
+	.pw-pkg-headbar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px 12px;
+		margin-bottom: 10px;
+	}
+	.pw-pkg-head-left {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 8px;
+		font-size: 13px;
+		color: var(--text-2, inherit);
 	}
-	#app_version .app-update-actions .cbi-button {
-		margin: 0 !important;
+	.pw-pkg-head-actions {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
 	}
-	#app_version .app-update-actions > span {
+	.pw-pkg-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(255px, 1fr));
+		gap: 10px;
+	}
+	.pw-pkg-card {
+		padding: 10px 12px;
+		border-radius: 8px;
+		border: 1px solid var(--pw-sub-border, rgba(127, 127, 127, 0.22));
+		background: var(--pw-sub-surface, rgba(127, 127, 127, 0.05));
+		display: flex;
+		flex-direction: column;
+		justify-content: space-between;
+		gap: 6px;
+	}
+	.pw-pkg-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 6px;
 		min-width: 0;
-		overflow-wrap: anywhere;
+	}
+	.pw-pkg-row > b {
+		white-space: nowrap;
+		flex-shrink: 0;
+	}
+	.pw-pkg-sub {
+		font-size: 11.5px;
+		opacity: 0.76;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		min-width: 0;
+	}
+	.pw-pkg-mini-btn {
+		display: inline-flex !important;
+		align-items: center;
+		gap: 3px;
+		padding: 1px 8px !important;
+		height: 22px !important;
+		min-height: 22px !important;
+		border-radius: 999px !important;
+		font-size: 11.5px !important;
+		font-weight: 600 !important;
+		line-height: 1 !important;
+		cursor: pointer;
+		white-space: nowrap;
+		flex-shrink: 0;
+		border: 1px solid var(--pw-sub-border, rgba(127, 127, 127, 0.28)) !important;
+		background: rgba(127, 127, 127, 0.08) !important;
+		color: inherit !important;
+		transition: border-color 0.15s ease, background 0.15s ease;
+	}
+	.pw-pkg-mini-btn:hover:not(:disabled) {
+		border-color: color-mix(in srgb, var(--pw-accent, #16a34a) 55%, transparent) !important;
+		background: color-mix(in srgb, var(--pw-accent, #16a34a) 12%, transparent) !important;
+	}
+	.pw-pkg-mini-btn.is-upg {
+		border-color: rgba(22, 163, 74, 0.45) !important;
+		background: rgba(22, 163, 74, 0.14) !important;
+		color: #15803d !important;
+	}
+	html[data-darkmode="true"] .pw-pkg-mini-btn.is-upg,
+	html[data-pw-dark="1"] .pw-pkg-mini-btn.is-upg {
+		color: #86efac !important;
+		background: rgba(22, 163, 74, 0.22) !important;
+	}
+	.pw-pkg-mini-btn:disabled {
+		opacity: 0.55;
+		cursor: not-allowed;
+	}
+	.pw-pkg-state-tag {
+		font-size: 11.5px;
+		font-weight: 600;
+		white-space: nowrap;
+		flex-shrink: 0;
+	}
+	.pw-pkg-log {
+		display: none;
+		margin-top: 10px;
+		padding: 8px 11px;
+		border-radius: 8px;
+		border: 1px solid var(--pw-sub-border, rgba(127, 127, 127, 0.22));
+		background: rgba(15, 23, 42, 0.05);
+		font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+		font-size: 11.5px;
+		line-height: 1.5;
+		max-height: 160px;
+		overflow-y: auto;
+		white-space: pre-wrap;
 	}
 </style>
 
-	<div class="cbi-section-node" id="app_version_node">
-		<%for _, k in ipairs(com.order) do
-			local v = com[k]
-		%>
-		<div class="cbi-value">
-			<label class="cbi-value-title"><span style="display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px;"><span><%=v.name%> <%:Version%></span><% if v.pkg_manager then %><span class="pw-pill pw-pill-slate" style="font-size:10.5px;padding:1px 6px;font-weight:500;"><%:OpenWrt Package%></span><% end %></span>
-				<span class="app-version-sub"><span class="com_version" key="<%=k%>"><%=translate("Null")%></span></span>
-			</label>
-			<div class="cbi-value-field">
-				<div class="app-update-actions">
-					<input class="btn cbi-button cbi-button-apply" type="button" id="_<%=k%>-check_btn" data-update-app="<%=k%>"
-						onclick="onBtnClick(this,'<%=k%>');" value="<%:Check update%>" />
-					<input class="btn cbi-button cbi-button-neutral" type="button" id="_<%=k%>-force_btn" data-update-app="<%=k%>"
-						onclick="doUpdate(this,'<%=k%>', true);" value="<%=v.pkg_manager and translate('Force Reinstall') or translate('Force update')%>" style="display:none"/>
-					<span id="_<%=k%>-check_btn-detail"></span>
-				</div>
-				<% if v.is_self_pkg then %>
-				<div style="font-size:12px;opacity:0.72;margin-top:4px;">
-					<%:Independently maintained by kiddin9 (Kwrt), based on PassWall and unaffiliated with the official PassWall project.%> · <a href="https://github.com/kiddin9/luci-app-kwall/issues" target="_blank" rel="noopener noreferrer"><%:Report Issue%></a>
-				</div>
+<div id="app_version" class="cbi-section">
+	<h3><%:Core & Runtime Components%></h3>
+	<div class="cbi-section-node pw-pad-node">
+		<div class="pw-pkg-headbar">
+			<div class="pw-pkg-head-left">
+				<span><%:Check and upgrade core packages directly via OpenWrt software feeds%> (<code><%=xml.pcdata(pm_name)%></code>).</span>
+				<% if free_mb_str ~= "" then %>
+				<span class="pw-pill <%=free_kb < 15360 and 'pw-pill-amber' or 'pw-pill-green'%>"><%:Available Flash Space%>: <%=xml.pcdata(free_mb_str)%></span>
 				<% end %>
 			</div>
+			<div class="pw-pkg-head-actions">
+				<button type="button" class="btn cbi-button cbi-button-action" id="pw_pkg_check_all_btn" style="margin:0 !important;" onclick="window.pwCheckOpenWrtPkgs('all')">🔄 <%:Check Package Updates%></button>
+				<button type="button" class="btn cbi-button cbi-button-apply" id="pw_pkg_upg_all_btn" style="margin:0 !important;display:none;" onclick="window.pwUpgradeOpenWrtPkgs('all')"></button>
+			</div>
 		</div>
-		<%end%>
+
+		<div class="pw-pkg-grid">
+			<div class="pw-pkg-card" data-pkg-card="kwall">
+				<div class="pw-pkg-row">
+					<b style="font-size:13px;">KWall (LuCI)</b>
+					<span id="pw_ver_pill_kwall" class="pw-pill pw-pill-green" style="font-size:11.5px;"><%=xml.pcdata(kwall_ver ~= "" and kwall_ver or "-")%></span>
+				</div>
+				<div class="pw-pkg-row">
+					<div class="pw-pkg-sub"><%:Package%>: <code id="pw_pkg_name_kwall">luci-app-kwall</code></div>
+					<span id="pw_pkg_slot_kwall">
+						<button type="button" class="pw-bare-btn pw-pkg-mini-btn" onclick="window.pwCheckOpenWrtPkgs('kwall')"><%:Check Update%></button>
+					</span>
+				</div>
+			</div>
+
+			<div class="pw-pkg-card" data-pkg-card="sing-box">
+				<div class="pw-pkg-row">
+					<b style="font-size:13px;">Sing-Box</b>
+					<span id="pw_ver_pill_sing-box" class="pw-pill <%=sb_ver ~= '' and 'pw-pill-blue' or 'pw-pill-red'%>" style="font-size:11.5px;"><%=xml.pcdata(sb_ver ~= "" and sb_ver or translate("Not Installed"))%></span>
+				</div>
+				<div class="pw-pkg-row">
+					<div class="pw-pkg-sub" title="<%:Path%>: <%=xml.pcdata(sb_path)%>"><%:Package%>: <code id="pw_pkg_name_sing-box"><%=xml.pcdata(sb_pkg)%></code></div>
+					<span id="pw_pkg_slot_sing-box">
+						<% if sb_ver == "" then %>
+						<button type="button" class="pw-bare-btn pw-pkg-mini-btn is-upg" onclick="window.pwUpgradeOpenWrtPkgs('sing-box')">⬇ <%:Install%></button>
+						<% else %>
+						<button type="button" class="pw-bare-btn pw-pkg-mini-btn" onclick="window.pwCheckOpenWrtPkgs('sing-box')"><%:Check Update%></button>
+						<% end %>
+					</span>
+				</div>
+			</div>
+
+			<div class="pw-pkg-card" data-pkg-card="chinadns-ng">
+				<div class="pw-pkg-row">
+					<b style="font-size:13px;">ChinaDNS-NG</b>
+					<span id="pw_ver_pill_chinadns-ng" class="pw-pill <%=cdns_ver ~= '' and 'pw-pill-green' or 'pw-pill-red'%>" style="font-size:11.5px;"><%=xml.pcdata(cdns_ver ~= "" and cdns_ver or translate("Not Installed"))%></span>
+				</div>
+				<div class="pw-pkg-row">
+					<div class="pw-pkg-sub" title="<%:Required Smart DNS Shunting Component%>"><%:Package%>: <code id="pw_pkg_name_chinadns-ng">chinadns-ng</code></div>
+					<span id="pw_pkg_slot_chinadns-ng">
+						<% if cdns_ver == "" then %>
+						<button type="button" class="pw-bare-btn pw-pkg-mini-btn is-upg" onclick="window.pwUpgradeOpenWrtPkgs('chinadns-ng')">⬇ <%:Install%></button>
+						<% else %>
+						<button type="button" class="pw-bare-btn pw-pkg-mini-btn" onclick="window.pwCheckOpenWrtPkgs('chinadns-ng')"><%:Check Update%></button>
+						<% end %>
+					</span>
+				</div>
+			</div>
+
+			<div class="pw-pkg-card">
+				<div class="pw-pkg-row">
+					<b style="font-size:13px;">Dnsmasq &amp; Nftables</b>
+					<span class="pw-pill <%=dnsmasq_has_nft and 'pw-pill-green' or 'pw-pill-amber'%>" style="font-size:11.5px;"><%=dnsmasq_has_nft and "nftset ✓" or xml.pcdata(dnsmasq_ver ~= "" and dnsmasq_ver or "-")%></span>
+				</div>
+				<div class="pw-pkg-row">
+					<div class="pw-pkg-sub">Dnsmasq <%=xml.pcdata(dnsmasq_ver ~= "" and dnsmasq_ver or "-")%> · nft <%=xml.pcdata(nft_ver ~= "" and nft_ver or "-")%></div>
+				</div>
+			</div>
+		</div>
+
+		<div id="pw_pkg_mgr_log" class="pw-pkg-log"></div>
 	</div>
+</div>
 
 <script type="text/javascript">
-	//<![CDATA[
-	function isSingboxVersionTooLow(ver) {
-		if (!ver) return false;
-		var clean = String(ver).trim().replace(/^[vV]/, "");
-		if (!clean) return false;
-		var parts = clean.split(/[.\-]/);
-		var major = parseInt(parts[0], 10);
-		var minor = parseInt(parts[1], 10);
-		if (isNaN(major)) return true;
-		if (major !== 1) return major < 1;
-		return isNaN(minor) || minor < 14;
+//<![CDATA[
+(function() {
+	var PKG_ACTION_URL = '<%=api.url("pkg_update_action")%>';
+	var MANAGED_APPS = ['kwall', 'sing-box', 'chinadns-ng'];
+	var pkgMeta = {};
+	var pollTimer = null;
+	var busyChecking = false;
+
+	function escHtml(s) {
+		return String(s == null ? '' : s)
+			.replace(/&/g, '&amp;')
+			.replace(/</g, '&lt;')
+			.replace(/>/g, '&gt;')
+			.replace(/"/g, '&quot;');
 	}
 
-	var pwAppVersionsLoaded = false;
-
-	function isAppUpdateTabActive() {
-		var appSec = document.getElementById("app_version");
-		if (!appSec) return false;
-		var tc = appSec.closest ? appSec.closest(".cbi-tabcontainer") : null;
-		if (!tc) return true;
-		if (tc.getAttribute("data-tab-active") === "true") return true;
-		var tabLi = document.querySelector('li[data-tab="app_update"], li[id^="tab."][id$=".app_update"]');
-		if (tabLi) return tabLi.classList.contains("cbi-tab");
-		return false;
+	function setLog(txt, show) {
+		var box = document.getElementById('pw_pkg_mgr_log');
+		if (!box) return;
+		if (txt != null) box.textContent = txt;
+		box.style.display = show ? 'block' : 'none';
+		if (show) box.scrollTop = box.scrollHeight;
 	}
 
-	function loadAppVersionsOnce() {
-		if (pwAppVersionsLoaded || !isAppUpdateTabActive()) return;
-		let coms = document.getElementsByClassName("com_version");
-		if (coms.length === 0) return;
-		pwAppVersionsLoaded = true;
-		for (let i = 0; i < coms.length; i++) {
-			let key = coms[i].getAttribute("key");
-			coms[i].textContent = "<%=translate("Collecting data...")%>";
-			XHR.get('<%=api.url("version_")%>' + key, null, function(x, result) {
-				let data = (x && x.status == 200 && result && result.code == 1 && result.data) ? result.data : "";
-				coms[i].textContent = (data && data !== "") ? data : "<%=translate("Null")%>";
-				if (key === "sing-box" && data && data !== "") {
-					var detailElm = document.getElementById("_sing-box-check_btn-detail");
-					if (isSingboxVersionTooLow(data)) {
-						coms[i].className = "com_version pw-text-danger";
-						if (detailElm && !detailElm.textContent) {
-							detailElm.textContent = "<%:Version too low (requires >= 1.14.0)%>";
-							detailElm.className = "pw-text-danger";
+	function syncUpgradeAllBtn() {
+		var btn = document.getElementById('pw_pkg_upg_all_btn');
+		if (!btn) return;
+		var upgList = MANAGED_APPS.filter(function(k) {
+			return pkgMeta[k] && pkgMeta[k].has_update;
+		});
+		if (upgList.length > 0) {
+			btn.style.display = '';
+			btn.setAttribute('data-targets', upgList.join(','));
+			btn.textContent = '⬆ <%:Upgrade All%> (' + upgList.length + ')';
+		} else {
+			btn.style.display = 'none';
+			btn.removeAttribute('data-targets');
+		}
+	}
+
+	function renderAppSlot(app, state, info) {
+		var slot = document.getElementById('pw_pkg_slot_' + app);
+		if (!slot) return;
+		if (state === 'checking') {
+			slot.innerHTML = '<span class="pw-pkg-state-tag" style="opacity:0.7;">⏳ <%:Checking...%></span>';
+			return;
+		}
+		if (state === 'upgrading') {
+			slot.innerHTML = '<span class="pw-pkg-state-tag" style="color:#d97706;">⏳ <%:Upgrading...%></span>';
+			return;
+		}
+		if (!info) {
+			slot.innerHTML = '<button type="button" class="pw-bare-btn pw-pkg-mini-btn" onclick="window.pwCheckOpenWrtPkgs(\'' + app + '\')"><%:Check Update%></button>';
+			return;
+		}
+		var pkgCode = document.getElementById('pw_pkg_name_' + app);
+		if (pkgCode && info.pkg_name) pkgCode.textContent = info.pkg_name;
+
+		var pill = document.getElementById('pw_ver_pill_' + app);
+		if (pill && info.local_version) {
+			pill.textContent = info.local_version;
+			pill.className = 'pw-pill ' + (app === 'sing-box' ? 'pw-pill-blue' : 'pw-pill-green');
+		}
+
+		if (info.has_update) {
+			var label = info.installed ? ('⬆ <%:Update%> ' + escHtml(info.remote_version || '')) : '⬇ <%:Install%>';
+			slot.innerHTML = '<button type="button" class="pw-bare-btn pw-pkg-mini-btn is-upg" onclick="window.pwUpgradeOpenWrtPkgs(\'' + app + '\')">' + label + '</button>';
+		} else if (info.feed_missing && !info.installed) {
+			slot.innerHTML = '<span class="pw-pkg-state-tag" style="color:#dc2626;"><%:Not in Feeds%></span>';
+		} else {
+			slot.innerHTML = '<span class="pw-pkg-state-tag" style="color:#16a34a;">✓ <%:Up to Date%></span>';
+		}
+	}
+
+	window.pwCheckOpenWrtPkgs = function(target) {
+		if (busyChecking) return;
+		target = target || 'all';
+		var targets = (target === 'all') ? MANAGED_APPS.slice() : [target];
+		busyChecking = true;
+		var checkBtn = document.getElementById('pw_pkg_check_all_btn');
+		if (checkBtn) checkBtn.disabled = true;
+		targets.forEach(function(k) { renderAppSlot(k, 'checking'); });
+
+		XHR.get(PKG_ACTION_URL, { act: 'check', app: target }, function(x, res) {
+			busyChecking = false;
+			if (checkBtn) checkBtn.disabled = false;
+			if (!x || x.status !== 200 || !res || res.code !== 0) {
+				var errMsg = (res && res.error) ? res.error : '<%:Failed to check OpenWrt package feeds.%>';
+				setLog('✗ ' + errMsg, true);
+				if (window.pwToast) window.pwToast(errMsg, 'err');
+				targets.forEach(function(k) { renderAppSlot(k, 'idle', pkgMeta[k] || null); });
+				return;
+			}
+			var items = res.items || {};
+			var upgCnt = 0;
+			targets.forEach(function(k) {
+				if (items[k]) {
+					pkgMeta[k] = items[k];
+					if (items[k].has_update) upgCnt++;
+				}
+				renderAppSlot(k, 'done', pkgMeta[k]);
+			});
+			syncUpgradeAllBtn();
+			if (res.feed_warn) {
+				setLog('⚠ ' + res.feed_warn, true);
+			} else {
+				setLog('', false);
+			}
+			if (window.pwToast) {
+				window.pwToast(upgCnt > 0
+					? ('<%:Found updates for%> ' + upgCnt + ' <%:package(s)%>')
+					: '<%:All checked packages are up to date%>', 'ok');
+			}
+		});
+	};
+
+	function pollUpgradeStatus(activeTargets) {
+		if (pollTimer) clearTimeout(pollTimer);
+		pollTimer = setTimeout(function() {
+			XHR.get(PKG_ACTION_URL, { act: 'status' }, function(x, res) {
+				if (!x || x.status !== 200 || !res) {
+					// rpcd may briefly reload when luci-app-kwall upgrades itself; keep polling
+					pollUpgradeStatus(activeTargets);
+					return;
+				}
+				if (res.log) setLog(res.log, true);
+				if (res.running) {
+					pollUpgradeStatus(activeTargets);
+					return;
+				}
+				var checkBtn = document.getElementById('pw_pkg_check_all_btn');
+				var upgAllBtn = document.getElementById('pw_pkg_upg_all_btn');
+				if (checkBtn) checkBtn.disabled = false;
+				if (upgAllBtn) upgAllBtn.disabled = false;
+
+				if (res.versions) {
+					MANAGED_APPS.forEach(function(k) {
+						if (res.versions[k]) {
+							var pill = document.getElementById('pw_ver_pill_' + k);
+							if (pill) {
+								pill.textContent = res.versions[k];
+								pill.className = 'pw-pill ' + (k === 'sing-box' ? 'pw-pill-blue' : 'pw-pill-green');
+							}
+							if (pkgMeta[k]) {
+								pkgMeta[k].local_version = res.versions[k];
+								pkgMeta[k].installed = true;
+							}
 						}
-					} else if (detailElm && !detailElm.innerHTML) {
-						if (String(data).toLowerCase().indexOf("extended") !== -1) {
-							detailElm.innerHTML = '<span class="pw-pill pw-pill-green">sing-box-extended</span>';
-						} else {
-							detailElm.innerHTML = '<span class="pw-pill pw-pill-slate" title="<%:Install sing-box-extended package to enable XHTTP, mKCP, VLESS Encryption and Rmux%>"><%:Standard Edition%></span>';
-						}
+					});
+				}
+
+				if (res.status === 'ok') {
+					activeTargets.forEach(function(k) {
+						if (pkgMeta[k]) pkgMeta[k].has_update = false;
+						renderAppSlot(k, 'done', pkgMeta[k] || { installed: true, has_update: false });
+					});
+					syncUpgradeAllBtn();
+					if (window.pwToast) window.pwToast('<%:OpenWrt package update completed%>', 'ok');
+					if (activeTargets.indexOf('kwall') !== -1) {
+						setTimeout(function() { window.location.reload(); }, 1500);
 					}
+				} else {
+					activeTargets.forEach(function(k) { renderAppSlot(k, 'done', pkgMeta[k] || null); });
+					syncUpgradeAllBtn();
+					if (window.pwToast) window.pwToast((res.error || '<%:Package update failed%>'), 'err');
 				}
 			});
-			// Auto-attach if a detached background update is currently running for this component
-			XHR.get('<%=api.url("update_")%>' + key, { token: tokenStr, task: 'bg_status' }, function(x, st) {
-				if (st && !st.code && st.running) {
-					attachBgUpdatePoller(key);
-				}
-			});
-		}
+		}, 1500);
 	}
 
-	document.addEventListener("visibilitychange", function () {
-		if (!document.hidden && pwAppVersionsLoaded) {
-			Object.keys(bgPollTimers).forEach(function(app) {
-				attachBgUpdatePoller(app);
-			});
+	window.pwUpgradeOpenWrtPkgs = function(target) {
+		var upgAllBtn = document.getElementById('pw_pkg_upg_all_btn');
+		var appParam = target;
+		if (target === 'all' && upgAllBtn && upgAllBtn.getAttribute('data-targets')) {
+			appParam = upgAllBtn.getAttribute('data-targets');
 		}
-	});
+		var activeTargets = (appParam === 'all') ? MANAGED_APPS.slice() : appParam.split(',');
+		var checkBtn = document.getElementById('pw_pkg_check_all_btn');
+		if (checkBtn) checkBtn.disabled = true;
+		if (upgAllBtn) upgAllBtn.disabled = true;
+		activeTargets.forEach(function(k) { renderAppSlot(k, 'upgrading'); });
+		setLog('⏳ <%:Starting OpenWrt package manager upgrade...%>', true);
 
-	document.addEventListener("DOMContentLoaded", function () {
-		loadAppVersionsOnce();
-		setTimeout(loadAppVersionsOnce, 100);
-		document.addEventListener("click", function (ev) {
-			if (pwAppVersionsLoaded) return;
-			var li = ev.target && ev.target.closest && ev.target.closest("ul.cbi-tabmenu > li");
-			if (li) setTimeout(loadAppVersionsOnce, 20);
+		var fd = new FormData();
+		fd.append('act', 'upgrade');
+		fd.append('app', appParam);
+		fetch(PKG_ACTION_URL, { method: 'POST', body: fd })
+			.then(function(r) { return r.json(); })
+			.then(function(res) {
+				if (!res || res.code !== 0) {
+					if (checkBtn) checkBtn.disabled = false;
+					if (upgAllBtn) upgAllBtn.disabled = false;
+					var msg = (res && res.error) || '<%:Package update failed%>';
+					setLog('✗ ' + msg, true);
+					activeTargets.forEach(function(k) { renderAppSlot(k, 'done', pkgMeta[k] || null); });
+					if (window.pwToast) window.pwToast(msg, 'err');
+					return;
+				}
+				pollUpgradeStatus(activeTargets);
+			})
+			.catch(function(err) {
+				if (checkBtn) checkBtn.disabled = false;
+				if (upgAllBtn) upgAllBtn.disabled = false;
+				setLog('✗ ' + (err && err.message ? err.message : String(err)), true);
+				activeTargets.forEach(function(k) { renderAppSlot(k, 'done', pkgMeta[k] || null); });
+			});
+	};
+
+	// Resume status display automatically if a background package upgrade is already running
+	document.addEventListener('DOMContentLoaded', function() {
+		XHR.get(PKG_ACTION_URL, { act: 'status' }, function(x, res) {
+			if (x && x.status === 200 && res && res.running) {
+				var t = Array.isArray(res.targets) && res.targets.length ? res.targets : MANAGED_APPS.slice();
+				t.forEach(function(k) { renderAppSlot(k, 'upgrading'); });
+				if (res.log) setLog(res.log, true);
+				pollUpgradeStatus(t);
+			}
 		});
 	});
-	document.addEventListener("luci-loaded", function () {
-		loadAppVersionsOnce();
-		setTimeout(loadAppVersionsOnce, 90);
-	});
-	//]]>
+})();
+//]]>
 </script>
-</div>

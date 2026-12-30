@@ -43,6 +43,7 @@ local arg1 = arg[1]
 local arg2 = arg[2]
 local arg3 = arg[3]
 
+local rule_t0_ms = (api.read_monotonic_uptime_ms and api.read_monotonic_uptime_ms()) or ((os.time() or 0) * 1000)
 local nftable_name = "inet kwall"
 local rule_path = "/usr/share/kwall/rules"
 local reboot = 0
@@ -80,14 +81,127 @@ local function to_url_list(raw_val, default_list)
 	return out
 end
 
-local gfwlist_url = to_url_list(uci_get("@global_rules[0]", "gfwlist_url"), {"https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/gfw.txt"})
-local chnroute_url = to_url_list(uci_get("@global_rules[0]", "chnroute_url"), {"https://ispip.clang.cn/all_cn.txt", "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt"})
-local chnroute6_url = to_url_list(uci_get("@global_rules[0]", "chnroute6_url"), {"https://ispip.clang.cn/all_cn_ipv6.txt", "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt"})
-local chnlist_url = to_url_list(uci_get("@global_rules[0]", "chnlist_url"), {"https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/china-list.txt", "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/apple-cn.txt"})
-local geosite_url = uci_get("@global_rules[0]", "geosite_url") or "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
+-- Curated authoritative multi-source feeds + automatic cross-CDN disaster fallbacks.
+-- Primary raw/@release GitHub feeds automatically unlock jsDelivr + Fastly + multi-mirror failover via api.curl_github.
+local BUILTIN_RULE_SOURCES = {
+	gfwlist_primary = {
+		"https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/gfw.txt",
+	},
+	gfwlist_fallback = {
+		"https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/gfw.txt",
+		"https://raw.githubusercontent.com/Loukky/gfwlist-by-loukky/HEAD/gfwlist.txt",
+	},
+	chnroute_primary = {
+		"https://ispip.clang.cn/all_cn.txt",
+		"https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt",
+	},
+	chnroute_fallback = {
+		"https://raw.githubusercontent.com/soffchen/GeoIP2-CN/release/CN-ip-cidr.txt",
+	},
+	chnroute6_primary = {
+		"https://ispip.clang.cn/all_cn_ipv6.txt",
+		"https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt",
+	},
+	chnlist_primary = {
+		"https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/china-list.txt",
+		"https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/apple-cn.txt",
+	},
+	chnlist_fallback = {
+		"https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/china-list.txt",
+		"https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/apple-cn.txt",
+		"https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/HEAD/accelerated-domains.china.conf",
+	},
+	geosite_candidates = {
+		"https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geosite.dat",
+		"https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat",
+		"https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geosite.dat",
+	},
+}
 local asset_location = uci_get("@global_rules[0]", "v2ray_location_asset") or "/usr/share/v2ray/"
 asset_location = asset_location:match("/$") and asset_location or (asset_location .. "/")
+local log = function(...) api.log(...) end
+local tmpfs_asset_dir = "/tmp/etc/kwall_assets/"
+local FLASH_SAFE_RESERVE_BYTES = 1048576
 local backup_path = "/tmp/kwall_bak_v2ray/"
+
+local function get_mount_avail_bytes(target_path)
+	local sim_kb = tonumber(os.getenv("KWALL_SIM_FREE_KB") or "")
+	if sim_kb and sim_kb >= 0 then
+		return math.floor(sim_kb * 1024)
+	end
+	local probe = tostring(target_path or "/")
+	while probe ~= "" and probe ~= "/" and not fs.access(probe) do
+		probe = probe:match("^(.*)/[^/]+/?$") or "/"
+	end
+	if probe == "" then probe = "/" end
+	local out = sys.exec("LC_ALL=C df -Pk " .. api.util.shellquote(probe) .. " 2>/dev/null | awk 'NR==2 {print $4}'") or ""
+	local kb = tonumber(out:match("(%d+)"))
+	return kb and (kb * 1024) or nil
+end
+
+local function get_reclaimable_overlay_bytes(dest_path)
+	local upper_p = "/overlay/upper" .. tostring(dest_path or "")
+	if fs.access(upper_p) then
+		return tonumber(fs.stat(upper_p, "size") or 0) or 0
+	end
+	if not fs.access("/rom" .. tostring(dest_path or "")) and fs.access(dest_path) then
+		return tonumber(fs.stat(dest_path, "size") or 0) or 0
+	end
+	return 0
+end
+
+local function safe_install_flash_file(src_tmp, dest_path, label_name, allow_tmpfs_fallback)
+	local new_sz = tonumber(fs.stat(src_tmp, "size") or 0) or 0
+	if new_sz <= 0 then
+		return false, "empty_source"
+	end
+	local dest_dir = dest_path:match("^(.*)/[^/]+$") or "/"
+	local is_tmp_dest = (dest_path:find("^/tmp/") ~= nil or dest_path:find("^/var/") ~= nil)
+	if not is_tmp_dest then
+		local avail = get_mount_avail_bytes(dest_dir)
+		local reclaim = get_reclaimable_overlay_bytes(dest_path)
+		local needed = math.max(0, new_sz - reclaim) + FLASH_SAFE_RESERVE_BYTES
+		if avail and avail < needed then
+			if allow_tmpfs_fallback then
+				local base = dest_path:match("([^/]+)$") or "asset.dat"
+				local ram_dst = tmpfs_asset_dir .. base
+				fs.mkdirr(tmpfs_asset_dir)
+				local rc_ram = sys.call(string.format("mv -f %s %s", api.util.shellquote(src_tmp), api.util.shellquote(ram_dst)))
+				if rc_ram == 0 and (tonumber(fs.stat(ram_dst, "size") or 0) == new_sz) then
+					if avail >= 65536 then
+						fs.mkdirr(dest_dir)
+						sys.call(string.format("ln -sf %s %s 2>/dev/null", api.util.shellquote(ram_dst), api.util.shellquote(dest_path)))
+					end
+					log(string.format("警告：%s 因 Flash 剩余空间不足 (剩余 %.2f MB < 需预留 %.2f MB)，已自动降级暂存至内存 (%s) 以保护系统配置分区。",
+						tostring(label_name), avail / 1048576, needed / 1048576, ram_dst))
+					return true, "tmpfs_fallback"
+				end
+			end
+			api.remove(src_tmp)
+			log(string.format("%s 更新失败：Flash 存储剩余空间不足 (剩余 %.2f MB，安全写入需 %.2f MB)，已中止覆盖以保护路由器配置分区。",
+				tostring(label_name), (avail or 0) / 1048576, needed / 1048576))
+			return false, "enospc"
+		end
+	end
+	fs.mkdirr(dest_dir)
+	local stage_dst = dest_path .. ".kwltmp"
+	local q_src = api.util.shellquote(src_tmp)
+	local q_stage = api.util.shellquote(stage_dst)
+	local q_dst = api.util.shellquote(dest_path)
+	local rc = sys.call(string.format("cp -f %s %s && mv -f %s %s", q_src, q_stage, q_stage, q_dst))
+	if rc ~= 0 or (tonumber(fs.stat(dest_path, "size") or 0) ~= new_sz) then
+		api.remove(stage_dst)
+		-- Reclaim-in-place retry if staging alongside old upper copy hit tight JFFS2/UBIFS space
+		rc = sys.call(string.format("cp -f %s %s", q_src, q_dst))
+		if rc ~= 0 or (tonumber(fs.stat(dest_path, "size") or 0) ~= new_sz) then
+			api.remove(src_tmp)
+			log(string.format("%s 更新失败：写入目标路径 %s 校验未通过 (磁盘空间不足或只读文件系统)。", tostring(label_name), dest_path))
+			return false, "write_failed"
+		end
+	end
+	api.remove(src_tmp)
+	return true, "ok"
+end
 local is_auto_sync = (arg3 == "auto_sync")
 local boot_socks = api.trim(os.getenv("KWALL_BOOT_SOCKS") or "")
 
@@ -141,7 +255,7 @@ if arg3 == "cron" then
 	arg2 = nil
 end
 
-local log = function(...)
+log = function(...)
 	local msg = table.concat({...}, " ")
 	if msg:find("发生错误") or msg:find("失败") or msg:find("异常") then
 		rule_had_error = true
@@ -251,7 +365,7 @@ local function curl(url, file, cond_target_path)
 		end
 	end
 	if file then
-		args[#args + 1] = "-o " .. file
+		args[#args + 1] = "-o " .. api.util.shellquote(file)
 	end
 	local return_code, result = api.curl_github(url, nil, args, {
 		boot_socks = boot_socks,
@@ -680,8 +794,8 @@ if _G._KWALL_EXPORT_RULE_HELPERS then
 	}
 end
 
---fetch rule (multi-source resilient: merges all reachable sources and warns instead of aborting if a secondary source times out)
-local function fetch_rule(rule_name, rule_type, url, exclude_domain, max_retries)
+--fetch rule (multi-source resilient: merges all reachable sources and falls back to backup CDN pool if primary pool is unreachable)
+local function fetch_rule(rule_name, rule_type, url, exclude_domain, max_retries, fallback_url)
 	local url_list = to_url_list(url, {})
 	local total_urls = #url_list
 	if total_urls == 0 then
@@ -694,7 +808,9 @@ local function fetch_rule(rule_name, rule_type, url, exclude_domain, max_retries
 	local failed_urls = {}
 	local file_tmp = "/tmp/kwall_" .. rule_name .. "_tmp"
 	local rule_final_path = rule_path .. "/" .. rule_name
-	log(rule_name .. " 开始更新...")
+	if max_retries ~= 1 or not fallback_url then
+		log(rule_name .. " 开始更新...")
+	end
 
 	local can_cond_304 = (total_urls == 1) and fs.access(rule_final_path)
 	local last_ok_headers = {}
@@ -825,6 +941,7 @@ local function fetch_rule(rule_name, rule_type, url, exclude_domain, max_retries
 		local new_md5 = api.md5_file(file_tmp)
 
 		if old_md5 ~= new_md5 then
+			local nft_ready_file = nil
 			if rule_type == "ip4" or rule_type == "ip6" then
 				local nft_file = file_tmp .. ".nft"
 				local set_name = "kwl_" .. rule_name
@@ -833,12 +950,21 @@ local function fetch_rule(rule_name, rule_type, url, exclude_domain, max_retries
 
 				local addr_type = (rule_type == "ip4") and "ipv4_addr" or "ipv6_addr"
 				if gen_cache(set_name, addr_type, file_tmp, nft_file) then
-					os.execute(string.format("mv -f %s %s", api.util.shellquote(nft_file), api.util.shellquote(rule_final_path .. ".nft")))
+					nft_ready_file = nft_file
 				else
 					api.remove(nft_file)
 				end
 			end
-			os.execute(string.format("mv -f %s %s", api.util.shellquote(file_tmp), api.util.shellquote(rule_final_path)))
+			local ok_main = safe_install_flash_file(file_tmp, rule_final_path, rule_name, false)
+			if not ok_main then
+				if nft_ready_file then api.remove(nft_ready_file) end
+				return 1
+			end
+			if nft_ready_file then
+				if not safe_install_flash_file(nft_ready_file, rule_final_path .. ".nft", rule_name .. ".nft", false) then
+					api.remove(rule_final_path .. ".nft")
+				end
+			end
 			reboot = 1
 			changed_rules[rule_name] = true
 			if pruned_cnt and pruned_cnt > 0 then
@@ -851,6 +977,12 @@ local function fetch_rule(rule_name, rule_type, url, exclude_domain, max_retries
 			api.remove(file_tmp)
 		end
 	else
+		local fb_list = to_url_list(fallback_url, {})
+		if #fb_list > 0 then
+			api.remove(file_tmp)
+			log(string.format("警告：%s 主数据源暂不可达，正在自动切换至备用数据源重试...", rule_name))
+			return fetch_rule(rule_name, rule_type, fb_list, exclude_domain, 1, nil)
+		end
 		log(string.format("%s 更新失败：全部 %d 条规则源均无法获取有效规则，已保留本地旧文件。", rule_name, total_urls))
 		api.remove(file_tmp)
 		return 1
@@ -858,7 +990,7 @@ local function fetch_rule(rule_name, rule_type, url, exclude_domain, max_retries
 	return 0
 end
 
-local function fetch_geofile(geo_name, geo_type, url)
+local function fetch_geofile(geo_name, geo_type, url, quiet_on_fail)
 	local tmp_path = "/tmp/kwall_" .. geo_name
 	local asset_path = asset_location .. geo_name
 	local down_filename = tostring(url or ""):match("^.*/([^/?#]+)")
@@ -866,6 +998,15 @@ local function fetch_geofile(geo_name, geo_type, url)
 		and url:gsub((down_filename:gsub("(%W)", "%%%1")), down_filename .. ".sha256sum")
 		or nil
 	local sha_path = tmp_path .. ".sha256sum"
+
+	local function fail_msg(msg)
+		api.remove(tmp_path)
+		api.remove(sha_path)
+		if not quiet_on_fail then
+			log(msg)
+		end
+		return 1
+	end
 
 	local digest
 	local sha_verify = (sha_url ~= nil) and (select(1, curl(sha_url, sha_path)) == 0)
@@ -879,9 +1020,9 @@ local function fetch_geofile(geo_name, geo_type, url)
 				digest = "sha256:" .. hash
 			end
 		end
+		api.remove(sha_path)
 		if not digest then
-			log(geo_type .. " SHA256 校验信息无效，更新失败。")
-			return 1
+			return fail_msg(geo_type .. " SHA256 校验信息无效，更新失败。")
 		end
 		if fs.access(asset_path) and api.verify_sha256(asset_path, digest) then
 			log(geo_type .. " 版本一致，无需更新。")
@@ -899,12 +1040,10 @@ local function fetch_geofile(geo_name, geo_type, url)
 		return 0
 	end
 	if sret_tmp == 0 and non_file_check(tmp_path, header) then
-		log(geo_type .. " 下载文件过程出错，尝试重新下载。")
 		api.remove(tmp_path)
-		sret_tmp, _, header= curl(url, tmp_path)
+		sret_tmp, _, header = curl(url, tmp_path)
 		if sret_tmp == 0 and non_file_check(tmp_path, header) then
 			sret_tmp = 1
-			log(geo_type .. " 下载文件过程出错，请检查网络或下载链接后重试！")
 		end
 	end
 	if sret_tmp == 0 then
@@ -917,56 +1056,77 @@ local function fetch_geofile(geo_name, geo_type, url)
 				if fs.access(asset_path) then
 					sys.call(string.format("mkdir -p %s && cp -f %s %s", q_bak, q_asset, q_bak))
 				end
-				sys.call(string.format("mkdir -p %s && mv -f %s %s", q_dir, q_tmp, q_asset))
+				local ok_inst, mode_inst = safe_install_flash_file(tmp_path, asset_path, geo_type, true)
+				if not ok_inst then
+					return 1
+				end
 				reboot = 1
 				changed_rules[geo_type] = true
-				if api.save_http_etag_from_headers then pcall(api.save_http_etag_from_headers, url, header) end; log(geo_type .. " 更新成功。")
+				if mode_inst == "ok" and api.save_http_etag_from_headers then pcall(api.save_http_etag_from_headers, url, header) end
+				log(geo_type .. " 更新成功。")
 			else
-				log(geo_type .. " 更新失败，请稍后重试或更换更新URL。")
-				return 1
+				return fail_msg(geo_type .. " SHA256 校验未通过，更新失败。")
 			end
 		else
 			if not validate_geo_file(tmp_path, geo_type) then
-				log(geo_type .. " 文件格式校验错误，更新失败。")
-				return 1
+				return fail_msg(geo_type .. " 文件格式校验错误，更新失败。")
 			end
-			if fs.access(asset_path) and sys.call(string.format("cmp -s %s %s", q_tmp, q_asset)) == 0 then
+			local cur_asset = fs.access(asset_path) and asset_path or (fs.access(tmpfs_asset_dir .. geo_name) and (tmpfs_asset_dir .. geo_name) or nil)
+			if cur_asset and sys.call(string.format("cmp -s %s %s", q_tmp, api.util.shellquote(cur_asset))) == 0 then
+				api.remove(tmp_path)
 				log(geo_type .. " 版本一致，无需更新。")
 				return 0
 			end
-			if fs.access(asset_path) then
-				sys.call(string.format("mkdir -p %s && cp -f %s %s", q_bak, q_asset, q_bak))
+			if cur_asset then
+				sys.call(string.format("mkdir -p %s && cp -f %s %s", q_bak, api.util.shellquote(cur_asset), q_bak))
 			end
-			sys.call(string.format("mkdir -p %s && mv -f %s %s", q_dir, q_tmp, q_asset))
+			local ok_inst, mode_inst = safe_install_flash_file(tmp_path, asset_path, geo_type, true)
+			if not ok_inst then
+				return 1
+			end
 			reboot = 1
 			changed_rules[geo_type] = true
-			if api.save_http_etag_from_headers then pcall(api.save_http_etag_from_headers, url, header) end; log(geo_type .. " 更新成功。")
+			if mode_inst == "ok" and api.save_http_etag_from_headers then pcall(api.save_http_etag_from_headers, url, header) end
+			log(geo_type .. " 更新成功。")
 		end
 	else
-		log(geo_type .. " 更新失败，请稍后重试或更换更新URL。")
-		return 1
+		return fail_msg(geo_type .. " 更新失败，所有内置数据源均暂不可达。")
 	end
 	return 0
 end
 
+local function fetch_geofile_candidates(geo_name, geo_type, candidates)
+	local list = to_url_list(candidates, {})
+	for idx, cand in ipairs(list) do
+		local is_last = (idx == #list)
+		if fetch_geofile(geo_name, geo_type, cand, not is_last) == 0 then
+			return 0
+		end
+		if not is_last then
+			log(string.format("警告：%s 第%d条内置源暂不可达，自动切换下一备用源重试...", geo_type, idx))
+		end
+	end
+	return 1
+end
+
 local function fetch_gfwlist()
-	fetch_rule("gfwlist","domain",gfwlist_url,true)
+	fetch_rule("gfwlist", "domain", BUILTIN_RULE_SOURCES.gfwlist_primary, true, 2, BUILTIN_RULE_SOURCES.gfwlist_fallback)
 end
 
 local function fetch_chnroute()
-	fetch_rule("chnroute","ip4",chnroute_url,false)
+	fetch_rule("chnroute", "ip4", BUILTIN_RULE_SOURCES.chnroute_primary, false, 2, BUILTIN_RULE_SOURCES.chnroute_fallback)
 end
 
 local function fetch_chnroute6()
-	fetch_rule("chnroute6","ip6",chnroute6_url,false)
+	fetch_rule("chnroute6", "ip6", BUILTIN_RULE_SOURCES.chnroute6_primary, false, 2, nil)
 end
 
 local function fetch_chnlist()
-	fetch_rule("chnlist","domain",chnlist_url,false)
+	fetch_rule("chnlist", "domain", BUILTIN_RULE_SOURCES.chnlist_primary, false, 2, BUILTIN_RULE_SOURCES.chnlist_fallback)
 end
 
 local function fetch_geosite()
-	fetch_geofile("geosite.dat","geosite",geosite_url)
+	fetch_geofile_candidates("geosite.dat", "geosite", BUILTIN_RULE_SOURCES.geosite_candidates)
 end
 
 local sched_gfwlist = uci_get("@global_rules[0]", "gfwlist_update") or "1"
@@ -1105,7 +1265,7 @@ local function try_hot_reload_nft_chnsets()
 		local nft4 = rule_path .. "/chnroute.nft"
 		if not fs.access(nft4) then return false end
 		if sys.call("nft list set inet kwall kwl_chn_static >/dev/null 2>&1") == 0 then
-			if sys.call('{ echo "flush set inet kwall kwl_chn_static"; cat ' .. nft4 .. '; } | nft -f - >/dev/null 2>&1') ~= 0 then
+			if sys.call('{ echo "flush set inet kwall kwl_chn_static"; cat ' .. api.util.shellquote(nft4) .. '; } | nft -f - >/dev/null 2>&1') ~= 0 then
 				return false
 			end
 		end
@@ -1114,7 +1274,7 @@ local function try_hot_reload_nft_chnsets()
 		local nft6 = rule_path .. "/chnroute6.nft"
 		if not fs.access(nft6) then return false end
 		if sys.call("nft list set inet kwall kwl_chn6_static >/dev/null 2>&1") == 0 then
-			if sys.call('{ echo "flush set inet kwall kwl_chn6_static"; cat ' .. nft6 .. '; } | nft -f - >/dev/null 2>&1') ~= 0 then
+			if sys.call('{ echo "flush set inet kwall kwl_chn6_static"; cat ' .. api.util.shellquote(nft6) .. '; } | nft -f - >/dev/null 2>&1') ~= 0 then
 				return false
 			end
 		end
@@ -1191,7 +1351,10 @@ do
 				if ok_m2 and type(latest_m) == "table" then
 					for _, su in ipairs(stale_urls) do
 						local meta = latest_m[su]
-						if type(meta) == "table" and meta.path then api.remove(meta.path) end
+						if type(meta) == "table" and type(meta.path) == "string" and meta.path ~= "" then
+							local stem = meta.path:gsub("%.srs$", ""):gsub("%.json$", "")
+							api.remove(meta.path, stem .. ".srs", stem .. ".json")
+						end
 						latest_m[su] = nil
 					end
 					fs.writefile(simple_util.CLASH_RULESET_MANIFEST, api.jsonc.stringify(latest_m))
@@ -1206,6 +1369,34 @@ end
 
 log("规则更新完毕...\n")
 write_rule_state(rule_had_error and "error" or (rule_had_warn and "warn" or "ok"))
+if api.append_cron_ledger and (not is_auto_sync or reboot == 1 or rule_had_error) then
+	local r_dur_ms = math.max(1, ((api.read_monotonic_uptime_ms and api.read_monotonic_uptime_ms()) or ((os.time() or 0) * 1000)) - rule_t0_ms)
+	local r_st = rule_had_error and "error" or (rule_had_warn and "warn" or (reboot == 1 and "ok" or "unchanged"))
+	local chg_list = {}
+	for k, v in pairs(changed_rules or {}) do
+		if v then chg_list[#chg_list + 1] = tostring(k) end
+	end
+	table.sort(chg_list)
+	local r_sum = rule_had_error and "部分规则拉取或校验失败，已保留本地旧缓存"
+		or (reboot == 1 and ("检测到新版本并完成更新" .. (#chg_list > 0 and (" (" .. table.concat(chg_list, ", ") .. ")") or ""))
+		or "所有已启用规则集均为最新版本（304 / 无变动）")
+	pcall(api.append_cron_ledger, {
+		ts = os.time() or 0,
+		task = "rule",
+		trigger = (arg3 == "cron") and "cron" or (is_auto_sync and "auto" or "manual"),
+		target = "分流规则集",
+		duration_ms = r_dur_ms,
+		status = r_st,
+		summary = r_sum,
+	})
+end
+if rule_had_error then
+	pcall(api.record_logbook_event, "rule.update", "error", "rules", "部分分流规则集拉取或校验失败，已保留本地旧版本规则继续运行。", false)
+elseif reboot == 1 then
+	pcall(api.record_logbook_event, "rule.update", "info", "rules", "分流规则集检测到新版本并已完成热更新替换。", false)
+else
+	pcall(api.record_logbook_recovery, "rule.update", "rules", "分流规则集拉取已恢复正常（当前均为最新版本）。")
+end
 
 local has_any_scheduled = (sched_gfwlist == "1" or sched_chnroute == "1" or sched_chnroute6 == "1" or sched_chnlist == "1" or sched_geosite == "1")
 local covers_all_scheduled = has_any_scheduled

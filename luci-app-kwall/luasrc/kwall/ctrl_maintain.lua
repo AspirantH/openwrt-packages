@@ -22,14 +22,26 @@ local http_write_json, http_write_json_ok, http_write_json_error, get_node_short
 
 local M = {}
 
+local ALLOWED_CLIENT_UPDATE_KEYS = {
+	remarks = true, group = true, type = true, protocol = true, enabled = true,
+}
+
 local function update_config()
-	local id = http.formvalue("id") -- Node id
+	local id = api.trim(http.formvalue("id") or "") -- Node id
 	local data = http.formvalue("data") -- json new Data
-	if id and data then
+	if id ~= "" and id:match("^[%w_%-]+$") and uci_get(id) and data then
 		local data_t = jsonParse(data) or {}
+		local wrote = false
 		if next(data_t) then
 			for k, v in pairs(data_t) do
-				uci_set(id, k, v)
+				if ALLOWED_CLIENT_UPDATE_KEYS[k] and type(v) == "string" then
+					uci_set(id, k, v)
+					wrote = true
+				end
+			end
+			if not wrote then
+				http_write_json_error()
+				return
 			end
 			if uci_get("@global[0]", "node") == id and uci_get(id, "protocol") == "_shunt" then
 				if uci_get("@global[0]", "dns_mode") ~= "sing-box" then
@@ -136,21 +148,36 @@ local function rollback_rules()
 	end
 	local bak_dir = "/tmp/kwall_bak_v2ray/"
 	local geo_dir = (uci_get("@global_rules[0]", "v2ray_location_asset") or "/usr/share/v2ray/"):gsub("/+$", "") .. "/"
-	fs.move(bak_dir .. arg_type .. ".dat", geo_dir .. arg_type .. ".dat")
+	local dst_dat = (not fs.access(geo_dir .. arg_type .. ".dat") and fs.access("/tmp/etc/kwall_assets/" .. arg_type .. ".dat"))
+		and ("/tmp/etc/kwall_assets/" .. arg_type .. ".dat")
+		or (geo_dir .. arg_type .. ".dat")
+	fs.move(bak_dir .. arg_type .. ".dat", dst_dat)
 	fs.rmdir(bak_dir)
 	uci_set("@global[0]", "flush_set", "1")
 	uci_save(true)
 	http_write_json_ok()
 end
 
+local ALLOWED_SERVER_UPDATE_KEYS = {
+	enable = true, remarks = true, type = true, protocol = true, custom = true,
+}
+
 local function server_update_config()
-	local id = http.formvalue("id") -- Node id
+	local id = api.trim(http.formvalue("id") or "") -- Node id
 	local data = http.formvalue("data") -- json new Data
-	if id and data then
+	if id ~= "" and id:match("^[%w_%-]+$") and api.uci_get_s(id) and data then
 		local data_t = jsonParse(data) or {}
+		local wrote = false
 		if next(data_t) then
 			for k, v in pairs(data_t) do
-				api.uci_set_s(id, k, v)
+				if ALLOWED_SERVER_UPDATE_KEYS[k] and type(v) == "string" then
+					api.uci_set_s(id, k, v)
+					wrote = true
+				end
+			end
+			if not wrote then
+				http_write_json_error()
+				return
 			end
 			api.uci_save_s()
 			http_write_json_ok()
@@ -189,44 +216,6 @@ end
 
 local function server_clear_log()
 	luci.sys.call("echo '' > /tmp/log/kwall_server.log")
-end
-
-local function com_check(comname)
-	local json = api.to_check("",comname)
-	http_write_json(json)
-end
-
-local function com_update(comname)
-	local json = nil
-	local task = http.formvalue("task")
-	if task == "start_bg" then
-		json = api.start_bg_com_update(comname, {
-			force = http.formvalue("force"),
-			url = http.formvalue("url"),
-			size = http.formvalue("size"),
-			total_size = http.formvalue("total_size"),
-			subfix = http.formvalue("subfix"),
-		})
-	elseif task == "bg_status" then
-		json = api.get_bg_com_update_status(comname)
-	elseif task == "pkg_upgrade" then
-		json = api.to_pkg_update(comname, http.formvalue("force"))
-	elseif task == "progress" then
-		json = api.to_download_progress(comname, http.formvalue("id"), http.formvalue("total_size"))
-	elseif task == "extract" then
-		json = api.to_extract(comname, http.formvalue("file"), http.formvalue("subfix"))
-	elseif task == "move" then
-		json = api.to_move(comname, http.formvalue("file"))
-	else
-		json = api.to_download(comname, http.formvalue("url"), http.formvalue("size"), http.formvalue("id"))
-	end
-
-	http_write_json(json)
-end
-
-local function com_version(comname)
-	local version = api.get_app_version(comname)
-	http_write_json_ok(version)
 end
 
 local backup_files = {
@@ -350,14 +339,45 @@ local function parse_uci_blocks(content)
 	return blocks
 end
 
+local function extract_uci_block_option(b, opt_key)
+	for _, ln in ipairs(b.lines or {}) do
+		local v = ln:match("^%s*option%s+" .. opt_key .. "%s+['\"]?(.-)['\"]?%s*$")
+		if v and v ~= "" then return v end
+	end
+	return nil
+end
+
+local function set_or_insert_uci_block_option(b, opt_key, new_val)
+	if not b or type(b.lines) ~= "table" then return end
+	local pat = "^(%s*option%s+" .. opt_key .. "%s+)['\"]?.-['\"]?%s*$"
+	for i, ln in ipairs(b.lines) do
+		local prefix = ln:match(pat)
+		if prefix then
+			if new_val == nil or new_val == "" then
+				table.remove(b.lines, i)
+			else
+				b.lines[i] = prefix .. "'" .. tostring(new_val) .. "'"
+			end
+			return
+		end
+	end
+	if new_val ~= nil and new_val ~= "" then
+		b.lines[#b.lines + 1] = "\toption " .. opt_key .. " '" .. tostring(new_val) .. "'"
+	end
+end
+
 local function classify_uci_block(b)
 	if b.stype == "subscribe_list" then
-		return "nodes_subs"
+		return "subscriptions"
 	elseif b.stype == "nodes" then
 		if b.is_shunt_singleton or b.sname == "simpleshunt" then
 			return "shunt_rules"
 		end
-		return "nodes_subs"
+		local am = extract_uci_block_option(b, "add_mode")
+		if am == "2" then
+			return "subscriptions"
+		end
+		return "manual_nodes"
 	elseif b.stype == "simple_shunt_rule" or b.stype == "lan_acl" then
 		return "shunt_rules"
 	else
@@ -376,14 +396,94 @@ end
 
 local function parse_mods_set(mods_str)
 	if not mods_str or mods_str == "" or mods_str == "all" then
-		return { nodes_subs = true, shunt_rules = true, dns_system = true, server = true }, true
+		return {
+			manual_nodes = true,
+			subscriptions = true,
+			nodes_subs = true,
+			shunt_rules = true,
+			dns_system = true,
+			server = true,
+		}, true
 	end
 	local m = {}
 	for tok in tostring(mods_str):gmatch("[^,%s]+") do
 		m[tok] = true
 	end
-	local is_all = (m.nodes_subs and m.shunt_rules and m.dns_system and m.server) and true or false
+	-- Backward compatibility: legacy 'nodes_subs' expands to both manual_nodes & subscriptions
+	if m.nodes_subs then
+		m.manual_nodes = true
+		m.subscriptions = true
+	end
+	if m.manual_nodes and m.subscriptions then
+		m.nodes_subs = true
+	end
+	local is_all = (m.manual_nodes and m.subscriptions and m.shunt_rules and m.dns_system and m.server) and true or false
 	return m, is_all
+end
+
+local function repair_dangling_node_pointers(out_blocks)
+	local valid_nodes = {}
+	local valid_socks = {}
+	local has_simpleshunt = false
+	local first_normal_id = nil
+	local first_any_node_id = nil
+
+	for _, b in ipairs(out_blocks) do
+		if b.stype == "nodes" and b.sname ~= "" then
+			local proto = extract_uci_block_option(b, "protocol") or ""
+			valid_nodes[b.sname] = { protocol = proto }
+			if b.is_shunt_singleton or b.sname == "simpleshunt" or proto == "_shunt" then
+				has_simpleshunt = true
+				if b.sname == "" then b.sname = "simpleshunt" end
+			else
+				if not first_any_node_id then first_any_node_id = b.sname end
+				if not proto:find("^_") and not first_normal_id then
+					first_normal_id = b.sname
+				end
+			end
+		elseif b.stype == "socks" and b.sname ~= "" then
+			valid_socks[b.sname] = true
+		end
+	end
+
+	local repairs = {}
+	local best_leaf = first_normal_id or first_any_node_id
+
+	for _, b in ipairs(out_blocks) do
+		if b.stype == "global" then
+			local gn = extract_uci_block_option(b, "node")
+			if gn and gn ~= "" and gn ~= "nil" and gn ~= "socks_failover" and not valid_nodes[gn] and not valid_socks[gn] then
+				local fallback = nil
+				if has_simpleshunt and valid_nodes["simpleshunt"] then
+					fallback = "simpleshunt"
+				elseif best_leaf then
+					fallback = best_leaf
+				end
+				if fallback then
+					set_or_insert_uci_block_option(b, "node", fallback)
+					repairs.global_node = { from = gn, to = fallback }
+				else
+					set_or_insert_uci_block_option(b, "node", "nil")
+					set_or_insert_uci_block_option(b, "enabled", "0")
+					repairs.global_node = { from = gn, to = "disabled" }
+				end
+			end
+		elseif b.stype == "nodes" and (b.is_shunt_singleton or b.sname == "simpleshunt") then
+			local def_n = extract_uci_block_option(b, "default_node")
+			if def_n and def_n ~= "" and not def_n:find("^_") and not valid_nodes[def_n] then
+				local fb_def = best_leaf or "_direct"
+				set_or_insert_uci_block_option(b, "default_node", fb_def)
+				repairs.shunt_default_node = { from = def_n, to = fb_def }
+			end
+		elseif b.stype == "simple_shunt_rule" then
+			local rn = extract_uci_block_option(b, "node")
+			if rn and rn ~= "" and not rn:find("^_") and not valid_nodes[rn] then
+				set_or_insert_uci_block_option(b, "node", "_default")
+				repairs.repaired_rules_count = (repairs.repaired_rules_count or 0) + 1
+			end
+		end
+	end
+	return repairs
 end
 
 local SECRET_UCI_KEYS = {
@@ -394,6 +494,8 @@ local SECRET_UCI_KEYS = {
 	masque_warp_private_key = true, sudoku_key = true, reality_privateKey = true,
 	reality_publicKey = true, reality_shortId = true, hysteria2_obfs_password = true,
 	hysteria_obfs = true, ssh_priv_key = true, tuic_uuid = true, tuic_password = true,
+	webdav_password = true, webdav_user = true, webdav_url = true,
+	custom_headers = true, info_url = true, custom_override_json = true,
 }
 
 local function redact_uci_content(raw_text)
@@ -402,10 +504,13 @@ local function redact_uci_content(raw_text)
 	for line in tostring(raw_text or ""):gsub("\r\n", "\n"):gmatch("[^\n]*") do
 		local st = line:match("^%s*config%s+([%w_]+)")
 		if st then cur_stype = st end
-		local opt_k = line:match("^%s*option%s+([%w_]+)%s+")
-		if opt_k and (SECRET_UCI_KEYS[opt_k] or (cur_stype == "subscribe_list" and opt_k == "url")) then
+		local kw, opt_k = line:match("^%s*(option)%s+([%w_]+)%s+")
+		if not opt_k then
+			kw, opt_k = line:match("^%s*(list)%s+([%w_]+)%s+")
+		end
+		if opt_k and (SECRET_UCI_KEYS[opt_k] or (cur_stype == "subscribe_list" and (opt_k == "url" or opt_k == "info_url"))) then
 			local indent = line:match("^(%s*)") or "\t"
-			out[#out + 1] = indent .. "option " .. opt_k .. " 'REDACTED'"
+			out[#out + 1] = indent .. kw .. " " .. opt_k .. " 'REDACTED'"
 		else
 			out[#out + 1] = line
 		end
@@ -439,13 +544,13 @@ local function build_backup_archive(mods_str, redact_secrets)
 
 	local items_to_tar = { "kwall-version" }
 
-	if fs.access("/etc/config/kwall") and (mods.nodes_subs or mods.shunt_rules or mods.dns_system) then
-		if mods.nodes_subs and mods.shunt_rules and mods.dns_system and not redact_secrets then
+	if fs.access("/etc/config/kwall") and (mods.manual_nodes or mods.subscriptions or mods.shunt_rules or mods.dns_system) then
+		if mods.manual_nodes and mods.subscriptions and mods.shunt_rules and mods.dns_system and not redact_secrets then
 			luci.sys.call("cp -f /etc/config/kwall " .. util.shellquote(stage_root .. "/etc/config/kwall"))
 		else
 			local raw_pw = fs.readfile("/etc/config/kwall") or ""
 			local out_pw = raw_pw
-			if not (mods.nodes_subs and mods.shunt_rules and mods.dns_system) then
+			if not (mods.manual_nodes and mods.subscriptions and mods.shunt_rules and mods.dns_system) then
 				local kept = {}
 				for _, b in ipairs(parse_uci_blocks(raw_pw)) do
 					if mods[classify_uci_block(b)] then
@@ -524,6 +629,8 @@ local function inspect_extracted_dir(temp_dir)
 	local summary = {
 		version = "",
 		nodes_count = 0,
+		manual_nodes_count = 0,
+		sub_nodes_count = 0,
 		subs_count = 0,
 		shunt_rules_count = 0,
 		acl_count = 0,
@@ -539,8 +646,13 @@ local function inspect_extracted_dir(temp_dir)
 		local blocks = parse_uci_blocks(fs.readfile(pw_cfg) or "")
 		for _, b in ipairs(blocks) do
 			local cat = classify_uci_block(b)
-			if b.stype == "nodes" and cat == "nodes_subs" then
+			if b.stype == "nodes" and (cat == "manual_nodes" or cat == "subscriptions") then
 				summary.nodes_count = summary.nodes_count + 1
+				if cat == "manual_nodes" then
+					summary.manual_nodes_count = summary.manual_nodes_count + 1
+				else
+					summary.sub_nodes_count = summary.sub_nodes_count + 1
+				end
 			elseif b.stype == "subscribe_list" then
 				summary.subs_count = summary.subs_count + 1
 			elseif b.stype == "simple_shunt_rule" then
@@ -567,48 +679,90 @@ local function inspect_extracted_dir(temp_dir)
 		if raw_bk:find("'REDACTED'", 1, true) then summary.is_redacted = true end
 	end
 
-	-- Compute non-sensitive Restore Preview Diff against current router state
-	local cur_nodes, cur_subs, cur_shunt = {}, {}, {}
+	-- Compute non-sensitive Restore Preview Diff (counts + named item highlights) against current router state
+	local function extract_block_opt(b, opt_key)
+		for _, ln in ipairs(b.lines or {}) do
+			local v = ln:match("^%s*option%s+" .. opt_key .. "%s+['\"]?(.-)['\"]?%s*$")
+			if v and v ~= "" then return v end
+		end
+		return nil
+	end
+	local cur_nodes, cur_subs, cur_shunt, cur_global = {}, {}, {}, {}
 	local cur_nodes_cnt, cur_subs_cnt, cur_shunt_cnt = 0, 0, 0
 	if fs.access("/etc/config/kwall") then
 		for _, b in ipairs(parse_uci_blocks(fs.readfile("/etc/config/kwall") or "")) do
 			local cat = classify_uci_block(b)
 			local key = (b.sname ~= "" and b.sname) or api.md5_string(table.concat(b.lines, "\n"))
-			if b.stype == "nodes" and cat == "nodes_subs" then
-				cur_nodes[key] = true
+			local lbl = extract_block_opt(b, "remarks") or extract_block_opt(b, "remark") or b.sname or "item"
+			if b.stype == "nodes" and (cat == "manual_nodes" or cat == "subscriptions") then
+				cur_nodes[key] = lbl
 				cur_nodes_cnt = cur_nodes_cnt + 1
 			elseif b.stype == "subscribe_list" then
-				cur_subs[key] = true
+				cur_subs[key] = lbl
 				cur_subs_cnt = cur_subs_cnt + 1
 			elseif b.stype == "simple_shunt_rule" then
-				cur_shunt[key] = true
+				cur_shunt[key] = lbl
 				cur_shunt_cnt = cur_shunt_cnt + 1
+			elseif b.stype == "global" then
+				cur_global.dns_mode = extract_block_opt(b, "v2ray_dns_mode") or extract_block_opt(b, "dns_mode") or ""
+				cur_global.fakedns = extract_block_opt(b, "remote_fakedns") or "0"
+			elseif b.stype == "global_forwarding" then
+				cur_global.engine = extract_block_opt(b, "proxy_engine") or "standard"
 			end
 		end
 	end
-	local bk_nodes, bk_subs, bk_shunt = {}, {}, {}
+	local bk_nodes, bk_subs, bk_shunt, bk_global = {}, {}, {}, {}
 	if is_safe_extracted_reg(pw_cfg) then
 		for _, b in ipairs(parse_uci_blocks(fs.readfile(pw_cfg) or "")) do
 			local cat = classify_uci_block(b)
 			local key = (b.sname ~= "" and b.sname) or api.md5_string(table.concat(b.lines, "\n"))
-			if b.stype == "nodes" and cat == "nodes_subs" then bk_nodes[key] = true
-			elseif b.stype == "subscribe_list" then bk_subs[key] = true
-			elseif b.stype == "simple_shunt_rule" then bk_shunt[key] = true end
+			local lbl = extract_block_opt(b, "remarks") or extract_block_opt(b, "remark") or b.sname or "item"
+			if b.stype == "nodes" and (cat == "manual_nodes" or cat == "subscriptions") then bk_nodes[key] = lbl
+			elseif b.stype == "subscribe_list" then bk_subs[key] = lbl
+			elseif b.stype == "simple_shunt_rule" then bk_shunt[key] = lbl
+			elseif b.stype == "global" then
+				bk_global.dns_mode = extract_block_opt(b, "v2ray_dns_mode") or extract_block_opt(b, "dns_mode") or ""
+				bk_global.fakedns = extract_block_opt(b, "remote_fakedns") or "0"
+			elseif b.stype == "global_forwarding" then
+				bk_global.engine = extract_block_opt(b, "proxy_engine") or "standard"
+			end
 		end
 	end
-	local function set_diff_counts(cur_s, bk_s)
-		local added, removed, kept = 0, 0, 0
-		for k, _ in pairs(bk_s) do
-			if cur_s[k] then kept = kept + 1 else added = added + 1 end
+	local diff_items = {}
+	local function push_diff_item(op, cat_lbl, name_txt)
+		if #diff_items < 10 and name_txt and name_txt ~= "" then
+			diff_items[#diff_items + 1] = { op = op, cat = cat_lbl, label = tostring(name_txt):sub(1, 64) }
 		end
-		for k, _ in pairs(cur_s) do
-			if not bk_s[k] then removed = removed + 1 end
+	end
+	local function set_diff_counts(cur_s, bk_s, cat_lbl, max_samples)
+		local added, removed, kept = 0, 0, 0
+		local add_s, rem_s = 0, 0
+		for k, lbl in pairs(bk_s) do
+			if cur_s[k] then
+				kept = kept + 1
+			else
+				added = added + 1
+				if add_s < max_samples then add_s = add_s + 1; push_diff_item("add", cat_lbl, lbl) end
+			end
+		end
+		for k, lbl in pairs(cur_s) do
+			if not bk_s[k] then
+				removed = removed + 1
+				if rem_s < max_samples then rem_s = rem_s + 1; push_diff_item("del", cat_lbl, lbl) end
+			end
 		end
 		return added, removed, kept
 	end
-	local n_add, n_rem, n_keep = set_diff_counts(cur_nodes, bk_nodes)
-	local s_add, s_rem = set_diff_counts(cur_subs, bk_subs)
-	local r_add, r_rem = set_diff_counts(cur_shunt, bk_shunt)
+	local r_add, r_rem = set_diff_counts(cur_shunt, bk_shunt, i18n.translate("Shunt Rule"), 3)
+	local s_add, s_rem = set_diff_counts(cur_subs, bk_subs, i18n.translate("Subscription"), 2)
+	local n_add, n_rem, n_keep = set_diff_counts(cur_nodes, bk_nodes, i18n.translate("Node"), 3)
+	if bk_global.dns_mode and cur_global.dns_mode and bk_global.dns_mode ~= "" and bk_global.dns_mode ~= cur_global.dns_mode then
+		push_diff_item("mod", "DNS", cur_global.dns_mode .. " → " .. bk_global.dns_mode)
+	end
+	if bk_global.engine and cur_global.engine and bk_global.engine ~= cur_global.engine then
+		push_diff_item("mod", i18n.translate("Engine"), cur_global.engine .. " → " .. bk_global.engine)
+	end
+	summary.diff_items = (#diff_items > 0) and diff_items or nil
 
 	local ok_su, simple_util = pcall(require, "luci.kwall.util_simple_shunt")
 	if ok_su and simple_util and simple_util.ensure_user_rule_files_migrated then
@@ -690,49 +844,81 @@ local function apply_extracted_backup(temp_dir, mods_str, node_mode)
 
 	local touched_client = false
 	local touched_server = false
+	local restore_report = {
+		skipped_empty_cats = {},
+		repairs = {},
+	}
 	local src_pw = temp_dir .. "/etc/config/kwall"
-
-	if is_safe_extracted_reg(src_pw) and (mods.nodes_subs or mods.shunt_rules or mods.dns_system) then
-		if mods.nodes_subs and mods.shunt_rules and mods.dns_system and node_mode == "replace" then
-			luci.sys.call("cp -f " .. util.shellquote(src_pw) .. " /etc/config/kwall")
-			touched_client = true
-		else
-			local cur_blocks = parse_uci_blocks(fs.readfile("/etc/config/kwall") or "")
-			local inc_blocks = parse_uci_blocks(fs.readfile(src_pw) or "")
-			local out_blocks = {}
-			local existing_names = {}
-
-			-- 1. Keep untouched categories (and existing nodes/subs when merging)
-			for _, cb in ipairs(cur_blocks) do
-				local cat = classify_uci_block(cb)
-				if not mods[cat] then
-					out_blocks[#out_blocks + 1] = cb
-					if cb.sname ~= "" then existing_names[cb.sname] = true end
-				elseif cat == "nodes_subs" and node_mode == "merge" then
-					out_blocks[#out_blocks + 1] = cb
-					if cb.sname ~= "" then existing_names[cb.sname] = true end
-				end
-			end
-
-			-- 2. Inject selected incoming categories
-			for _, ib in ipairs(inc_blocks) do
-				local cat = classify_uci_block(ib)
-				if mods[cat] then
-					if cat == "nodes_subs" and node_mode == "merge" then
-						if ib.sname == "" or not existing_names[ib.sname] then
-							out_blocks[#out_blocks + 1] = ib
-							if ib.sname ~= "" then existing_names[ib.sname] = true end
-						end
-					else
-						out_blocks[#out_blocks + 1] = ib
-					end
-				end
-			end
-
-			-- Ensure global node pointer remains valid if nodes_subs wasn't restored or active node disappeared
-			fs.writefile("/etc/config/kwall", serialize_uci_blocks(out_blocks))
-			touched_client = true
+	local bk_has_rule_files = false
+	for _, bf in ipairs(backup_files) do
+		if bf:find("^/etc/kwall/rules/") and is_safe_extracted_reg(temp_dir .. bf) then
+			bk_has_rule_files = true
+			break
 		end
+	end
+
+	if is_safe_extracted_reg(src_pw) and (mods.manual_nodes or mods.subscriptions or mods.shunt_rules or mods.dns_system) then
+		local cur_blocks = parse_uci_blocks(fs.readfile("/etc/config/kwall") or "")
+		local inc_blocks = parse_uci_blocks(fs.readfile(src_pw) or "")
+
+		-- Empty-Category Overwrite Guard: count incoming & current blocks per category
+		local inc_cnt = { manual_nodes = 0, subscriptions = 0, shunt_rules = 0, dns_system = 0 }
+		local cur_cnt = { manual_nodes = 0, subscriptions = 0, shunt_rules = 0, dns_system = 0 }
+		for _, ib in ipairs(inc_blocks) do
+			local ic = classify_uci_block(ib)
+			inc_cnt[ic] = (inc_cnt[ic] or 0) + 1
+		end
+		for _, cb in ipairs(cur_blocks) do
+			local cc = classify_uci_block(cb)
+			cur_cnt[cc] = (cur_cnt[cc] or 0) + 1
+		end
+
+		local eff_mods = {}
+		for k, v in pairs(mods) do eff_mods[k] = v end
+		for _, cat_k in ipairs({ "manual_nodes", "subscriptions", "shunt_rules", "dns_system" }) do
+			if eff_mods[cat_k] and (inc_cnt[cat_k] or 0) == 0 and (cur_cnt[cat_k] or 0) > 0 then
+				if not (cat_k == "shunt_rules" and bk_has_rule_files) then
+					eff_mods[cat_k] = false
+					restore_report.skipped_empty_cats[#restore_report.skipped_empty_cats + 1] = cat_k
+				end
+			end
+		end
+
+		local out_blocks = {}
+		local existing_names = {}
+		local is_node_cat = { manual_nodes = true, subscriptions = true }
+
+		-- 1. Keep untouched/empty-guarded categories (and existing nodes/subs when merging)
+		for _, cb in ipairs(cur_blocks) do
+			local cat = classify_uci_block(cb)
+			if not eff_mods[cat] then
+				out_blocks[#out_blocks + 1] = cb
+				if cb.sname ~= "" then existing_names[cb.sname] = true end
+			elseif is_node_cat[cat] and node_mode == "merge" then
+				out_blocks[#out_blocks + 1] = cb
+				if cb.sname ~= "" then existing_names[cb.sname] = true end
+			end
+		end
+
+		-- 2. Inject selected non-empty incoming categories
+		for _, ib in ipairs(inc_blocks) do
+			local cat = classify_uci_block(ib)
+			if eff_mods[cat] then
+				if is_node_cat[cat] and node_mode == "merge" then
+					if ib.sname == "" or not existing_names[ib.sname] then
+						out_blocks[#out_blocks + 1] = ib
+						if ib.sname ~= "" then existing_names[ib.sname] = true end
+					end
+				else
+					out_blocks[#out_blocks + 1] = ib
+				end
+			end
+		end
+
+		-- 3. Auto-repair dangling global node, simpleshunt default_node & shunt rule pointers
+		restore_report.repairs = repair_dangling_node_pointers(out_blocks)
+		fs.writefile("/etc/config/kwall", serialize_uci_blocks(out_blocks))
+		touched_client = true
 	end
 
 	if mods.shunt_rules then
@@ -769,7 +955,7 @@ local function apply_extracted_backup(temp_dir, mods_str, node_mode)
 	if touched_server then
 		luci.sys.call('(/etc/init.d/kwall_server restart) </dev/null >/dev/null 2>&1 &')
 	end
-	return touched_client or touched_server
+	return touched_client or touched_server, restore_report
 end
 
 local function create_backup()
@@ -833,6 +1019,12 @@ local function inspect_backup()
 			stage_token = token
 		end
 
+		local ok_tar, tar_err = api.verify_tar_gz_safe(file_path)
+		if not ok_tar then
+			api.remove(file_path)
+			result = { status = "error", message = tar_err }
+			return
+		end
 		local temp_dir = "/tmp/kwl_inspect_" .. api.gen_random_char(6)
 		fs.mkdirr(temp_dir)
 		local rc = luci.sys.call("tar -xzf " .. util.shellquote(file_path) .. " -C " .. util.shellquote(temp_dir) .. " >/dev/null 2>&1")
@@ -882,7 +1074,13 @@ local function restore_backup()
 			return
 		end
 
-		luci.sys.call("echo '' > /tmp/log/kwall.log")
+		local ok_tar, tar_err = api.verify_tar_gz_safe(file_path)
+		if not ok_tar then
+			api.remove(file_path)
+			result = { status = "error", message = tar_err }
+			return
+		end
+		fs.mkdirr("/tmp/log"); luci.sys.call("echo '' > /tmp/log/kwall.log")
 		api.log(" * KWall 备份文件校验通过…")
 		local temp_dir = "/tmp/kwall_bak_" .. api.gen_random_char(5)
 		fs.mkdirr(temp_dir)
@@ -893,8 +1091,28 @@ local function restore_backup()
 					api.log(" * 备份文件由 KWall " .. ver .. " 生成。")
 				end
 			end
-			apply_extracted_backup(temp_dir, mods_str, node_mode)
-			result = { status = "success", message = "Upload completed" }
+			local prev_wd_url = uci_get("@global[0]", "webdav_url")
+			local prev_wd_usr = uci_get("@global[0]", "webdav_user")
+			local prev_wd_pwd = uci_get("@global[0]", "webdav_password")
+			local prev_wd_dir = uci_get("@global[0]", "webdav_dir")
+			local _, rep_info = apply_extracted_backup(temp_dir, mods_str, node_mode)
+			local cur_wd = require("luci.model.uci").cursor()
+			local wd_restored = false
+			if prev_wd_url and prev_wd_url ~= "" then
+				local now_u = cur_wd:get(c_config, "@global[0]", "webdav_url")
+				if not now_u or now_u == "" or now_u == "REDACTED" then
+					cur_wd:set(c_config, "@global[0]", "webdav_url", prev_wd_url)
+					if prev_wd_usr and prev_wd_usr ~= "" then cur_wd:set(c_config, "@global[0]", "webdav_user", prev_wd_usr) end
+					if prev_wd_pwd and prev_wd_pwd ~= "" then cur_wd:set(c_config, "@global[0]", "webdav_password", prev_wd_pwd) end
+					if prev_wd_dir and prev_wd_dir ~= "" then cur_wd:set(c_config, "@global[0]", "webdav_dir", prev_wd_dir) end
+					wd_restored = true
+				end
+			end
+			if wd_restored then cur_wd:save(c_config); cur_wd:commit(c_config) end
+			if api.migrate_legacy_configs then
+				pcall(api.migrate_legacy_configs)
+			end
+			result = { status = "success", message = "Upload completed", report = rep_info }
 		else
 			api.log(" * KWall 备份文件解压失败，请重试！")
 			result = { status = "error", message = "Decompression failed" }
@@ -940,6 +1158,11 @@ local function snapshot_action()
 			http_write_json({ ok = false, message = i18n.translate("Snapshot not found.") })
 			return
 		end
+		local ok_tar, tar_err = api.verify_tar_gz_safe(full)
+		if not ok_tar then
+			http_write_json({ ok = false, message = tar_err })
+			return
+		end
 		local token = "kwl_stage_" .. api.gen_random_char(10)
 		local stage_p = "/tmp/" .. token
 		luci.sys.call("cp -f " .. util.shellquote(full) .. " " .. util.shellquote(stage_p))
@@ -959,7 +1182,7 @@ local function reset_config()
 	save_auto_snapshot("pre_reset_" .. tostring(type or "all"), false)
 	if type == "client" then
 		uci:revert(c_config)
-		luci.sys.call("echo '' > /tmp/log/kwall.log")
+		fs.mkdirr("/tmp/log"); luci.sys.call("echo '' > /tmp/log/kwall.log")
 		luci.sys.call('/etc/init.d/kwall stop')
 		if luci.sys.call('[ -s "/usr/share/kwall/0_default_config" ]') == 0 then
 			luci.sys.call('cp -f /usr/share/kwall/0_default_config /etc/config/kwall')
@@ -1030,9 +1253,10 @@ local function flush_set()
 		api.sh_uci_set(c_config, "@global[0]", "flush_set", "1", true)
 	end
 	if redirect == "1" then
-		local ref = http.getenv("HTTP_REFERER") or ""
+		local ref = (http.getenv("HTTP_REFERER") or ""):gsub("[\r\n]", "")
 		local ref_path = ref:match("^https?://[^/]+(/.*)$") or ref
-		if ref_path ~= "" and ref_path:find("/" .. appname, 1, true) and not ref_path:find("/" .. appname .. "/log", 1, true) then
+		if ref_path ~= "" and ref_path:sub(1, 1) == "/" and ref_path:sub(2, 2) ~= "/"
+			and ref_path:find("/" .. appname, 1, true) and not ref_path:find("/" .. appname .. "/log", 1, true) then
 			http.redirect(ref_path)
 		else
 			http.redirect(api.url("settings"))
@@ -1042,28 +1266,6 @@ end
 
 M.update_config = update_config
 M.update_rules = update_rules
-
-local function ipv4_to_u32(ip)
-	local a, b, c, d = tostring(ip or ""):match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
-	a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
-	if not (a and b and c and d and a <= 255 and b <= 255 and c <= 255 and d <= 255) then return nil end
-	return ((a * 256 + b) * 256 + c) * 256 + d
-end
-
-local function ipv4_in_cidr(ip_u32, cidr)
-	if not ip_u32 then return false end
-	local net_s, pfx_s = tostring(cidr or ""):match("^([^/]+)/(%d+)$")
-	if not net_s then
-		local single = ipv4_to_u32(cidr)
-		return single ~= nil and single == ip_u32
-	end
-	local pfx = tonumber(pfx_s)
-	local net_u32 = ipv4_to_u32(net_s)
-	if not net_u32 or not pfx or pfx < 0 or pfx > 32 then return false end
-	if pfx == 0 then return true end
-	local step = 2 ^ (32 - pfx)
-	return math.floor(ip_u32 / step) == math.floor(net_u32 / step)
-end
 
 local function expand_ipv6_groups(ip6)
 	local s = tostring(ip6 or ""):lower():gsub("^%[", ""):gsub("%]$", "")
@@ -1177,17 +1379,17 @@ local function fetch_srs_on_demand(ident)
 	else
 		urls = { jsd, ghp, raw_gh }
 	end
-	local socks_p = api.get_cache_var("GLOBAL_SOCKS_port")
+	local socks_srv = api.get_cache_var("GLOBAL_SOCKS_server")
 	for _, u in ipairs(urls) do
 		local cmd
-		if socks_p and socks_p ~= "" and u == raw_gh then
-			cmd = string.format("curl -fsSL --connect-timeout 6 --max-time 20 -x socks5h://127.0.0.1:%s %s -o %s >/dev/null 2>&1",
-				util.shellquote(socks_p), util.shellquote(u), util.shellquote(tmp))
+		if socks_srv and socks_srv ~= "" and u == raw_gh then
+			cmd = string.format("curl -fsSL --connect-timeout 6 --max-time 20 -x %s %s -o %s >/dev/null 2>&1",
+				util.shellquote("socks5h://" .. socks_srv), util.shellquote(u), util.shellquote(tmp))
 		else
 			cmd = string.format("curl -fsSL --connect-timeout 6 --max-time 20 %s -o %s >/dev/null 2>&1",
 				util.shellquote(u), util.shellquote(tmp))
 		end
-		if luci.sys.call(cmd) == 0 and (fs.stat(tmp, "size") or 0) > 16 then
+		if luci.sys.call(cmd) == 0 and api.validate_srs_or_json_ruleset and api.validate_srs_or_json_ruleset(tmp, "binary") then
 			os.rename(tmp, dst)
 			return dst, nil
 		end
@@ -1236,21 +1438,30 @@ local function srs_inspector()
 		if type(iter) ~= "function" then
 			return orphans, 0
 		end
-		-- Collect geosite:<tag> references from user custom lists & simple_shunt_rule inline domain_list
+		-- Collect geosite:<tag> and geoip:<tag> references from user custom lists & simple_shunt_rule inline domains/ip_cidrs
 		local active_geosite_tags = { cn = true }
 		local active_geoip_tags = { cn = true, private = true }
 		for _, fn in ipairs({ "direct_host", "proxy_host", "block_host" }) do
 			local txt = fs.readfile("/etc/kwall/rules/" .. fn) or ""
-			for tag in txt:gmatch("geosite:([%w!@%.%_%-]+)") do
+			for tag in txt:gmatch("geosite[/:]([%w!@%.%_%-]+)") do
 				active_geosite_tags[tag:lower()] = true
+			end
+		end
+		for _, fn in ipairs({ "direct_ip", "proxy_ip", "block_ip" }) do
+			local txt = fs.readfile("/etc/kwall/rules/" .. fn) or ""
+			for tag in txt:gmatch("geoip[/:]([%w!@%.%_%-]+)") do
+				active_geoip_tags[tag:lower()] = true
 			end
 		end
 		local active_clash_stems = {}
 		uci_foreach("simple_shunt_rule", function(r)
-			local dl = r.domain_list
-			if type(dl) == "table" then dl = table.concat(dl, "\n") end
-			for tag in tostring(dl or ""):gmatch("geosite:([%w!@%.%_%-]+)") do
-				active_geosite_tags[tag:lower()] = true
+			for _, dtok in ipairs(simple_util.to_array(r.domains)) do
+				local tag = tostring(dtok or ""):match("^%s*geosite[/:]([%w!@%.%_%-]+)")
+				if tag then active_geosite_tags[tag:lower()] = true end
+			end
+			for _, itok in ipairs(simple_util.to_array(r.ip_cidrs)) do
+				local tag = tostring(itok or ""):match("^%s*geoip[/:]([%w!@%.%_%-]+)")
+				if tag then active_geoip_tags[tag:lower()] = true end
 			end
 			for _, rsu in ipairs(simple_util.to_array(r.rule_set_urls)) do
 				local cu = api.trim(rsu)
@@ -1887,9 +2098,6 @@ M.server_status = server_status
 M.server_log = server_log
 M.server_get_log = server_get_log
 M.server_clear_log = server_clear_log
-M.com_check = com_check
-M.com_update = com_update
-M.com_version = com_version
 M.create_backup = create_backup
 M.inspect_backup = inspect_backup
 M.restore_backup = restore_backup
@@ -1897,279 +2105,431 @@ M.snapshot_action = snapshot_action
 M.save_auto_snapshot = save_auto_snapshot
 M.reset_config = reset_config
 
-local PANEL_DL_LOCK = "/tmp/kwl_panel_dl.lock"
-local PANEL_DL_LOG = "/tmp/kwl_panel_dl.log"
+-- Zero-dependency `curl -K` WebDAV Cloud Backup & Restore (0600 ephemeral config, zero `ps` password exposure)
+local function escape_curl_cfg_str(s)
+	return tostring(s or ""):gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\r", ""):gsub("\n", "")
+end
 
-local function install_panel_zip_file(zip_path)
-	if not zip_path or not fs.access(zip_path) then
-		return false, i18n.translate("Panel archive file not found.")
+local function normalize_webdav_base_and_dir(raw_url, raw_dir)
+	local u = api.trim(tostring(raw_url or ""))
+	if not u:lower():match("^https?://[^/%s]+") then
+		return nil, nil, i18n.translate("WebDAV URL must start with https:// or http://")
 	end
-	local fh = io.open(zip_path, "rb")
-	local magic = fh and fh:read(4) or ""
-	if fh then fh:close() end
-	if magic:sub(1, 2) ~= "PK" then
-		return false, i18n.translate("Invalid ZIP archive (missing PK magic header; mirror may have returned an HTML error page).")
+	u = u:gsub("/+$", "")
+	local d = api.trim(tostring(raw_dir or "")):gsub("^/+", ""):gsub("/+$", ""):gsub("%.%.", "")
+	if d == "" then d = "KWall_Backup" end
+	if not d:match("^[%w_%-%.%/]+$") then
+		return nil, nil, i18n.translate("WebDAV directory name contains unsupported characters.")
 	end
+	return u, d, nil
+end
 
-	-- Determine target storage with <25MB /overlay flash safety guard
-	local free_etc_kb = tonumber(api.trim(luci.sys.exec("df -Pk /etc 2>/dev/null | awk 'NR==2{print $4}'") or "")) or 999999
-	local target_dir = "/etc/" .. c_config .. "/ui"
-	local storage_mode = "flash"
-	if free_etc_kb > 0 and free_etc_kb < 25600 then
-		target_dir = "/tmp/" .. c_config .. "_ui"
-		storage_mode = "tmp"
-	end
+local function exec_webdav_curl(opts)
+	local cfg_file = "/tmp/kwl_wd_cfg_" .. tostring(nixio.getpid() or "0") .. "_" .. api.gen_random_char(6)
+	local out_file = opts.out_file or ("/tmp/kwl_wd_out_" .. api.gen_random_char(6))
+	local own_out = (opts.out_file == nil)
 
-	local work = "/tmp/kwl_ui_unpack_" .. api.gen_random_char(6)
-	fs.mkdirr(work .. "/ext")
-	local unz_rc = luci.sys.call(string.format(
-		"(unzip -oq %s -d %s || busybox unzip -oq %s -d %s || python3 -m zipfile -e %s %s) >/dev/null 2>&1",
-		util.shellquote(zip_path), util.shellquote(work .. "/ext"),
-		util.shellquote(zip_path), util.shellquote(work .. "/ext"),
-		util.shellquote(zip_path), util.shellquote(work .. "/ext")
-	))
-	if unz_rc ~= 0 then
-		api.remove(work)
-		return false, i18n.translate("Failed to extract ZIP archive (ensure unzip is installed or upload a valid Zashboard dist.zip).")
-	end
-
-	-- Walk down single-directory wrapper (e.g. dist/index.html) up to depth 3
-	local src_dir = work .. "/ext"
-	for _ = 1, 3 do
-		if fs.access(src_dir .. "/index.html") then break end
-		local sub_dirs = {}
-		local other_files = 0
-		local diter = fs.dir(src_dir)
-		if type(diter) == "function" then
-			for fn in diter do
-				if fn ~= "__MACOSX" and fn ~= ".DS_Store" then
-					local st = fs.stat(src_dir .. "/" .. fn)
-					if st and st.type == "dir" then
-						sub_dirs[#sub_dirs + 1] = src_dir .. "/" .. fn
-					elseif st then
-						other_files = other_files + 1
-					end
-				end
-			end
-		end
-		if #sub_dirs == 1 and other_files == 0 then
-			src_dir = sub_dirs[1]
+	local function run_once(proxy_url)
+		local lines = {
+			'url = "' .. escape_curl_cfg_str(opts.url) .. '"',
+			'user = "' .. escape_curl_cfg_str((opts.user or "") .. ":" .. (opts.password or "")) .. '"',
+			'connect-timeout = 8',
+			'max-time = ' .. tostring(tonumber(opts.max_time) or 30),
+			'location',
+			'silent',
+			'show-error',
+		}
+		if proxy_url and proxy_url ~= "" then
+			lines[#lines + 1] = 'proxy = "' .. escape_curl_cfg_str(proxy_url) .. '"'
 		else
-			break
+			lines[#lines + 1] = 'noproxy = "*"'
+		end
+		if opts.method and opts.method ~= "" then
+			lines[#lines + 1] = 'request = "' .. escape_curl_cfg_str(opts.method) .. '"'
+		end
+		for _, h in ipairs(opts.headers or {}) do
+			lines[#lines + 1] = 'header = "' .. escape_curl_cfg_str(h) .. '"'
+		end
+		if opts.upload_file then
+			lines[#lines + 1] = 'upload-file = "' .. escape_curl_cfg_str(opts.upload_file) .. '"'
+		end
+		lines[#lines + 1] = 'output = "' .. escape_curl_cfg_str(out_file) .. '"'
+		lines[#lines + 1] = 'write-out = "%{http_code}"'
+
+		fs.writefile(cfg_file, table.concat(lines, "\n") .. "\n")
+		pcall(fs.chmod, cfg_file, 0600)
+		local raw_w = luci.sys.exec("/usr/bin/curl -K " .. util.shellquote(cfg_file) .. " 2>/dev/null; printf ':%s' $?") or ""
+		pcall(api.remove, cfg_file)
+		local hcode, rc = raw_w:match("^(%d*):(%d+)%s*$")
+		return tonumber(rc) or 1, tonumber(hcode) or 0
+	end
+
+	-- Dual-path resilience: Direct first, automatic fallback to active local SOCKS5 proxy on transport failure
+	local rc, hcode = run_once(nil)
+	if (rc ~= 0 or hcode == 0) and api.get_cache_var("ENABLED_DEFAULT_ACL") == "1" then
+		local gs = api.trim(tostring(api.get_cache_var("GLOBAL_SOCKS_server") or ""))
+		if gs ~= "" then
+			rc, hcode = run_once("socks5h://" .. gs)
 		end
 	end
 
-	if not fs.access(src_dir .. "/index.html") then
-		api.remove(work)
-		return false, i18n.translate("index.html not found inside archive; please upload a compiled frontend bundle (e.g. Zashboard dist.zip).")
+	local body = ""
+	if own_out then
+		if fs.access(out_file) then body = fs.readfile(out_file) or "" end
+		pcall(api.remove, out_file)
 	end
-
-	local parent_dir = target_dir:match("^(.*)/[^/]+$") or "/etc/kwall"
-	fs.mkdirr(parent_dir)
-	local new_dir = target_dir .. ".new"
-	local bak_dir = target_dir .. ".bak"
-	api.remove(new_dir)
-	fs.mkdirr(new_dir)
-	if luci.sys.call("cp -a " .. util.shellquote(src_dir) .. "/. " .. util.shellquote(new_dir) .. "/ >/dev/null 2>&1") ~= 0 or not fs.access(new_dir .. "/index.html") then
-		api.remove(new_dir)
-		api.remove(work)
-		return false, i18n.translate("Failed to write panel files (check available storage space).")
-	end
-	api.remove(work)
-	api.remove(bak_dir)
-	if fs.access(target_dir) then
-		os.rename(target_dir, bak_dir)
-	end
-	if not os.rename(new_dir, target_dir) or not fs.access(target_dir .. "/index.html") then
-		api.remove(target_dir)
-		api.remove(new_dir)
-		if fs.access(bak_dir) then os.rename(bak_dir, target_dir) end
-		return false, i18n.translate("Atomic directory swap failed; kept previous panel intact.")
-	end
-	api.remove(bak_dir)
-
-	api.ensure_clash_ui_secret()
-	uci_set("@global[0]", "clash_web_ui", "1")
-	uci_save(true)
-	if uci_get("@global[0]", "enabled") == "1" then
-		luci.sys.call("(/usr/share/kwall/app.sh try_hot_reload || /etc/init.d/kwall reload) </dev/null >/dev/null 2>&1 &")
-	end
-	return true, storage_mode
+	return rc, hcode, body
 end
 
-local function is_panel_dl_running()
-	local pid_f = PANEL_DL_LOCK .. "/pid"
-	if not fs.access(pid_f) then return false end
-	local pid = api.trim(fs.readfile(pid_f) or "")
-	if pid:match("^%d+$") and fs.access("/proc/" .. pid) then
-		return true
-	end
-	api.remove(PANEL_DL_LOCK)
-	return false
+local function get_saved_webdav_creds(form_override)
+	local raw_url = form_override and http.formvalue("webdav_url") or nil
+	local raw_usr = form_override and http.formvalue("webdav_user") or nil
+	local raw_pwd = form_override and http.formvalue("webdav_password") or nil
+	local raw_dir = form_override and http.formvalue("webdav_dir") or nil
+
+	local url = api.trim((raw_url and raw_url ~= "") and raw_url or (uci_get("@global[0]", "webdav_url") or ""))
+	local usr = api.trim((raw_usr and raw_usr ~= "") and raw_usr or (uci_get("@global[0]", "webdav_user") or ""))
+	local pwd = (raw_pwd and raw_pwd ~= "" and raw_pwd ~= "********") and raw_pwd or (uci_get("@global[0]", "webdav_password") or "")
+	local dir = api.trim((raw_dir and raw_dir ~= "") and raw_dir or (uci_get("@global[0]", "webdav_dir") or "KWall_Backup"))
+	return url, usr, pwd, dir
 end
 
-local function clash_panel_action()
-	local act = api.trim(http.formvalue("act") or "status")
-
-	if act == "status" then
-		local st = api.get_clash_web_ui_state()
-		local sz_kb = 0
-		if st.installed and st.dir then
-			sz_kb = tonumber(api.trim(luci.sys.exec("du -sk " .. util.shellquote(st.dir) .. " 2>/dev/null | awk '{print $1}'") or "")) or 0
+local function parse_webdav_propfind_xml(xml_body, dir_name)
+	local list = {}
+	local seen = {}
+	for resp in tostring(xml_body or ""):gmatch("<[%w_:]*response[^>]*>(.-)</[%w_:]*response>") do
+		local href = resp:match("<[%w_:]*href[^>]*>(.-)</[%w_:]*href>") or ""
+		href = api.UrlDecode(api.trim(href))
+		local fname = href:match("([^/]+%.tar%.gz)$")
+		if fname and fname:match("^[%w_%-%.]+%.tar%.gz$") and not seen[fname] then
+			seen[fname] = true
+			local sz_str = resp:match("<[%w_:]*getcontentlength[^>]*>(%d+)</[%w_:]*getcontentlength>")
+			local lm_str = resp:match("<[%w_:]*getlastmodified[^>]*>(.-)</[%w_:]*getlastmodified>") or ""
+			list[#list + 1] = {
+				name = fname,
+				size = tonumber(sz_str) or 0,
+				last_modified = api.trim(lm_str),
+			}
 		end
-		local dl_running = is_panel_dl_running()
-		local dl_log = fs.access(PANEL_DL_LOG) and api.trim(luci.sys.exec("tail -n 6 " .. util.shellquote(PANEL_DL_LOG) .. " 2>/dev/null") or "") or ""
+	end
+	table.sort(list, function(a, b) return a.name > b.name end)
+	return list
+end
+
+local function webdav_action()
+	local act = api.trim(http.formvalue("act") or "get_config")
+	if act == "get_config" then
+		local u, usr, pwd, d = get_saved_webdav_creds(false)
 		http_write_json({
 			ok = true,
-			installed = st.installed,
-			storage = st.storage,
-			size_kb = sz_kb,
-			lan_enabled = st.lan_enabled,
-			api_port = st.api_port,
-			secret = st.secret,
-			running = st.running,
-			downloading = dl_running,
-			log_tail = dl_log,
+			webdav_url = u,
+			webdav_user = usr,
+			has_password = (pwd ~= ""),
+			webdav_dir = (d ~= "" and d or "KWall_Backup"),
 		})
 		return
 	end
 
-	if act == "toggle_lan" then
-		local en = (http.formvalue("enable") == "1") and "1" or "0"
-		if en == "1" then api.ensure_clash_ui_secret() end
-		uci_set("@global[0]", "clash_web_ui", en)
-		uci_save(true)
-		if uci_get("@global[0]", "enabled") == "1" then
-			luci.sys.call("(/usr/share/kwall/app.sh try_hot_reload || /etc/init.d/kwall reload) </dev/null >/dev/null 2>&1 &")
-		end
-		http_write_json({ ok = true, lan_enabled = (en == "1") })
+	local raw_u, usr, pwd, raw_d = get_saved_webdav_creds(true)
+	if raw_u == "" or usr == "" or pwd == "" then
+		http_write_json({ ok = false, message = i18n.translate("Please fill in WebDAV Server URL, Username, and Password first.") })
+		return
+	end
+	local base_u, dir_d, u_err = normalize_webdav_base_and_dir(raw_u, raw_d)
+	if not base_u then
+		http_write_json({ ok = false, message = u_err })
 		return
 	end
 
-	if act == "remove" then
-		api.remove("/etc/" .. c_config .. "/ui")
-		api.remove("/tmp/" .. c_config .. "_ui")
-		uci_set("@global[0]", "clash_web_ui", "0")
-		uci_save(true)
-		if uci_get("@global[0]", "enabled") == "1" then
-			luci.sys.call("(/usr/share/kwall/app.sh try_hot_reload || /etc/init.d/kwall reload) </dev/null >/dev/null 2>&1 &")
+	-- Persist credentials when saving or testing
+	if act == "save_and_test" or http.formvalue("save_creds") == "1" then
+		local cur = require("luci.model.uci").cursor()
+		cur:set(c_config, "@global[0]", "webdav_url", base_u)
+		cur:set(c_config, "@global[0]", "webdav_user", usr)
+		cur:set(c_config, "@global[0]", "webdav_password", pwd)
+		cur:set(c_config, "@global[0]", "webdav_dir", dir_d)
+		cur:save(c_config)
+		cur:commit(c_config)
+	end
+
+	local dir_url = base_u .. "/" .. dir_d .. "/"
+
+	-- Ensure remote directory exists (MKCOL returns 201 Created or 405/301/200 if already exists)
+	local function ensure_remote_dir()
+		local cur_u = base_u
+		for seg in dir_d:gmatch("[^/]+") do
+			cur_u = cur_u .. "/" .. seg
+			exec_webdav_curl({ url = cur_u .. "/", user = usr, password = pwd, method = "MKCOL", max_time = 12 })
+		end
+	end
+
+	if act == "save_and_test" then
+		ensure_remote_dir()
+		local probe_f = "/tmp/kwl_wd_probe_" .. api.gen_random_char(5)
+		fs.writefile(probe_f, "kwall-webdav-ok\n")
+		local probe_u = dir_url .. ".kwall_probe_test"
+		local rc, hc = exec_webdav_curl({ url = probe_u, user = usr, password = pwd, upload_file = probe_f, max_time = 15 })
+		pcall(api.remove, probe_f)
+		if rc ~= 0 or hc < 200 or hc >= 300 then
+			http_write_json({
+				ok = false,
+				message = string.format(i18n.translate("WebDAV connection or write check failed (HTTP %s). Verify URL, App Password, and directory permissions."), tostring(hc > 0 and hc or rc)),
+			})
+			return
+		end
+		exec_webdav_curl({ url = probe_u, user = usr, password = pwd, method = "DELETE", max_time = 10 })
+		http_write_json({ ok = true, message = i18n.translate("WebDAV read/write check passed and configuration saved.") })
+		return
+	elseif act == "upload" then
+		ensure_remote_dir()
+		local snap_name = save_auto_snapshot("cloud", true)
+		if not snap_name or not fs.access(SNAPSHOT_DIR .. "/" .. snap_name) then
+			http_write_json({ ok = false, message = i18n.translate("Failed to create local backup archive for upload.") })
+			return
+		end
+		local host_lbl = api.trim(luci.sys.exec("uci -q get system.@system[0].hostname 2>/dev/null") or "OpenWrt"):gsub("[^%w_%-]", "")
+		if host_lbl == "" then host_lbl = "OpenWrt" end
+		local remote_name = string.format("kwall-%s-%s.tar.gz", host_lbl, os.date("%Y%m%d-%H%M%S"))
+		local rc, hc = exec_webdav_curl({
+			url = dir_url .. remote_name,
+			user = usr,
+			password = pwd,
+			upload_file = SNAPSHOT_DIR .. "/" .. snap_name,
+			max_time = 45,
+		})
+		if rc ~= 0 or hc < 200 or hc >= 300 then
+			http_write_json({
+				ok = false,
+				message = string.format(i18n.translate("Cloud upload failed (HTTP %s)."), tostring(hc > 0 and hc or rc)),
+			})
+			return
+		end
+		local _, lhc, xml_b = exec_webdav_curl({
+			url = dir_url,
+			user = usr,
+			password = pwd,
+			method = "PROPFIND",
+			headers = { "Depth: 1" },
+			max_time = 18,
+		})
+		local items = (lhc >= 200 and lhc < 300) and parse_webdav_propfind_xml(xml_b, dir_d) or {}
+		http_write_json({ ok = true, uploaded = remote_name, list = items })
+		return
+	elseif act == "list" then
+		ensure_remote_dir()
+		local rc, hc, xml_b = exec_webdav_curl({
+			url = dir_url,
+			user = usr,
+			password = pwd,
+			method = "PROPFIND",
+			headers = { "Depth: 1" },
+			max_time = 18,
+		})
+		if rc ~= 0 or hc < 200 or hc >= 300 then
+			http_write_json({
+				ok = false,
+				message = string.format(i18n.translate("Failed to list WebDAV directory (HTTP %s)."), tostring(hc > 0 and hc or rc)),
+			})
+			return
+		end
+		http_write_json({ ok = true, list = parse_webdav_propfind_xml(xml_b, dir_d) })
+		return
+	elseif act == "stage_cloud" then
+		local fname = api.trim(http.formvalue("name") or "")
+		if not fname:match("^[%w_%-%.]+%.tar%.gz$") or fname:find("%.%.") then
+			http_write_json({ ok = false, message = i18n.translate("Invalid cloud backup filename.") })
+			return
+		end
+		local token = "kwl_stage_" .. api.gen_random_char(10)
+		local stage_p = "/tmp/" .. token
+		local rc, hc = exec_webdav_curl({
+			url = dir_url .. fname,
+			user = usr,
+			password = pwd,
+			out_file = stage_p,
+			max_time = 45,
+		})
+		if rc ~= 0 or hc < 200 or hc >= 300 or not fs.access(stage_p) then
+			pcall(api.remove, stage_p)
+			http_write_json({ ok = false, message = i18n.translate("Failed to download cloud backup archive.") })
+			return
+		end
+		local ok_tar, tar_err = api.verify_tar_gz_safe(stage_p)
+		if not ok_tar then
+			pcall(api.remove, stage_p)
+			http_write_json({ ok = false, message = tar_err })
+			return
+		end
+		local temp_dir = "/tmp/kwl_wds_ins_" .. api.gen_random_char(5)
+		fs.mkdirr(temp_dir)
+		if luci.sys.call("tar -xzf " .. util.shellquote(stage_p) .. " -C " .. util.shellquote(temp_dir) .. " >/dev/null 2>&1") ~= 0 then
+			pcall(api.remove, temp_dir)
+			pcall(api.remove, stage_p)
+			http_write_json({ ok = false, message = i18n.translate("Downloaded cloud archive is corrupt or not a valid tar.gz backup.") })
+			return
+		end
+		local summary = inspect_extracted_dir(temp_dir)
+		pcall(api.remove, temp_dir)
+		http_write_json({ ok = true, status = "ready", stage_token = token, summary = summary, cloud_name = fname })
+		return
+	elseif act == "delete_cloud" then
+		local fname = api.trim(http.formvalue("name") or "")
+		if not fname:match("^[%w_%-%.]+%.tar%.gz$") or fname:find("%.%.") then
+			http_write_json({ ok = false, message = i18n.translate("Invalid cloud backup filename.") })
+			return
+		end
+		local rc, hc = exec_webdav_curl({
+			url = dir_url .. fname,
+			user = usr,
+			password = pwd,
+			method = "DELETE",
+			max_time = 15,
+		})
+		if rc ~= 0 or (hc ~= 200 and hc ~= 204 and hc ~= 404) then
+			http_write_json({ ok = false, message = string.format(i18n.translate("Failed to delete cloud backup (HTTP %s)."), tostring(hc)) })
+			return
 		end
 		http_write_json({ ok = true })
 		return
 	end
-
-	if act == "upload_chunk" then
-		local chunk = http.formvalue("chunk")
-		local chunk_idx = tonumber(http.formvalue("chunk_index") or "-1")
-		local total_chunks = tonumber(http.formvalue("total_chunks") or "-1")
-		local token = api.trim(http.formvalue("upload_id") or "")
-		if not chunk or chunk_idx < 0 or total_chunks < 1 then
-			http_write_json({ ok = false, message = "Missing upload chunk" })
-			return
-		end
-		if not token:match("^kwl_uiup_[%w]+$") then
-			token = "kwl_uiup_" .. api.gen_random_char(10)
-		end
-		local stage_zip = "/tmp/" .. token .. ".zip"
-		local decoded = nixio.bin.b64decode(chunk)
-		if not decoded then
-			api.remove(stage_zip)
-			http_write_json({ ok = false, message = "Base64 decode error" })
-			return
-		end
-		if ((fs.stat(stage_zip, "size") or 0) + #decoded) > 26214400 then
-			api.remove(stage_zip)
-			http_write_json({ ok = false, message = i18n.translate("Archive exceeds 25 MB safety limit.") })
-			return
-		end
-		local fp = io.open(stage_zip, (chunk_idx == 0) and "wb" or "ab")
-		if not fp then
-			http_write_json({ ok = false, message = "Failed to write temporary upload file" })
-			return
-		end
-		fp:write(decoded)
-		fp:close()
-		if chunk_idx + 1 < total_chunks then
-			http_write_json({ ok = true, status = "chunk", upload_id = token })
-			return
-		end
-		local ok_ins, mode_or_err = install_panel_zip_file(stage_zip)
-		api.remove(stage_zip)
-		if not ok_ins then
-			http_write_json({ ok = false, message = mode_or_err })
-			return
-		end
-		http_write_json({ ok = true, status = "installed", storage = mode_or_err })
-		return
-	end
-
-	if act == "download" then
-		if is_panel_dl_running() then
-			http_write_json({ ok = true, already_running = true })
-			return
-		end
-		local socks_srv = api.get_cache_var("GLOBAL_SOCKS_server") or ""
-		local sh_cmd = string.format([[
-(
-	mkdir %s 2>/dev/null || exit 0
-	echo $$ > %s/pid
-	trap 'rm -rf %s /tmp/kwl_zash_dl.zip' EXIT INT TERM
-	: > %s
-	RAW_URL="https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"
-	GOT=0
-	if [ -n %s ]; then
-		echo "[1/4] 尝试经本地代理拉取官方 Zashboard 发布包..." >> %s
-		if curl -fsSL --connect-timeout 8 --max-time 90 -x "socks5h://"%s "$RAW_URL" -o /tmp/kwl_zash_dl.zip 2>/dev/null && [ "$(head -c 2 /tmp/kwl_zash_dl.zip 2>/dev/null)" = "PK" ]; then
-			GOT=1
-		fi
-	fi
-	if [ "$GOT" != "1" ]; then
-		for M in "https://gh-proxy.org/$RAW_URL" "https://gh-proxy.com/$RAW_URL" "https://ghproxy.net/$RAW_URL" "$RAW_URL"; do
-			echo "尝试镜像源: $M" >> %s
-			rm -f /tmp/kwl_zash_dl.zip
-			if curl -fsSL --connect-timeout 8 --max-time 90 "$M" -o /tmp/kwl_zash_dl.zip 2>/dev/null && [ "$(head -c 2 /tmp/kwl_zash_dl.zip 2>/dev/null)" = "PK" ]; then
-				GOT=1
-				break
-			fi
-		done
-	fi
-	if [ "$GOT" != "1" ]; then
-		echo "ERROR: 所有镜像拉取失败或返回非 ZIP 页面，可使用离线上传 ZIP 安装。" >> %s
-		exit 1
-	fi
-	echo "校验 ZIP 通过，正在原子解压部署..." >> %s
-	lua -e '
-		local cm = require "luci.kwall.ctrl_maintain"
-		local ok, msg = cm._install_panel_zip_internal("/tmp/kwl_zash_dl.zip")
-		local f = io.open(%q, "a")
-		if f then
-			f:write(ok and ("DONE: 安装完成 (" .. tostring(msg) .. ")\n") or ("ERROR: " .. tostring(msg) .. "\n"))
-			f:close()
-		end
-	'
-) </dev/null >/dev/null 2>&1 &
-]],
-		util.shellquote(PANEL_DL_LOCK),
-		util.shellquote(PANEL_DL_LOCK),
-		util.shellquote(PANEL_DL_LOCK),
-		util.shellquote(PANEL_DL_LOG),
-		util.shellquote(socks_srv),
-		util.shellquote(PANEL_DL_LOG),
-		util.shellquote(socks_srv),
-		util.shellquote(PANEL_DL_LOG),
-		util.shellquote(PANEL_DL_LOG),
-		util.shellquote(PANEL_DL_LOG),
-		PANEL_DL_LOG)
-		luci.sys.call(sh_cmd)
-		http_write_json({ ok = true, started = true })
-		return
-	end
-
-	http_write_json({ ok = false, message = "Unknown action" })
+	http_write_json({ ok = false, message = "Unknown WebDAV action" })
 end
 
-M._install_panel_zip_internal = install_panel_zip_file
-M.clash_panel_action = clash_panel_action
+local function external_rulesets_action()
+	local simple_util = require "luci.kwall.util_simple_shunt"
+	local act = api.trim(http.formvalue("act") or "list")
+	local cache_dir = "/etc/kwall/rules_cache"
+	local mf_path = cache_dir .. "/manifest.json"
+
+	local function load_manifest()
+		if fs.access(mf_path) then
+			local ok_m, tbl = pcall(jsonParse, fs.readfile(mf_path) or "")
+			if ok_m and type(tbl) == "table" then return tbl end
+		end
+		return {}
+	end
+
+	local url_refs = {}
+	local ordered_urls = {}
+	uci_foreach("simple_shunt_rule", function(r)
+		local rid = r[".name"] or ""
+		if rid == "" or rid:find("^spl_dev_") then return end
+		local rmk = r.remarks or rid
+		local en = (r.enabled ~= "0")
+		for _, u in ipairs(simple_util.to_array(r.rule_set_urls)) do
+			local cu = api.trim(u)
+			if cu ~= "" then
+				if not url_refs[cu] then
+					url_refs[cu] = {}
+					ordered_urls[#ordered_urls + 1] = cu
+				end
+				url_refs[cu][#url_refs[cu] + 1] = { id = rid, remarks = rmk, enabled = en }
+			end
+		end
+	end)
+
+	if act == "refresh_one" then
+		local target_u = api.trim(http.formvalue("url") or "")
+		if target_u == "" or not target_u:lower():match("^https?://") then
+			http_write_json({ ok = false, message = i18n.translate("Invalid external rule-set URL.") })
+			return
+		end
+		local path, cat, fmt = simple_util.ensure_clash_ruleset_cached(target_u, target_u, false, true)
+		local ok_v, v_detail = false, "missing"
+		if path and simple_util.validate_ruleset_file_integrity then
+			ok_v, v_detail = simple_util.validate_ruleset_file_integrity(path, fmt)
+		end
+		http_write_json({
+			ok = (path ~= nil and ok_v),
+			url = target_u,
+			path = path,
+			format = fmt,
+			category = cat,
+			integrity = v_detail,
+		})
+		return
+	end
+
+	local mf = load_manifest()
+	local active_stems = {}
+	local items = {}
+	for _, cu in ipairs(ordered_urls) do
+		local dg = (api.md5_string and api.md5_string(cu)) or cu:gsub("[^%w]", "_"):sub(-24)
+		local stem_name = "clash_rs_" .. dg:sub(1, 16)
+		active_stems[stem_name] = true
+		local srs_p = cache_dir .. "/" .. stem_name .. ".srs"
+		local js_p = cache_dir .. "/" .. stem_name .. ".json"
+		local chosen_p = fs.access(srs_p) and srs_p or (fs.access(js_p) and js_p or nil)
+		local fmt = (chosen_p == srs_p) and "binary" or ((chosen_p == js_p) and "source" or "none")
+		local sz = chosen_p and (tonumber(fs.stat(chosen_p, "size") or 0) or 0) or 0
+		local mt = chosen_p and (tonumber(fs.stat(chosen_p, "mtime") or 0) or 0) or 0
+		local m_entry = type(mf[cu]) == "table" and mf[cu] or nil
+		if m_entry and tonumber(m_entry.updated) and tonumber(m_entry.updated) > 0 then
+			mt = tonumber(m_entry.updated)
+		end
+		local ok_v, v_detail = false, "not_cached"
+		if chosen_p and simple_util.validate_ruleset_file_integrity then
+			ok_v, v_detail = simple_util.validate_ruleset_file_integrity(chosen_p, fmt)
+		end
+		items[#items + 1] = {
+			url = cu,
+			cached = (chosen_p ~= nil and sz > 0),
+			valid = ok_v,
+			integrity = v_detail,
+			format = fmt,
+			size = sz,
+			updated = mt,
+			updated_str = (mt >= 946684800) and os.date("%Y-%m-%d %H:%M", mt) or "",
+			rules = url_refs[cu] or {},
+		}
+	end
+
+	-- Count orphan custom ruleset files in /etc/kwall/rules_cache
+	local orphan_cnt = 0
+	local orphan_bytes = 0
+	local iter = fs.dir(cache_dir)
+	if type(iter) == "function" then
+		for fn in iter do
+			local cstem = fn:match("^(clash_rs_[0-9a-fA-F_]+)%.srs$") or fn:match("^(clash_rs_[0-9a-fA-F_]+)%.json$")
+			if cstem and not active_stems[cstem] then
+				orphan_cnt = orphan_cnt + 1
+				orphan_bytes = orphan_bytes + (tonumber(fs.stat(cache_dir .. "/" .. fn, "size") or 0) or 0)
+			end
+		end
+	end
+
+	http_write_json({
+		ok = true,
+		items = items,
+		orphan_count = orphan_cnt,
+		orphan_bytes = orphan_bytes,
+	})
+end
+
+local function pkg_update_action()
+	local act = api.trim(http.formvalue("act") or "status")
+	local app = api.trim(http.formvalue("app") or "all")
+	if act == "check" then
+		local skip_ref = (http.formvalue("skip_refresh") == "1")
+		local res = api.to_pkg_check_batch(app, skip_ref)
+		http_write_json(res)
+		return
+	elseif act == "upgrade" then
+		local force = (http.formvalue("force") == "1")
+		local res = api.start_bg_pkg_batch_update(app, force)
+		http_write_json(res)
+		return
+	elseif act == "status" then
+		local res = api.get_bg_pkg_batch_status()
+		http_write_json(res)
+		return
+	end
+	http_write_json({ code = 1, error = "Unknown package action" })
+end
+
+M.pkg_update_action = pkg_update_action
+M.external_rulesets_action = external_rulesets_action
+M.webdav_action = webdav_action
 M.flush_set = flush_set
 
 return M
