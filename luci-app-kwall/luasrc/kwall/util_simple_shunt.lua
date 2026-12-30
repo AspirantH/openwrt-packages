@@ -13,6 +13,7 @@ DEFAULT_FALLBACK_GH_PROXY = "https://gh-proxy.org/"
 DEFAULT_HEALTH_URL = "https://www.gstatic.com/generate_204"
 DEFAULT_HEALTH_INTERVAL = "3m"
 DEFAULT_FAILBACK_TOLERANCE = 30000
+DEFAULT_DYNAMIC_POOL_TOLERANCE = 80
 DEFAULT_UPDATE_INTERVAL = "1d"
 AI_STICKY_PROBE_URL = "https://chat.openai.com/cdn-cgi/trace"
 
@@ -2418,11 +2419,10 @@ function build_singbox_simple(ctx)
 	local idle_sec = math.max(1800, interval_sec * 2)
 	local idle_timeout = api.format_go_time(tostring(idle_sec) .. "s", "30m")
 
-	local tolerance = tonumber(node.failback_tolerance)
-	if not tolerance or tolerance < 1 or tolerance > 30000 then
-		tolerance = DEFAULT_FAILBACK_TOLERANCE
-	end
-	tolerance = math.floor(tolerance)
+	local raw_tol = tonumber(node.failback_tolerance)
+	local has_custom_tol = (raw_tol ~= nil and raw_tol >= 1 and raw_tol <= 30000)
+	local tolerance = has_custom_tol and math.floor(raw_tol) or DEFAULT_FAILBACK_TOLERANCE
+	local dyn_tolerance = (has_custom_tol and tolerance < DEFAULT_FAILBACK_TOLERANCE) and tolerance or DEFAULT_DYNAMIC_POOL_TOLERANCE
 
 	local member_tag_cache = {}
 	local group_tag_cache = {}
@@ -2577,7 +2577,7 @@ function build_singbox_simple(ctx)
 				outbounds = dyn_tags,
 				url = health_url,
 				interval = health_interval,
-				tolerance = math.max(tolerance, 80),
+				tolerance = dyn_tolerance,
 				idle_timeout = idle_timeout,
 				interrupt_exist_connections = false,
 			})

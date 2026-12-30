@@ -11265,7 +11265,7 @@ end
 
 -- [[ r58: Meow-Inspired Zero-Side-Effect Enhancements (Display Log Masking, Zero-Wear Logbook & PCAP Summary) ]]
 
-LOGBOOK_RAM_FILE = TMP_PATH .. "/logbook.json"
+LOGBOOK_RAM_FILE = "/var/run/kwall_logbook.json"
 LOGBOOK_FLASH_FILE = "/etc/kwall/logbook.json"
 RUN_SENTINEL_FILE = "/etc/kwall/.run_sentinel"
 LOGBOOK_MAX_ENTRIES = 40
@@ -11371,7 +11371,7 @@ local function _write_json_atomic(target_path, data_tbl)
 end
 
 local function _load_logbook_unlocked()
-	fs.mkdirr(TMP_PATH)
+	fs.mkdirr("/var/run")
 	if fs.access(LOGBOOK_RAM_FILE) then
 		local ok, tbl = pcall(jsonc.parse, fs.readfile(LOGBOOK_RAM_FILE) or "")
 		if ok and type(tbl) == "table" then
@@ -11388,14 +11388,23 @@ local function _load_logbook_unlocked()
 	return {}
 end
 
-function read_logbook()
+function read_logbook(override_uptime_sec)
 	local entries = _load_logbook_unlocked()
 	local warn_cnt, err_cnt, unclean_recent = 0, 0, false
 	local now_ts = os.time() or 0
+	local up_sec = tonumber(override_uptime_sec)
+	if not up_sec and fs.access("/proc/uptime") then
+		local up_raw = fs.readfile("/proc/uptime") or ""
+		up_sec = tonumber(tostring(up_raw):match("^([%d%.]+)"))
+	end
+	local within_boot_window = (not up_sec) or (up_sec < 900)
 	for _, it in ipairs(entries) do
 		if type(it) == "table" then
 			local lv = tostring(it.level or "info")
 			local is_rec = (tonumber(it.recovered_ts) or 0) >= (tonumber(it.last_ts) or 0) and (tonumber(it.recovered_ts) or 0) > 0
+			if it.kind == "engine.unclean_exit" then
+				is_rec = true
+			end
 			if not is_rec then
 				if lv == "error" then
 					err_cnt = err_cnt + 1
@@ -11403,7 +11412,7 @@ function read_logbook()
 					warn_cnt = warn_cnt + 1
 				end
 			end
-			if it.kind == "engine.unclean_exit" and not it.ack and not is_rec and (now_ts - (tonumber(it.last_ts) or 0)) < 86400 then
+			if it.kind == "engine.unclean_exit" and not it.ack and within_boot_window and (now_ts - (tonumber(it.last_ts) or 0)) < 900 then
 				unclean_recent = true
 			end
 		end
@@ -11440,6 +11449,10 @@ function record_logbook_event(kind, level, subject, msg, persist_flash)
 				e.count = (tonumber(e.count) or 1) + 1
 				e.last_ts = now_ts
 				e.msg = clean_msg
+				if kind == "engine.unclean_exit" then
+					e.ack = nil
+					e.recovered_ts = now_ts
+				end
 				if idx > 1 then
 					table.remove(entries, idx)
 					table.insert(entries, 1, e)
@@ -11466,6 +11479,7 @@ function record_logbook_event(kind, level, subject, msg, persist_flash)
 			count = 1,
 			first_ts = now_ts,
 			last_ts = now_ts,
+			recovered_ts = (kind == "engine.unclean_exit") and now_ts or nil,
 		})
 	end
 
@@ -11530,6 +11544,28 @@ function clear_logbook()
 	pcall(fs.remove, LOGBOOK_FLASH_FILE)
 	_release_logbook_lock(lf)
 	return true
+end
+
+function ack_logbook_unclean()
+	local lf = _acquire_logbook_lock()
+	local entries = _load_logbook_unlocked()
+	local changed = false
+	local now_ts = os.time() or 0
+	for _, it in ipairs(entries) do
+		if type(it) == "table" and it.kind == "engine.unclean_exit" and not it.ack then
+			it.ack = true
+			it.recovered_ts = it.recovered_ts or now_ts
+			changed = true
+		end
+	end
+	if changed then
+		pcall(_write_json_atomic, LOGBOOK_RAM_FILE, entries)
+		if fs.access(LOGBOOK_FLASH_FILE) then
+			pcall(_write_json_atomic, LOGBOOK_FLASH_FILE, entries)
+		end
+	end
+	_release_logbook_lock(lf)
+	return changed
 end
 
 function preview_pcap_packets(max_pkts)

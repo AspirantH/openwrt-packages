@@ -92,7 +92,13 @@ local sub_total_cnt, sub_ok_cnt, sub_fail_cnt = 0, 0, 0
 -- [[ 逻辑锁 End ]] --
 
 local has_singbox = api.finded_com("sing-box")
-local DEFAULT_ALLOWINSECURE = true
+local DEFAULT_ALLOWINSECURE = false
+local function resolve_tls_insecure(val, fallback_bool)
+	local s = tostring(val or ""):lower()
+	if s == "1" or s == "true" then return "1" end
+	if s == "0" or s == "false" then return "0" end
+	return fallback_bool and "1" or "0"
+end
 -- 展开 DynamicList 每行中的关键字，保留原有空格并忽略空项和重复项。
 local function split_filter_keywords(list)
 	local keywords, seen = {}, {}
@@ -1009,7 +1015,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 			result.tls_pubkeySHA256 = info.spki
 			result.tls_CertByName = info.vcn
 			local insecure = info.allowinsecure or info.allowInsecure or info.insecure
-			result.tls_allowInsecure = (insecure == "1" or insecure == "0") and insecure or (sub_allowinsecure and "1" or "0")
+			result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
 		else
 			result.tls = "0"
 		end
@@ -1227,7 +1233,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 						end
 					end
 					local insecure = params.allowinsecure or params.allowInsecure or params.insecure
-					result.tls_allowInsecure = (insecure == "1" or insecure == "0") and insecure or (sub_allowinsecure and "1" or "0")
+					result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
 					result.uot = params.uot or params.udp
 				else
 					result.error_msg = "请安装 Sing-Box 以支持 SS 传输层配置。"
@@ -1314,7 +1320,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 				result.tls_pubkeySHA256 = params.spki
 				result.tls_CertByName = params.vcn
 				local insecure = params.allowinsecure or params.allowInsecure or params.insecure
-				result.tls_allowInsecure = (insecure == "1" or insecure == "0") and insecure or (sub_allowinsecure and "1" or "0")
+				result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
 			end
 
 			if not params.type then params.type = "tcp" end
@@ -1516,7 +1522,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 					if params.rpq == "0" or params.rpq == "1" then result.reality_pq = params.rpq end
 				end
 				local insecure = params.allowinsecure or params.allowInsecure or params.insecure
-				result.tls_allowInsecure = (insecure == "1" or insecure == "0") and insecure or (sub_allowinsecure and "1" or "0")
+				result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
 			end
 
 			result.port = port
@@ -1561,7 +1567,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		result.tls_serverName = params.peer or params.sni or ""
 		result.tls_pinSHA256 = params.pcs or params.pinSHA256
 		local insecure = params.allowinsecure or params.allowInsecure or params.insecure
-		result.tls_allowInsecure = (insecure == "1" or insecure == "0") and insecure or (sub_allowinsecure and "1" or "0")
+		result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
 		result.alpn = params.alpn
 		result.hysteria_up_mbps = (params.upmbps and tonumber(params.upmbps) and tonumber(params.upmbps) > 0) and params.upmbps or "50"
 		result.hysteria_down_mbps = (params.downmbps and tonumber(params.downmbps) and tonumber(params.downmbps) > 0) and params.downmbps or "200" 
@@ -1614,7 +1620,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 			return nil
 		end
 		local insecure = params.allowinsecure or params.insecure
-		result.tls_allowInsecure = (insecure == "1" or insecure == "0") and insecure or (sub_allowinsecure and "1" or "0")
+		result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
 	elseif szType == 'tuic' then
 		if has_singbox then
 			result.type = 'sing-box'
@@ -1655,7 +1661,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		result.tuic_udp_relay_mode = params.udp_relay_mode or "native"
 		result.tls_pubkeySHA256 = params.spki
 		local insecure = params.allowinsecure or params.insecure or params.allow_insecure
-		result.tls_allowInsecure = (insecure == "1" or insecure == "0") and insecure or (sub_allowinsecure and "1" or "0")
+		result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
 	elseif szType == "anytls" then
 		if has_singbox then
 			result.type = 'sing-box'
@@ -1709,7 +1715,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 			end
 			result.port = port
 			local insecure = params.allowinsecure or params.insecure
-			result.tls_allowInsecure = (insecure == "1" or insecure == "0") and insecure or (sub_allowinsecure and "1" or "0")
+			result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
 		end
 	elseif szType == 'naive+https' or szType == 'naive+quic' then
 		if has_singbox then
@@ -1883,7 +1889,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 			result.tls_serverName = params.sni
 			result.alpn = params.alpn
 			local insecure = params.allowinsecure or params.insecure or params.allow_insecure
-			result.tls_allowInsecure = (insecure == "1" or insecure == "0") and insecure or (sub_allowinsecure and "1" or "0")
+			result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
 			result.tls_pinSHA256 = params.pcs
 			result.tls_CertByName = params.vcn
 			if params.fp and params.fp ~= "" then
@@ -1969,7 +1975,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		end
 		result.masque_headers = table.concat(lines, "\\n")
 		local insecure = params.allowinsecure or params.insecure
-		result.tls_allowInsecure = (insecure == "1" or insecure == "0") and insecure or (sub_allowinsecure and "1" or "0")
+		result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
 		result.tls_disable_sni = params.disable_sni
 	elseif szType == "warp" then
 		if not (has_singbox and api.is_singbox_extended() and (api.get_singbox_tags() or ""):find("with_wireguard", 1, true)) then
@@ -2152,7 +2158,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		end
 		result.tls_pubkeySHA256 = params.spki
 		local insecure = params.allowinsecure or params.insecure
-		result.tls_allowInsecure = (insecure == "1" or insecure == "true") and "1" or ((insecure == "0" or insecure == "false") and "0" or (sub_allowinsecure and "1" or "0"))
+		result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
 	else
 		log("暂时不支持 " .. szType .. " 类型的节点订阅，跳过此节点。")
 		return nil

@@ -2642,7 +2642,13 @@ M.sync_router_clock = sync_router_clock
 M.compound_node_check = compound_node_check
 local function logbook_action()
 	local act = api.trim(http.formvalue("act") or "list")
-	if act == "clear" then
+	if act == "ack_unclean" then
+		if type(api.ack_logbook_unclean) == "function" then
+			api.ack_logbook_unclean()
+		end
+		http_write_json({ ok = true, unclean_recent = false })
+		return
+	elseif act == "clear" then
 		if type(api.clear_logbook) == "function" then
 			api.clear_logbook()
 		end

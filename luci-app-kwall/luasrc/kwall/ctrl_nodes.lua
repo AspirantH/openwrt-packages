@@ -3640,7 +3640,11 @@ local function preview_subscribe_url()
 	local access_mode = api.trim(http.formvalue("access_mode") or "")
 	local ua = api.trim(http.formvalue("user_agent") or "")
 	if ua == "" then
-		ua = uci_get("@global_subscribe[0]", "user_agent") or "v2rayN/9.99"
+		ua = api.trim(uci_get("@global_subscribe[0]", "user_agent") or "")
+	end
+	local is_auto_ua = (ua == "")
+	if is_auto_ua then
+		ua = "clash.meta/v1.19.10"
 	end
 	if raw_url == "" then
 		http_write_json({ ok = false, message = i18n.translate("Subscribe URL cannot be empty.") })
@@ -3681,14 +3685,14 @@ local function preview_subscribe_url()
 	local tmp_hdr = tmp_base .. ".hdr"
 
 	local HTTP2_RETRY_CODES = { [16] = true, [35] = true, [52] = true, [56] = true, [92] = true }
-	local function run_bounded_fetch(mode_try, force_h1)
+	local function run_bounded_fetch(mode_try, force_h1, try_ua)
 		local args = {
 			"-skL",
 			"--connect-timeout 3",
 			"--max-time 5",
 			"--max-filesize 2097152",
 			"-D " .. util.shellquote(tmp_hdr),
-			"-A " .. util.shellquote(ua),
+			"-A " .. util.shellquote(try_ua or ua),
 			"-w '%{http_code}'",
 		}
 		if force_h1 then args[#args + 1] = "--http1.1" end
@@ -3702,18 +3706,32 @@ local function preview_subscribe_url()
 		end
 		local hc = tonumber(tostring(out or ""):match("(%d%d%d)%s*$")) or 0
 		if rc ~= 0 and hc == 0 and (not force_h1) and HTTP2_RETRY_CODES[tonumber(rc) or -1] then
-			return run_bounded_fetch(mode_try, true)
+			return run_bounded_fetch(mode_try, true, try_ua)
 		end
 		return tonumber(rc) or 1, hc
+	end
+
+	local function fetch_with_ua(mode_try, try_ua)
+		api.remove(tmp_body)
+		api.remove(tmp_hdr)
+		local r, h = run_bounded_fetch(mode_try, false, try_ua)
+		local b = fs.access(tmp_body) and (fs.readfile(tmp_body) or "") or ""
+		local hd = fs.access(tmp_hdr) and (fs.readfile(tmp_hdr) or "") or ""
+		api.remove(tmp_body)
+		api.remove(tmp_hdr)
+		return r, h, b, hd
 	end
 
 	local eff_mode = (access_mode == "direct" or access_mode == "proxy") and access_mode or "auto"
 	local rc, hc = 1, 0
 	local body_raw, hdr_raw = "", ""
+	local used_fb_ua = false
 	local ok_exec, exec_err = pcall(function()
-		rc, hc = run_bounded_fetch(eff_mode, false)
-		body_raw = fs.access(tmp_body) and (fs.readfile(tmp_body) or "") or ""
-		hdr_raw = fs.access(tmp_hdr) and (fs.readfile(tmp_hdr) or "") or ""
+		rc, hc, body_raw, hdr_raw = fetch_with_ua(eff_mode, ua)
+		if is_auto_ua and ((hc >= 400) or (rc == 0 and hc == 200 and api.trim(body_raw) == "")) then
+			rc, hc, body_raw, hdr_raw = fetch_with_ua(eff_mode, "v2rayN/7.10")
+			used_fb_ua = true
+		end
 	end)
 	api.remove(tmp_body)
 	api.remove(tmp_hdr)
@@ -3739,40 +3757,56 @@ local function preview_subscribe_url()
 		return
 	end
 
-	local text = body_raw
-	if csc_env.unwrap_subscription_payload then
-		text = csc_env.unwrap_subscription_payload(text)
+	local function parse_preview_body(raw_txt)
+		local t = raw_txt
+		if csc_env.unwrap_subscription_payload then
+			t = csc_env.unwrap_subscription_payload(t)
+		end
+		local fmt = "Base64 / URI"
+		local links = ""
+		local sk = {}
+		local det = csc_env.detect_structured_sub_format and csc_env.detect_structured_sub_format(t) or nil
+		if det then
+			fmt = det
+		elseif t:find("proxies:%s*[\r\n]") or t:find("^proxies:") or t:find("proxy%-providers:") then
+			fmt = "Clash YAML"
+		end
+		if fmt ~= "Base64 / URI" and csc_env.parseClashNode then
+			local c_out, _, c_skip = csc_env.parseClashNode(t, "preview", false, function() return nil, "preview_deferred" end)
+			if c_out and c_out ~= "" then links = c_out end
+			sk = c_skip or {}
+		else
+			local cand = api.trim(t)
+			if not cand:find("://") then
+				local ok_b, dec = pcall(api.base64Decode, cand)
+				if ok_b and dec and dec:find("://") then
+					cand = dec
+					fmt = "Base64 URI"
+				end
+			end
+			local ulines = {}
+			for ln in cand:gmatch("[^\r\n]+") do
+				local cl = api.trim(ln)
+				if cl:match("^[%w%+%-]+://.+") then ulines[#ulines + 1] = cl end
+			end
+			links = table.concat(ulines, "\n")
+		end
+		return fmt, links, sk
 	end
-	local format_label = "Base64 / URI"
-	local converted_links = ""
-	local skipped = {}
 
-	local det_lbl = csc_env.detect_structured_sub_format and csc_env.detect_structured_sub_format(text) or nil
-	if det_lbl then
-		format_label = det_lbl
-	elseif text:find("proxies:%s*[\r\n]") or text:find("^proxies:") or text:find("proxy%-providers:") then
-		format_label = "Clash YAML"
-	end
-
-	if format_label ~= "Base64 / URI" and csc_env.parseClashNode then
-		local c_out, _, c_skip = csc_env.parseClashNode(text, "preview", false, function() return nil, "preview_deferred" end)
-		if c_out and c_out ~= "" then converted_links = c_out end
-		skipped = c_skip or {}
-	else
-		local cand = api.trim(text)
-		if not cand:find("://") then
-			local ok_b, dec = pcall(api.base64Decode, cand)
-			if ok_b and dec and dec:find("://") then
-				cand = dec
-				format_label = "Base64 URI"
+	local format_label, converted_links, skipped = parse_preview_body(body_raw)
+	if is_auto_ua and (not used_fb_ua) and api.trim(converted_links) == "" then
+		local rc2, hc2, body2, hdr2
+		local ok2 = pcall(function()
+			rc2, hc2, body2, hdr2 = fetch_with_ua(eff_mode, "v2rayN/7.10")
+		end)
+		if ok2 and rc2 == 0 and hc2 == 200 and api.trim(body2) ~= "" then
+			local fmt2, links2, sk2 = parse_preview_body(body2)
+			if api.trim(links2) ~= "" then
+				format_label, converted_links, skipped = fmt2, links2, sk2
+				if api.trim(hdr2) ~= "" then hdr_raw = hdr2 end
 			end
 		end
-		local ulines = {}
-		for ln in cand:gmatch("[^\r\n]+") do
-			local cl = api.trim(ln)
-			if cl:match("^[%w%+%-]+://.+") then ulines[#ulines + 1] = cl end
-		end
-		converted_links = table.concat(ulines, "\n")
 	end
 
 	local total_nodes = 0

@@ -2008,11 +2008,14 @@ start() {
 	if [ "$_tl_t0" -gt 0 ] 2>/dev/null && [ "$_tl_end" -ge "$_tl_t0" ] 2>/dev/null; then
 		echolog "⏱ [启动时间线] 总耗时 $((_tl_end - _tl_t0))ms (环境预检 $((_tl_env - _tl_t0))ms · 核心与DNS $((_tl_core - _tl_env))ms · 防火墙规则 $((_tl_nft - _tl_core))ms · 收尾守护 $((_tl_end - _tl_nft))ms)"
 	fi
-	if [ ! -f "${TMP_PATH}/.logbook_boot_checked" ]; then
-		mkdir -p "${TMP_PATH}" 2>/dev/null
-		: > "${TMP_PATH}/.logbook_boot_checked"
-		if [ -f "/etc/kwall/.run_sentinel" ]; then
-			lua -e "local api = require 'luci.kwall.api'; pcall(api.record_logbook_event, 'engine.unclean_exit', 'warn', 'system', '检测到路由器上次在服务运行期间发生非正常重启（断电、复位或内核 OOM），本次开机已自动恢复代理管线。', true)" >/dev/null 2>&1
+	if [ ! -f "/var/run/${CONFIG}_boot_checked" ]; then
+		mkdir -p /var/run 2>/dev/null
+		: > "/var/run/${CONFIG}_boot_checked"
+		if [ "$1" = "boot" ] && [ -f "/etc/kwall/.run_sentinel" ]; then
+			local _boot_up=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 9999)
+			if [ "${_boot_up:-9999}" -lt 600 ] 2>/dev/null; then
+				lua -e "local api = require 'luci.kwall.api'; pcall(api.record_logbook_event, 'engine.unclean_exit', 'warn', 'system', '检测到路由器上次在服务运行期间发生非正常重启（断电、复位或内核 OOM），本次开机已自动恢复代理管线。', true)" >/dev/null 2>&1
+			fi
 		fi
 	fi
 	if [ "$ENABLED_DEFAULT_ACL" = "1" ] || [ "$SOCKS_ENABLED" = "1" ]; then

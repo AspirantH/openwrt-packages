@@ -25,6 +25,7 @@ end
 
 e = t:option(Value, "start_delay", translate("Delay Start"), translate("Units:seconds"))
 e.default = "5"
+e.placeholder = "5"
 e.datatype = "range(0,600)"
 e.rmempty = false
 
