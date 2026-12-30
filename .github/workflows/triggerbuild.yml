@@ -228,6 +228,78 @@ jobs:
           luci-app-gately/files/etc/init.d/gately \
           luci-app-gately/files/usr/libexec/rpcd/luci.gately
 
+        # ---------- luci-app-flowwall ----------
+        git_clone https://github.com/mateicq-pixel/luci-app-flowwall flowwall-src
+        rm -rf flowwall-src/{.git,.github,.gitignore,dist,tests,scripts}
+        mkdir -p luci-app-flowwall
+        cp -a flowwall-src/. luci-app-flowwall/
+        rm -rf flowwall-src
+
+        python3 - <<'PYFW'
+        from pathlib import Path
+        import re
+
+        mk = Path('luci-app-flowwall/Makefile')
+        s = mk.read_text()
+        s = re.sub(r'^PKG_ARCH:[ \t]*=.*$', 'PKGARCH:=all', s, flags=re.M)
+        def _deps(m):
+            deps = m.group(1).split()
+            if '+curl' not in deps:
+                deps.append('+curl')
+            return 'LUCI_DEPENDS:=' + ' '.join(deps)
+
+        s = re.sub(r'^LUCI_DEPENDS:[ \t]*=(.*)$', _deps, s, flags=re.M)
+
+        t = re.search(r'^LUCI_TITLE:[ \t]*=(.*)$', s, flags=re.M)
+        d = re.search(r'^LUCI_DEPENDS:[ \t]*=(.*)$', s, flags=re.M)
+
+        anchor = 'include $(INCLUDE_DIR)/package.mk'
+        if anchor not in s:
+            raise SystemExit('flowwall: package.mk include anchor not found')
+
+        if not re.search(r'^define Package/luci-app-flowwall[ \t]*$', s, flags=re.M):
+            head = (
+                'define Package/luci-app-flowwall\n'
+                '  SECTION:=luci\n'
+                '  CATEGORY:=LuCI\n'
+                '  SUBMENU:=3. Applications\n'
+                '  TITLE:=' + (t.group(1).strip() if t else 'FlowWall DPI & Firewall') + '\n'
+                '  DEPENDS:=' + (d.group(1).strip() if d else '+luci-base') + '\n'
+                'endef\n\n'
+                'define Package/luci-app-flowwall/description\n'
+                ' FlowWall: zero-kernel-module DPI, per-app action control and nftables boundary protection for OpenWrt.\n'
+                'endef\n\n'
+            )
+            s = s.replace(anchor, head + anchor, 1)
+
+        tail_anchor = '$(eval $(call BuildPackage,luci-app-flowwall))'
+        postinst = (
+            'define Package/luci-app-flowwall/postinst\n'
+            '[ -n "$${IPKG_INSTROOT}" ] || {\n'
+            '\trm -f /tmp/luci-indexcache.*\n'
+            '\trm -rf /tmp/luci-modulecache/\n'
+            '\t/etc/init.d/rpcd reload 2>/dev/null\n'
+            '\texit 0\n'
+            '}\n'
+            'endef\n\n'
+        )
+        if tail_anchor in s and not re.search(r'^define Package/luci-app-flowwall/postinst', s, flags=re.M):
+            s = s.replace(tail_anchor, postinst + tail_anchor, 1)
+
+        mk.write_text(s)
+        print('flowwall Makefile patched')
+        PYFW
+
+        FW_VER=$(git ls-remote --tags --refs https://github.com/mateicq-pixel/luci-app-flowwall \
+          | awk -F/ '{print $NF}' | sed -e 's/^v//' | grep -E '^[0-9]+(\.[0-9]+)*$' | sort -rV | head -n 1)
+        FW_CUR=$(sed -n 's/^PKG_VERSION:=//p' luci-app-flowwall/Makefile | head -n 1)
+        if [ -n "$FW_VER" ] && [ "$FW_VER" != "$FW_CUR" ]; then
+          if [ "$(printf '%s\n%s\n' "$FW_VER" "$FW_CUR" | sort -rV | head -n 1)" = "$FW_VER" ]; then
+            sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=$FW_VER/" luci-app-flowwall/Makefile
+            echo "flowwall version: $FW_CUR -> $FW_VER"
+          fi
+        fi
+
     - name: Delete duplicated packages
       run: |
         shopt -s extglob
