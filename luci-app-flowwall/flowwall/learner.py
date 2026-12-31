@@ -131,13 +131,15 @@ class AutoLearner:
     def _count_disk_learned(self) -> Tuple[int, int]:
         """Fast mtime-cached count of (non_domain_sigs, domain_sigs) across auto_learned + l7fp_learned."""
         l7fp_p = getattr(self.sigdb, "l7fp_learned_path", os.path.join(self.sigdb.sig_dir, "l7fp_learned.json"))
+        ai_p = getattr(self.sigdb, "ai_learned_path", os.path.join(self.sigdb.sig_dir, "ai_learned.json"))
         try:
             mt1 = os.path.getmtime(self.auto_sig_path) if os.path.exists(self.auto_sig_path) else 0.0
             mt2 = os.path.getmtime(l7fp_p) if os.path.exists(l7fp_p) else 0.0
+            mt3 = os.path.getmtime(ai_p) if os.path.exists(ai_p) else 0.0
         except OSError:
-            mt1 = mt2 = 0.0
+            mt1 = mt2 = mt3 = 0.0
         cache = getattr(self, "_disk_cnt_cache", None)
-        if cache is not None and cache[0] == (mt1, mt2):
+        if cache is not None and cache[0] == (mt1, mt2, mt3):
             return cache[1], cache[2]
         tot_nondom = 0
         tot_dom = 0
@@ -160,7 +162,19 @@ class AutoLearner:
                     tot_nondom += len(a.get("signatures") or [])
             except Exception:
                 pass
-        self._disk_cnt_cache = ((mt1, mt2), tot_nondom, tot_dom)
+        if mt3 > 0:
+            try:
+                aid = json.load(open(ai_p, "r", encoding="utf-8"))
+                for a in (aid.get("apps") or []):
+                    for s in (a.get("signatures") or []):
+                        if isinstance(s, dict):
+                            if s.get("type") in ("domain", "domain_exact"):
+                                tot_dom += 1
+                            else:
+                                tot_nondom += 1
+            except Exception:
+                pass
+        self._disk_cnt_cache = ((mt1, mt2, mt3), tot_nondom, tot_dom)
         return tot_nondom, tot_dom
 
     def refresh_learned_counts(self, added: int = 0) -> None:

@@ -48,6 +48,14 @@ var callSaveCfg = rpc.declare({
 });
 var callSaveUserRules = rpc.declare({ object: 'luci.flowwall', method: 'save_user_rules', params: ['aliases', 'domains'], expect: {} });
 var callLookupAppSigs = rpc.declare({ object: 'luci.flowwall', method: 'lookup_app_sigs', params: ['query'], expect: {} });
+var callGetAiCfg = rpc.declare({ object: 'luci.flowwall', method: 'get_ai_config', expect: {} });
+var callSaveAiCfg = rpc.declare({
+	object: 'luci.flowwall',
+	method: 'save_ai_config',
+	params: ['enabled', 'api_url', 'model', 'api_key', 'run_hour', 'max_domains_per_run'],
+	expect: {}
+});
+var callRunAiLearn = rpc.declare({ object: 'luci.flowwall', method: 'run_ai_learn', expect: {} });
 var callUpsertApp = rpc.declare({
 	object: 'luci.flowwall',
 	method: 'upsert_app',
@@ -1360,6 +1368,80 @@ return view.extend({
 			]) : E('div', { style: 'font-size:12.5px;color:#94a3b8;' }, '当前无显著未识别流量，识别状态极佳！')
 		]);
 
+		// 2c. AI Auto-Learning (DeepSeek / OpenAI-compatible, every 24h + manual trigger)
+		var aiCardBody = E('div', { style: 'font-size:12.5px;color:#64748b;' }, '正在加载 AI 学习配置…');
+		var secAiLearn = E('div', { style: 'background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px 18px;margin-bottom:14px;' }, [
+			E('div', { style: 'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px;' }, [
+				E('h4', { style: 'margin:0;font-size:15px;' }, '🤖 AI 智能学习补全（DeepSeek / OpenAI 兼容 · 每 24 小时自动 + 手动一键）'),
+				E('span', { style: 'font-size:11.5px;color:#64748b;' }, '自动研判未识别域名并创建/补全应用特征，API Key 仅存本机')
+			]),
+			aiCardBody
+		]);
+		function paintAiCard(ac) {
+			ac = ac || {};
+			var ast = ac.state || {};
+			var chkAiEn = E('input', { type: 'checkbox', checked: ac.enabled ? 'checked' : null });
+			var inAiUrl = E('input', { class: 'cbi-input-text', value: ac.api_url || 'https://api.deepseek.com/chat/completions', style: 'width:100%;', placeholder: 'API 地址（默认 DeepSeek）' });
+			var inAiModel = E('input', { class: 'cbi-input-text', value: ac.model || 'deepseek-chat', style: 'width:100%;', placeholder: '模型名（如 deepseek-chat）' });
+			var inAiKey = E('input', { type: 'password', class: 'cbi-input-text', value: '', style: 'width:100%;', placeholder: ac.has_key ? ('已配置 ' + (ac.api_key_masked || '******') + '（留空则保持不变）') : '请输入 DeepSeek API Key (sk-...)' });
+			var selAiHr = E('select', { class: 'cbi-input-select', style: 'width:120px;' },
+				Array.from({ length: 24 }, function(_, hr) {
+					var o = E('option', { value: String(hr) }, (hr < 10 ? '0' : '') + hr + ':20');
+					if (Number(ac.run_hour != null ? ac.run_hour : 3) === hr) o.selected = true;
+					return o;
+				})
+			);
+			var aiStatusLine = E('div', { style: 'font-size:12px;line-height:1.65;padding:8px 12px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;margin:10px 0;' }, [
+				E('div', {}, [E('strong', {}, 'API Key 状态：'), ac.has_key ? ('已配置 (' + (ac.api_key_masked || '已隐藏') + ')') : '未配置（填入你的 DeepSeek Key 即可启用）']),
+				E('div', {}, [E('strong', {}, 'AI 累计补全：'), String(ast.total_ai_apps || 0) + ' 个应用 · ' + String(ast.total_ai_sigs || 0) + ' 条规则']),
+				E('div', {}, [E('strong', {}, '最近执行：'), fmtDateTime(ast.last_ts), ' — ', ast.last_msg || '尚未执行'])
+			]);
+			var btnAiSave = E('button', {
+				type: 'button',
+				class: 'btn cbi-button cbi-button-apply',
+				click: function() {
+					btnAiSave.disabled = true;
+					callSaveAiCfg(chkAiEn.checked, inAiUrl.value.trim(), inAiModel.value.trim(), inAiKey.value.trim(), parseInt(selAiHr.value, 10) || 3, 30).then(function(r) {
+						btnAiSave.disabled = false;
+						ui.addNotification(null, E('p', r.message || ''), r.ok ? 'info' : 'error');
+						if (r.ai_config) { self._aiCfg = r.ai_config; paintAiCard(r.ai_config); }
+					}).catch(function() { btnAiSave.disabled = false; });
+				}
+			}, '保存 AI 配置');
+			var btnAiRun = E('button', {
+				type: 'button',
+				class: 'btn cbi-button cbi-button-action',
+				click: function() {
+					btnAiRun.disabled = true;
+					btnAiRun.textContent = 'AI 正在分析未识别流量…';
+					callRunAiLearn().then(function(r) {
+						btnAiRun.disabled = false;
+						btnAiRun.textContent = '🤖 立即手动运行 AI 学习';
+						ui.addNotification(null, E('p', r.message || ''), r.ok ? 'info' : 'error');
+						callGetAiCfg().then(function(nc) { self._aiCfg = nc; paintAiCard(nc); });
+						if (r.added_sigs > 0) self.reloadAll();
+					}).catch(function() {
+						btnAiRun.disabled = false;
+						btnAiRun.textContent = '🤖 立即手动运行 AI 学习';
+					});
+				}
+			}, '🤖 立即手动运行 AI 学习');
+			aiCardBody.innerHTML = '';
+			aiCardBody.appendChild(E('div', {}, [
+				E('div', { style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:8px;font-size:12.5px;' }, [
+					E('label', { style: 'display:flex;align-items:center;gap:8px;' }, [chkAiEn, '启用每 24 小时自动 AI 学习补全']),
+					E('div', {}, ['每日执行时间：', selAiHr]),
+					E('div', {}, ['API 地址：', inAiUrl]),
+					E('div', {}, ['模型：', inAiModel]),
+					E('div', {}, ['API Key（仅存本机，不打包）：', inAiKey])
+				]),
+				aiStatusLine,
+				E('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;' }, [btnAiSave, btnAiRun])
+			]));
+		}
+		if (self._aiCfg) paintAiCard(self._aiCfg);
+		else callGetAiCfg().then(function(ac) { self._aiCfg = ac; paintAiCard(ac); }).catch(function() { paintAiCard({}); });
+
 		// 3. PCAP Upload Offline Learner Section
 		var fileIn = E('input', { type: 'file', accept: '.pcap,.pcapng,.cap,.gz', style: 'max-width:250px;' });
 		var pcapAppId = E('input', { class: 'cbi-input-text', placeholder: '可选：归属应用 ID 如 my_app', style: 'width:170px;' });
@@ -1619,7 +1701,7 @@ return view.extend({
 			}, ((logsData && logsData.lines && logsData.lines.length) ? logsData.lines.join('\n') : '暂无自动化更新日志'))
 		]);
 
-		return E('div', {}, [secOverview, secSchedule, secUnknown, secPcap, secRules, secSnapsAndLogs]);
+		return E('div', {}, [secOverview, secSchedule, secUnknown, secAiLearn, secPcap, secRules, secSnapsAndLogs]);
 	},
 
 	// ==================================================================

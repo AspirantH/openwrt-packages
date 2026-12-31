@@ -1,0 +1,2015 @@
+{
+  "categories": {
+    "im": "即时通讯",
+    "ai": "AI与大模型",
+    "video": "视频与短剧",
+    "p2p": "P2P与下载",
+    "game": "游戏与平台",
+    "office": "办公与协作",
+    "shop": "电商与生活",
+    "cloud": "云服务与基础设施",
+    "nas": "自建与内网服务",
+    "sec": "安全与隧道",
+    "iot": "物联网与智能家居",
+    "media": "音乐与流媒体"
+  },
+  "apps": [
+    {
+      "id": "bittorrent",
+      "name": "BitTorrent / Motrix",
+      "category": "p2p",
+      "priority": 160,
+      "signatures": [
+        {
+          "type": "payload_mixed",
+          "value": "|13|BitTorrent protocol"
+        },
+        {
+          "type": "payload_ascii",
+          "value": "d1:ad2:id20:"
+        },
+        {
+          "type": "payload_ascii",
+          "value": "d1:rd2:id20:"
+        },
+        {
+          "type": "payload_ascii",
+          "value": "BitTorrent"
+        },
+        {
+          "type": "user_agent",
+          "value": "Motrix/"
+        },
+        {
+          "type": "user_agent",
+          "value": "aria2/"
+        },
+        {
+          "type": "user_agent",
+          "value": "qBittorrent/"
+        },
+        {
+          "type": "l7_proto",
+          "value": "bittorrent"
+        },
+        {
+          "type": "l7_proto",
+          "value": "dht"
+        },
+        {
+          "type": "l7_proto",
+          "value": "utp"
+        },
+        {
+          "type": "port",
+          "value": "udp/6881-6889"
+        },
+        {
+          "type": "port",
+          "value": "tcp/6881-6889"
+        },
+        {
+          "type": "port",
+          "value": "udp/51413"
+        },
+        {
+          "type": "port",
+          "value": "tcp/51413"
+        }
+      ]
+    },
+    {
+      "id": "telegram",
+      "name": "Telegram",
+      "category": "im",
+      "priority": 155,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "telegram"
+        },
+        {
+          "type": "cidr",
+          "value": "91.108.4.0/22"
+        },
+        {
+          "type": "cidr",
+          "value": "91.108.8.0/22"
+        },
+        {
+          "type": "cidr",
+          "value": "91.108.12.0/22"
+        },
+        {
+          "type": "cidr",
+          "value": "91.108.16.0/22"
+        },
+        {
+          "type": "cidr",
+          "value": "91.108.56.0/22"
+        },
+        {
+          "type": "cidr",
+          "value": "149.154.160.0/20"
+        },
+        {
+          "type": "cidr",
+          "value": "95.161.64.0/20"
+        },
+        {
+          "type": "cidr",
+          "value": "2001:b28:f23d::/48"
+        },
+        {
+          "type": "cidr",
+          "value": "2001:b28:f23f::/48"
+        },
+        {
+          "type": "cidr",
+          "value": "2001:67c:4e8::/48"
+        },
+        {
+          "type": "domain",
+          "value": "telegram.org"
+        },
+        {
+          "type": "domain",
+          "value": "t.me"
+        }
+      ]
+    },
+    {
+      "id": "wechat",
+      "name": "微信",
+      "category": "im",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "wechat"
+        },
+        {
+          "type": "l7_proto",
+          "value": "weixin"
+        },
+        {
+          "type": "user_agent",
+          "value": "MicroMessenger"
+        },
+        {
+          "type": "payload_ascii",
+          "value": "mmtls"
+        },
+        {
+          "type": "domain",
+          "value": "weixin.qq.com"
+        },
+        {
+          "type": "domain",
+          "value": "wechat.com"
+        },
+        {
+          "type": "domain",
+          "value": "qpic.cn"
+        },
+        {
+          "type": "byte_offset",
+          "proto": "tcp",
+          "value": "00:16|01:f1|02:03"
+        },
+        {
+          "type": "byte_offset",
+          "proto": "tcp",
+          "value": "00:17|01:f1|02:03"
+        },
+        {
+          "type": "byte_offset",
+          "proto": "tcp",
+          "value": "00:19|01:f1|02:03"
+        }
+      ]
+    },
+    {
+      "id": "qq",
+      "name": "QQ",
+      "category": "im",
+      "priority": 145,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "qq"
+        },
+        {
+          "type": "l7_proto",
+          "value": "tencent"
+        },
+        {
+          "type": "user_agent",
+          "value": "QQ/"
+        },
+        {
+          "type": "port",
+          "value": "udp/8000"
+        },
+        {
+          "type": "domain",
+          "value": "qq.com"
+        },
+        {
+          "type": "domain",
+          "value": "gtimg.cn"
+        }
+      ]
+    },
+    {
+      "id": "feishu",
+      "name": "飞书",
+      "category": "office",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "Lark/"
+        },
+        {
+          "type": "user_agent",
+          "value": "Feishu/"
+        },
+        {
+          "type": "domain",
+          "value": "feishu.cn"
+        },
+        {
+          "type": "domain",
+          "value": "feishucdn.com"
+        },
+        {
+          "type": "domain",
+          "value": "larkoffice.com"
+        },
+        {
+          "type": "domain",
+          "value": "larksuite.com"
+        }
+      ]
+    },
+    {
+      "id": "webrtc_call",
+      "name": "实时音视频通话 (RTC)",
+      "category": "im",
+      "priority": 140,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "stun"
+        },
+        {
+          "type": "l7_proto",
+          "value": "rtp"
+        },
+        {
+          "type": "l7_proto",
+          "value": "webrtc"
+        },
+        {
+          "type": "alpn",
+          "value": "webrtc"
+        },
+        {
+          "type": "flow_profile",
+          "proto": "udp",
+          "exclude_ports": [
+            53,
+            123,
+            443,
+            6881,
+            51413,
+            7204
+          ],
+          "min_dur": 6,
+          "min_sym": 0.38,
+          "max_avg_pkt": 420,
+          "min_active": 0.65,
+          "max_burst": 2.8,
+          "min_rate_bps": 2500
+        }
+      ]
+    },
+    {
+      "id": "gemini",
+      "name": "Gemini",
+      "category": "ai",
+      "priority": 155,
+      "signatures": [
+        {
+          "type": "payload_ascii",
+          "value": "generativelanguage.googleapis"
+        },
+        {
+          "type": "domain",
+          "value": "gemini.google.com"
+        },
+        {
+          "type": "domain",
+          "value": "generativelanguage.googleapis.com"
+        },
+        {
+          "type": "domain",
+          "value": "aistudio.google.com"
+        }
+      ]
+    },
+    {
+      "id": "chatgpt",
+      "name": "ChatGPT",
+      "category": "ai",
+      "priority": 155,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "openai"
+        },
+        {
+          "type": "user_agent",
+          "value": "ChatGPT/"
+        },
+        {
+          "type": "cidr",
+          "value": "23.98.142.176/28"
+        },
+        {
+          "type": "cidr",
+          "value": "40.84.180.224/28"
+        },
+        {
+          "type": "domain",
+          "value": "chatgpt.com"
+        },
+        {
+          "type": "domain",
+          "value": "openai.com"
+        },
+        {
+          "type": "domain",
+          "value": "oaistatic.com"
+        }
+      ]
+    },
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "category": "ai",
+      "priority": 155,
+      "signatures": [
+        {
+          "type": "domain",
+          "value": "deepseek.com"
+        }
+      ]
+    },
+    {
+      "id": "claude",
+      "name": "Claude",
+      "category": "ai",
+      "priority": 155,
+      "signatures": [
+        {
+          "type": "cidr",
+          "value": "160.79.104.0/23"
+        },
+        {
+          "type": "domain",
+          "value": "claude.ai"
+        },
+        {
+          "type": "domain",
+          "value": "anthropic.com"
+        }
+      ]
+    },
+    {
+      "id": "douyin",
+      "name": "抖音",
+      "category": "video",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "tiktok"
+        },
+        {
+          "type": "l7_proto",
+          "value": "douyin"
+        },
+        {
+          "type": "user_agent",
+          "value": "aweme"
+        },
+        {
+          "type": "domain",
+          "value": "douyin.com"
+        },
+        {
+          "type": "domain",
+          "value": "douyinvod.com"
+        },
+        {
+          "type": "domain",
+          "value": "douyinpic.com"
+        },
+        {
+          "type": "domain",
+          "value": "amemv.com"
+        },
+        {
+          "type": "user_agent",
+          "value": "ttplayer"
+        }
+      ]
+    },
+    {
+      "id": "hongguo",
+      "name": "红果短剧",
+      "category": "video",
+      "priority": 170,
+      "signatures": [
+        {
+          "type": "payload_ascii",
+          "value": "qznovelvod"
+        },
+        {
+          "type": "domain",
+          "value": "hongguoduanju.com"
+        },
+        {
+          "type": "domain",
+          "value": "qznovelvod.com"
+        },
+        {
+          "type": "domain",
+          "value": "fqnovelvod.com"
+        },
+        {
+          "type": "domain",
+          "value": "novelfm.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*hongguo*.douyinvod.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*dragon*.douyinvod.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*novel*.douyinvod.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*qznovel*"
+        }
+      ]
+    },
+    {
+      "id": "qishui_music",
+      "name": "汽水音乐",
+      "category": "video",
+      "priority": 172,
+      "signatures": [
+        {
+          "type": "domain",
+          "value": "qishui.douyin.com"
+        },
+        {
+          "type": "domain",
+          "value": "luna.douyin.com"
+        },
+        {
+          "type": "domain",
+          "value": "music.douyin.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*-luna*.douyinvod.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*-luna*.douyinpic.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*-luna*.byteimg.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*luna*.pstatp.com"
+        }
+      ]
+    },
+    {
+      "id": "bilibili",
+      "name": "哔哩哔哩",
+      "category": "video",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "BiliDroid"
+        },
+        {
+          "type": "domain",
+          "value": "bilibili.com"
+        },
+        {
+          "type": "domain",
+          "value": "bilivideo.com"
+        },
+        {
+          "type": "domain",
+          "value": "hdslb.com"
+        }
+      ]
+    },
+    {
+      "id": "youtube",
+      "name": "YouTube",
+      "category": "video",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "youtube"
+        },
+        {
+          "type": "domain",
+          "value": "youtube.com"
+        },
+        {
+          "type": "domain",
+          "value": "googlevideo.com"
+        },
+        {
+          "type": "domain",
+          "value": "ytimg.com"
+        }
+      ]
+    },
+    {
+      "id": "google",
+      "name": "Google",
+      "category": "cloud",
+      "priority": 115,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "google"
+        },
+        {
+          "type": "l7_proto",
+          "value": "googleservices"
+        },
+        {
+          "type": "l7_proto",
+          "value": "playstore"
+        },
+        {
+          "type": "cidr",
+          "value": "142.250.0.0/15"
+        },
+        {
+          "type": "cidr",
+          "value": "172.217.0.0/16"
+        },
+        {
+          "type": "cidr",
+          "value": "216.58.192.0/19"
+        },
+        {
+          "type": "cidr",
+          "value": "74.125.0.0/16"
+        },
+        {
+          "type": "cidr",
+          "value": "8.8.8.0/24"
+        },
+        {
+          "type": "cidr",
+          "value": "2404:6800::/32"
+        },
+        {
+          "type": "domain",
+          "value": "google.com"
+        },
+        {
+          "type": "domain",
+          "value": "googleapis.com"
+        },
+        {
+          "type": "domain",
+          "value": "gstatic.com"
+        },
+        {
+          "type": "domain",
+          "value": "turns.goog"
+        }
+      ]
+    },
+    {
+      "id": "cloudflare",
+      "name": "Cloudflare",
+      "category": "cloud",
+      "priority": 110,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "cloudflare"
+        },
+        {
+          "type": "cidr",
+          "value": "104.16.0.0/12"
+        },
+        {
+          "type": "cidr",
+          "value": "172.64.0.0/13"
+        },
+        {
+          "type": "cidr",
+          "value": "162.158.0.0/15"
+        },
+        {
+          "type": "cidr",
+          "value": "198.41.128.0/17"
+        },
+        {
+          "type": "cidr",
+          "value": "1.1.1.0/24"
+        },
+        {
+          "type": "cidr",
+          "value": "2606:4700::/32"
+        }
+      ]
+    },
+    {
+      "id": "cloudflare_tunnel",
+      "name": "Cloudflare Tunnel",
+      "category": "sec",
+      "priority": 162,
+      "signatures": [
+        {
+          "type": "port",
+          "value": "tcp/7844"
+        },
+        {
+          "type": "port",
+          "value": "udp/7844"
+        }
+      ]
+    },
+    {
+      "id": "microsoft",
+      "name": "Microsoft / M365",
+      "category": "office",
+      "priority": 120,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "microsoft"
+        },
+        {
+          "type": "l7_proto",
+          "value": "microsoft365"
+        },
+        {
+          "type": "l7_proto",
+          "value": "onedrive"
+        },
+        {
+          "type": "l7_proto",
+          "value": "teams"
+        },
+        {
+          "type": "cidr",
+          "value": "20.190.128.0/18"
+        },
+        {
+          "type": "cidr",
+          "value": "40.126.0.0/18"
+        },
+        {
+          "type": "cidr",
+          "value": "13.107.0.0/16"
+        },
+        {
+          "type": "domain",
+          "value": "microsoft.com"
+        },
+        {
+          "type": "domain",
+          "value": "live.com"
+        },
+        {
+          "type": "domain",
+          "value": "office.com"
+        }
+      ]
+    },
+    {
+      "id": "github",
+      "name": "GitHub",
+      "category": "office",
+      "priority": 135,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "github"
+        },
+        {
+          "type": "cidr",
+          "value": "140.82.112.0/20"
+        },
+        {
+          "type": "cidr",
+          "value": "185.199.108.0/22"
+        },
+        {
+          "type": "domain",
+          "value": "github.com"
+        },
+        {
+          "type": "domain",
+          "value": "githubusercontent.com"
+        }
+      ]
+    },
+    {
+      "id": "huaweicloud",
+      "name": "华为云",
+      "category": "cloud",
+      "priority": 115,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "huaweicloud"
+        },
+        {
+          "type": "cidr",
+          "value": "114.115.128.0/17"
+        },
+        {
+          "type": "cidr",
+          "value": "121.36.0.0/16"
+        },
+        {
+          "type": "cidr",
+          "value": "123.249.0.0/16"
+        },
+        {
+          "type": "cidr",
+          "value": "124.70.0.0/16"
+        },
+        {
+          "type": "cidr",
+          "value": "139.9.0.0/16"
+        },
+        {
+          "type": "domain",
+          "value": "huaweicloud.com"
+        },
+        {
+          "type": "domain",
+          "value": "dbankcloud.cn"
+        },
+        {
+          "type": "cidr",
+          "value": "110.41.0.0/16"
+        }
+      ]
+    },
+    {
+      "id": "steam",
+      "name": "Steam",
+      "category": "game",
+      "priority": 140,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "steam"
+        },
+        {
+          "type": "cidr",
+          "value": "155.133.224.0/19"
+        },
+        {
+          "type": "cidr",
+          "value": "162.254.192.0/21"
+        },
+        {
+          "type": "port",
+          "value": "udp/27015-27050"
+        },
+        {
+          "type": "domain",
+          "value": "steampowered.com"
+        },
+        {
+          "type": "domain",
+          "value": "steamcontent.com"
+        }
+      ]
+    },
+    {
+      "id": "fnos",
+      "name": "飞牛NAS",
+      "category": "nas",
+      "priority": 160,
+      "signatures": [
+        {
+          "type": "port",
+          "value": "udp/7204"
+        },
+        {
+          "type": "port",
+          "value": "tcp/7204"
+        },
+        {
+          "type": "port",
+          "value": "tcp/5666-5667"
+        },
+        {
+          "type": "port",
+          "value": "tcp/50001-50018"
+        }
+      ]
+    },
+    {
+      "id": "wireguard",
+      "name": "WireGuard VPN",
+      "category": "sec",
+      "priority": 160,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "wireguard"
+        },
+        {
+          "type": "port",
+          "value": "udp/51820"
+        }
+      ]
+    },
+    {
+      "id": "huawei_music",
+      "name": "华为音乐",
+      "category": "video",
+      "priority": 170,
+      "signatures": [
+        {
+          "type": "domain",
+          "value": "music.hicloud.com"
+        },
+        {
+          "type": "domain",
+          "value": "himusic.hicloud.com"
+        },
+        {
+          "type": "domain",
+          "value": "hwmusic.hicloud.com"
+        },
+        {
+          "type": "domain",
+          "value": "musicapi.hicloud.com"
+        },
+        {
+          "type": "domain",
+          "value": "musicres.hicloud.com"
+        },
+        {
+          "type": "domain",
+          "value": "musicplay.hicloud.com"
+        },
+        {
+          "type": "domain",
+          "value": "tingmall.com"
+        },
+        {
+          "type": "domain",
+          "value": "music.dbankcloud.cn"
+        },
+        {
+          "type": "domain",
+          "value": "music.dbankcdn.cn"
+        },
+        {
+          "type": "domain",
+          "value": "music.dbankcdn.com"
+        },
+        {
+          "type": "domain",
+          "value": "music.huawei.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*music*.hicloud.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*audio*.hicloud.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*music*.dbankcloud.cn"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*music*.dbankcdn.cn"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*music*.dbankcdn.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*audio*.dbankcdn.cn"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*audio*.dbankcdn.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*music*.huawei.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*himusic*"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*hwmusic*"
+        },
+        {
+          "type": "user_agent",
+          "value": "HiMusic/"
+        },
+        {
+          "type": "user_agent",
+          "value": "HuaweiMusic/"
+        },
+        {
+          "type": "user_agent",
+          "value": "com.huawei.music"
+        },
+        {
+          "type": "user_agent",
+          "value": "com.android.mediacenter"
+        }
+      ]
+    },
+    {
+      "id": "huawei_iot",
+      "name": "华为智慧生活",
+      "category": "iot",
+      "priority": 165,
+      "signatures": [
+        {
+          "type": "port",
+          "value": "tcp/5683"
+        },
+        {
+          "type": "port",
+          "value": "udp/5683"
+        },
+        {
+          "type": "port",
+          "value": "tcp/5685"
+        },
+        {
+          "type": "port",
+          "value": "udp/5685"
+        },
+        {
+          "type": "domain",
+          "value": "hilink.huawei.com"
+        },
+        {
+          "type": "domain",
+          "value": "iot.hicloud.com"
+        }
+      ]
+    },
+    {
+      "id": "ssh",
+      "name": "SSH 远程终端",
+      "category": "sec",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "ssh"
+        },
+        {
+          "type": "payload_ascii",
+          "value": "SSH-2.0-"
+        },
+        {
+          "type": "port",
+          "value": "tcp/22"
+        }
+      ]
+    },
+    {
+      "id": "realtime_game",
+      "name": "实时网络游戏",
+      "category": "game",
+      "priority": 125,
+      "signatures": [
+        {
+          "type": "flow_profile",
+          "proto": "udp",
+          "exclude_ports": [
+            53,
+            123,
+            443,
+            6881,
+            51413,
+            7204,
+            51820,
+            7844
+          ],
+          "min_dur": 8,
+          "min_sym": 0.3,
+          "max_avg_pkt": 180,
+          "min_active": 0.7,
+          "max_burst": 2.5,
+          "min_rate_bps": 1500
+        }
+      ]
+    },
+    {
+      "id": "huawei_appgallery",
+      "name": "华为应用市场",
+      "category": "cloud",
+      "priority": 170,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "HiSpace"
+        },
+        {
+          "type": "user_agent",
+          "value": "AppGallery"
+        },
+        {
+          "type": "user_agent",
+          "value": "com.huawei.appmarket"
+        },
+        {
+          "type": "domain",
+          "value": "hispace.dbankcloud.cn"
+        },
+        {
+          "type": "domain",
+          "value": "hispace.dbankcloud.com"
+        },
+        {
+          "type": "domain",
+          "value": "appgallery.huawei.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*hispace*.hicloud.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*appmarket*.hicloud.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*appgallery*.hicloud.com"
+        }
+      ]
+    },
+    {
+      "id": "dingtalk",
+      "name": "钉钉",
+      "category": "office",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "DingTalk/"
+        },
+        {
+          "type": "user_agent",
+          "value": "AliApp(DingTalk"
+        },
+        {
+          "type": "l7_proto",
+          "value": "dingtalk"
+        },
+        {
+          "type": "domain",
+          "value": "dingtalk.com"
+        },
+        {
+          "type": "domain",
+          "value": "dingtalkapps.com"
+        }
+      ]
+    },
+    {
+      "id": "wecom",
+      "name": "企业微信",
+      "category": "office",
+      "priority": 152,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "wxwork/"
+        },
+        {
+          "type": "domain",
+          "value": "work.weixin.qq.com"
+        },
+        {
+          "type": "domain",
+          "value": "wework.qpic.cn"
+        }
+      ]
+    },
+    {
+      "id": "kuaishou",
+      "name": "快手",
+      "category": "video",
+      "priority": 148,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "kwai-"
+        },
+        {
+          "type": "user_agent",
+          "value": "Kwai/"
+        },
+        {
+          "type": "domain",
+          "value": "kuaishou.com"
+        },
+        {
+          "type": "domain",
+          "value": "gifshow.com"
+        },
+        {
+          "type": "domain",
+          "value": "yximgs.com"
+        }
+      ]
+    },
+    {
+      "id": "xiaohongshu",
+      "name": "小红书",
+      "category": "video",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "discover/"
+        },
+        {
+          "type": "user_agent",
+          "value": "XiaoHongShu"
+        },
+        {
+          "type": "domain",
+          "value": "xiaohongshu.com"
+        },
+        {
+          "type": "domain",
+          "value": "xhscdn.com"
+        }
+      ]
+    },
+    {
+      "id": "iqiyi",
+      "name": "爱奇艺",
+      "category": "video",
+      "priority": 148,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "QYPlayer/"
+        },
+        {
+          "type": "user_agent",
+          "value": "iQIYI"
+        },
+        {
+          "type": "domain",
+          "value": "iqiyi.com"
+        },
+        {
+          "type": "domain",
+          "value": "qiyipic.com"
+        },
+        {
+          "type": "domain",
+          "value": "71.am"
+        }
+      ]
+    },
+    {
+      "id": "tencent_video",
+      "name": "腾讯视频",
+      "category": "video",
+      "priority": 148,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "QQLive/"
+        },
+        {
+          "type": "user_agent",
+          "value": "TencentVideo"
+        },
+        {
+          "type": "domain",
+          "value": "v.qq.com"
+        },
+        {
+          "type": "domain",
+          "value": "vv.video.qq.com"
+        }
+      ]
+    },
+    {
+      "id": "youku",
+      "name": "优酷",
+      "category": "video",
+      "priority": 148,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "Youku/"
+        },
+        {
+          "type": "domain",
+          "value": "youku.com"
+        },
+        {
+          "type": "domain",
+          "value": "ykimg.com"
+        }
+      ]
+    },
+    {
+      "id": "netease_music",
+      "name": "网易云音乐",
+      "category": "media",
+      "priority": 152,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "NeteaseMusic/"
+        },
+        {
+          "type": "user_agent",
+          "value": "orpheus"
+        },
+        {
+          "type": "domain",
+          "value": "music.163.com"
+        },
+        {
+          "type": "domain",
+          "value": "music.126.net"
+        }
+      ]
+    },
+    {
+      "id": "qq_music",
+      "name": "QQ音乐",
+      "category": "media",
+      "priority": 152,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "QQMusic/"
+        },
+        {
+          "type": "user_agent",
+          "value": "QMNetwork"
+        },
+        {
+          "type": "domain",
+          "value": "y.qq.com"
+        },
+        {
+          "type": "domain",
+          "value": "stream.qqmusic.qq.com"
+        }
+      ]
+    },
+    {
+      "id": "kugou_music",
+      "name": "酷狗音乐",
+      "category": "media",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "Kugou"
+        },
+        {
+          "type": "domain",
+          "value": "kugou.com"
+        }
+      ]
+    },
+    {
+      "id": "spotify",
+      "name": "Spotify",
+      "category": "media",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "spotify"
+        },
+        {
+          "type": "user_agent",
+          "value": "Spotify/"
+        },
+        {
+          "type": "port",
+          "value": "tcp/4070"
+        },
+        {
+          "type": "domain",
+          "value": "spotify.com"
+        },
+        {
+          "type": "domain",
+          "value": "scdn.co"
+        }
+      ]
+    },
+    {
+      "id": "netflix",
+      "name": "Netflix",
+      "category": "video",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "netflix"
+        },
+        {
+          "type": "user_agent",
+          "value": "Netflix/"
+        },
+        {
+          "type": "domain",
+          "value": "netflix.com"
+        },
+        {
+          "type": "domain",
+          "value": "nflxvideo.net"
+        }
+      ]
+    },
+    {
+      "id": "baidu_netdisk",
+      "name": "百度网盘",
+      "category": "p2p",
+      "priority": 152,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "netdisk;"
+        },
+        {
+          "type": "user_agent",
+          "value": "pan.baidu"
+        },
+        {
+          "type": "domain",
+          "value": "pan.baidu.com"
+        },
+        {
+          "type": "domain",
+          "value": "baidupcs.com"
+        }
+      ]
+    },
+    {
+      "id": "aliyun_drive",
+      "name": "阿里云盘",
+      "category": "p2p",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "AliyunDrive"
+        },
+        {
+          "type": "domain",
+          "value": "aliyundrive.com"
+        },
+        {
+          "type": "domain",
+          "value": "alipan.com"
+        }
+      ]
+    },
+    {
+      "id": "quark_drive",
+      "name": "夸克网盘",
+      "category": "p2p",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "Quark/"
+        },
+        {
+          "type": "domain",
+          "value": "pan.quark.cn"
+        },
+        {
+          "type": "domain",
+          "value": "quark.cn"
+        }
+      ]
+    },
+    {
+      "id": "xunlei",
+      "name": "迅雷",
+      "category": "p2p",
+      "priority": 155,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "thunder"
+        },
+        {
+          "type": "user_agent",
+          "value": "Thunder/"
+        },
+        {
+          "type": "user_agent",
+          "value": "Xunlei"
+        },
+        {
+          "type": "port",
+          "value": "tcp/15000"
+        },
+        {
+          "type": "port",
+          "value": "udp/15000"
+        },
+        {
+          "type": "domain",
+          "value": "xunlei.com"
+        },
+        {
+          "type": "domain",
+          "value": "sandai.net"
+        }
+      ]
+    },
+    {
+      "id": "taobao",
+      "name": "淘宝",
+      "category": "shop",
+      "priority": 148,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "MTOPSDK/"
+        },
+        {
+          "type": "user_agent",
+          "value": "AliApp(TB/"
+        },
+        {
+          "type": "domain",
+          "value": "taobao.com"
+        },
+        {
+          "type": "domain",
+          "value": "alicdn.com"
+        }
+      ]
+    },
+    {
+      "id": "jd",
+      "name": "京东",
+      "category": "shop",
+      "priority": 148,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "jdapp;"
+        },
+        {
+          "type": "user_agent",
+          "value": "JDMobile"
+        },
+        {
+          "type": "domain",
+          "value": "jd.com"
+        },
+        {
+          "type": "domain",
+          "value": "360buyimg.com"
+        }
+      ]
+    },
+    {
+      "id": "pinduoduo",
+      "name": "拼多多",
+      "category": "shop",
+      "priority": 148,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "pinduoduo"
+        },
+        {
+          "type": "domain",
+          "value": "pinduoduo.com"
+        },
+        {
+          "type": "domain",
+          "value": "yangkeduo.com"
+        }
+      ]
+    },
+    {
+      "id": "alipay",
+      "name": "支付宝",
+      "category": "shop",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "AlipayClient/"
+        },
+        {
+          "type": "domain",
+          "value": "alipay.com"
+        },
+        {
+          "type": "domain",
+          "value": "alipayobjects.com"
+        }
+      ]
+    },
+    {
+      "id": "meituan",
+      "name": "美团",
+      "category": "shop",
+      "priority": 148,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "Meituan/"
+        },
+        {
+          "type": "domain",
+          "value": "meituan.com"
+        },
+        {
+          "type": "domain",
+          "value": "meituan.net"
+        }
+      ]
+    },
+    {
+      "id": "discord",
+      "name": "Discord",
+      "category": "im",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "discord"
+        },
+        {
+          "type": "user_agent",
+          "value": "Discord/"
+        },
+        {
+          "type": "port",
+          "value": "udp/50000-50020"
+        },
+        {
+          "type": "domain",
+          "value": "discord.com"
+        },
+        {
+          "type": "domain",
+          "value": "discordapp.com"
+        },
+        {
+          "type": "domain",
+          "value": "discord.gg"
+        }
+      ]
+    },
+    {
+      "id": "zoom",
+      "name": "Zoom 会议",
+      "category": "office",
+      "priority": 152,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "zoom"
+        },
+        {
+          "type": "user_agent",
+          "value": "Zoom/"
+        },
+        {
+          "type": "port",
+          "value": "udp/8801-8810"
+        },
+        {
+          "type": "domain",
+          "value": "zoom.us"
+        }
+      ]
+    },
+    {
+      "id": "whatsapp",
+      "name": "WhatsApp",
+      "category": "im",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "whatsapp"
+        },
+        {
+          "type": "user_agent",
+          "value": "WhatsApp/"
+        },
+        {
+          "type": "domain",
+          "value": "whatsapp.net"
+        },
+        {
+          "type": "domain",
+          "value": "whatsapp.com"
+        }
+      ]
+    },
+    {
+      "id": "mihoyo_genshin",
+      "name": "米哈游 / 原神",
+      "category": "game",
+      "priority": 152,
+      "signatures": [
+        {
+          "type": "port",
+          "value": "udp/22101-22102"
+        },
+        {
+          "type": "user_agent",
+          "value": "miHoYo"
+        },
+        {
+          "type": "domain",
+          "value": "mihoyo.com"
+        },
+        {
+          "type": "domain",
+          "value": "hoyoverse.com"
+        }
+      ]
+    },
+    {
+      "id": "honor_of_kings",
+      "name": "王者荣耀",
+      "category": "game",
+      "priority": 152,
+      "signatures": [
+        {
+          "type": "port",
+          "value": "udp/10012-10020"
+        },
+        {
+          "type": "domain",
+          "value": "pvp.qq.com"
+        }
+      ]
+    },
+    {
+      "id": "battlenet",
+      "name": "暴雪战网",
+      "category": "game",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "port",
+          "value": "tcp/1119"
+        },
+        {
+          "type": "port",
+          "value": "tcp/3724"
+        },
+        {
+          "type": "domain",
+          "value": "battle.net"
+        },
+        {
+          "type": "domain",
+          "value": "blizzard.com"
+        }
+      ]
+    },
+    {
+      "id": "minecraft",
+      "name": "Minecraft",
+      "category": "game",
+      "priority": 150,
+      "signatures": [
+        {
+          "type": "port",
+          "value": "tcp/25565"
+        },
+        {
+          "type": "port",
+          "value": "udp/19132"
+        },
+        {
+          "type": "domain",
+          "value": "minecraft.net"
+        }
+      ]
+    },
+    {
+      "id": "tailscale",
+      "name": "Tailscale VPN",
+      "category": "sec",
+      "priority": 160,
+      "signatures": [
+        {
+          "type": "port",
+          "value": "udp/41641"
+        },
+        {
+          "type": "domain",
+          "value": "tailscale.com"
+        },
+        {
+          "type": "domain",
+          "value": "tailscale.io"
+        }
+      ]
+    },
+    {
+      "id": "openvpn",
+      "name": "OpenVPN",
+      "category": "sec",
+      "priority": 158,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "openvpn"
+        },
+        {
+          "type": "port",
+          "value": "udp/1194"
+        },
+        {
+          "type": "port",
+          "value": "tcp/1194"
+        }
+      ]
+    },
+    {
+      "id": "smb_share",
+      "name": "SMB 文件共享",
+      "category": "nas",
+      "priority": 158,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "smb"
+        },
+        {
+          "type": "payload_mixed",
+          "value": "|fe|SMB"
+        },
+        {
+          "type": "port",
+          "value": "tcp/445"
+        }
+      ]
+    },
+    {
+      "id": "emby_jellyfin",
+      "name": "Emby / Jellyfin 影音",
+      "category": "nas",
+      "priority": 158,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "Emby/"
+        },
+        {
+          "type": "user_agent",
+          "value": "Jellyfin/"
+        },
+        {
+          "type": "port",
+          "value": "tcp/8096"
+        },
+        {
+          "type": "port",
+          "value": "tcp/8920"
+        }
+      ]
+    },
+    {
+      "id": "mqtt_iot",
+      "name": "MQTT 物联网协议",
+      "category": "iot",
+      "priority": 155,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "mqtt"
+        },
+        {
+          "type": "alpn",
+          "value": "mqtt"
+        },
+        {
+          "type": "port",
+          "value": "tcp/1883"
+        },
+        {
+          "type": "port",
+          "value": "tcp/8883"
+        }
+      ]
+    },
+    {
+      "id": "rtsp_cam",
+      "name": "RTSP 监控流",
+      "category": "iot",
+      "priority": 155,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "rtsp"
+        },
+        {
+          "type": "port",
+          "value": "tcp/554"
+        }
+      ]
+    },
+    {
+      "id": "rdp_remote",
+      "name": "RDP 远程桌面",
+      "category": "office",
+      "priority": 158,
+      "signatures": [
+        {
+          "type": "l7_proto",
+          "value": "rdp"
+        },
+        {
+          "type": "port",
+          "value": "tcp/3389"
+        }
+      ]
+    },
+    {
+      "id": "apple_store",
+      "name": "Apple App Store / iCloud",
+      "category": "cloud",
+      "priority": 148,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "itunesstored/"
+        },
+        {
+          "type": "user_agent",
+          "value": "appstored/"
+        },
+        {
+          "type": "user_agent",
+          "value": "cloudd/"
+        },
+        {
+          "type": "domain",
+          "value": "mzstatic.com"
+        },
+        {
+          "type": "domain",
+          "value": "icloud.com"
+        },
+        {
+          "type": "domain",
+          "value": "apple.com"
+        }
+      ]
+    },
+    {
+      "id": "workbuddy",
+      "name": "WorkBuddy",
+      "category": "ai",
+      "priority": 168,
+      "signatures": [
+        {
+          "type": "user_agent",
+          "value": "WorkBuddy/"
+        },
+        {
+          "type": "domain",
+          "value": "workbuddy.tencent.com"
+        },
+        {
+          "type": "domain",
+          "value": "workbuddy.ai"
+        },
+        {
+          "type": "domain",
+          "value": "workbuddystatic.com"
+        },
+        {
+          "type": "domain",
+          "value": "workbuddystatic-intl.com"
+        },
+        {
+          "type": "domain_glob",
+          "value": "*workbuddy*"
+        }
+      ]
+    },
+    {
+      "id": "speedtest_universal",
+      "name": "Speedtest",
+      "category": "network",
+      "priority": 148,
+      "signatures": [
+        {
+          "type": "domain",
+          "value": "speedtest.net"
+        },
+        {
+          "type": "domain",
+          "value": "ooklaserver.net"
+        },
+        {
+          "type": "domain",
+          "value": "speedtestcustom.com"
+        },
+        {
+          "type": "domain",
+          "value": "speedtest.cn"
+        },
+        {
+          "type": "domain",
+          "value": "speed.cloudflare.com"
+        },
+        {
+          "type": "domain",
+          "value": "cdn.ziffstatic.com"
+        },
+        {
+          "type": "host_keyword",
+          "value": "speedtest"
+        },
+        {
+          "type": "host_keyword",
+          "value": "ookla"
+        },
+        {
+          "type": "user_agent",
+          "value": "speedtest"
+        },
+        {
+          "type": "user_agent",
+          "value": "ookla"
+        },
+        {
+          "type": "payload_ascii",
+          "value": "/speedtest/upload"
+        },
+        {
+          "type": "payload_ascii",
+          "value": "/speedtest/random"
+        }
+      ]
+    }
+  ]
+}

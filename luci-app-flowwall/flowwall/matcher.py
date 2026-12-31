@@ -365,10 +365,11 @@ class ReversedDomainTrie:
                 hlen = len(raw_h)
                 for end_off, app_id, prio, plen in hits:
                     start_off = end_off - plen
-                    # Whole-label match ('.' or start/end) prevents substring hijacks like
-                    # 'api-douyin.otherbrand.com' or 'taobaoplus.com'.
-                    left_ok = (start_off == 0) or (raw_h[start_off - 1] == 46)
-                    right_ok = (end_off == hlen) or (raw_h[end_off] == 46)
+                    # Whole-label match ('.' or start/end); for long explicit tokens (>=7 chars,
+                    # e.g. 'speedtest' in 'ookla-speedtest.hgc.com.hk'), also allow '-' boundary.
+                    allow_dash = plen >= 7
+                    left_ok = (start_off == 0) or (raw_h[start_off - 1] == 46) or (allow_dash and raw_h[start_off - 1] == 45)
+                    right_ok = (end_off == hlen) or (raw_h[end_off] == 46) or (allow_dash and raw_h[end_off] == 45)
                     if left_ok and right_ok:
                         cand = (app_id, prio, plen)
                         if best_kw is None or (cand[1], cand[2]) > (best_kw[1], best_kw[2]):

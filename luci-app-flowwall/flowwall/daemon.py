@@ -1722,6 +1722,8 @@ class FlowWallDaemon:
                     continue
                 if usrc in self._router_v6_addrs or udst in self._router_v6_addrs or udst == "::1" or (r_ip and udst == r_ip):
                     continue
+                if uhost and self.sigdb.lookup_domain_app(uhost) is not None:
+                    continue
                 uk = (udst, udp, upr)
                 ent = agg.get(uk)
                 if ent is None:

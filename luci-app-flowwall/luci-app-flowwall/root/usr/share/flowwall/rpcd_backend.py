@@ -72,6 +72,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "list":
 sys.path.insert(0, "/usr/share/flowwall")
 
 try:
+    from flowwall.ai_learner import AILearner  # noqa: E402
     from flowwall.app_lookup import lookup_app_signatures  # noqa: E402
     from flowwall.daemon import DEFAULT_CONFIG  # noqa: E402
     from flowwall.enforcer import PolicyEnforcer, UnifiedFirewallCollector  # noqa: E402
@@ -346,6 +347,9 @@ def main() -> None:
             },
             "save_user_rules": {"aliases": {}, "domains": {}},
             "lookup_app_sigs": {"query": "str"},
+            "get_ai_config": {},
+            "save_ai_config": {"enabled": False, "api_url": "str", "model": "str", "api_key": "str", "run_hour": 3, "max_domains_per_run": 30},
+            "run_ai_learn": {},
             "upsert_app": {
                 "app_id": "str",
                 "name": "str",
@@ -529,6 +533,22 @@ def main() -> None:
                 res = lookup_app_signatures(str(payload.get("query") or ""), sdb)
             except Exception as exc:
                 res = {"ok": False, "message": f"联网检索失败: {exc}"}
+        elif method == "get_ai_config":
+            try:
+                res = AILearner(CONFIG_DIR, DATA_DIR).load_public_config()
+            except Exception as exc:
+                res = {"ok": False, "message": str(exc)}
+        elif method == "save_ai_config":
+            try:
+                pub = AILearner(CONFIG_DIR, DATA_DIR).save_config(payload)
+                res = {"ok": True, "ai_config": pub, "message": "AI 自动学习配置已保存并同步 24 小时定时计划"}
+            except Exception as exc:
+                res = {"ok": False, "message": f"保存 AI 配置失败: {exc}"}
+        elif method == "run_ai_learn":
+            try:
+                res = AILearner(CONFIG_DIR, DATA_DIR).run_now()
+            except Exception as exc:
+                res = {"ok": False, "message": f"AI 学习执行失败: {exc}"}
         elif method == "classify_unknown":
             try:
                 dst_ip = str(payload.get("dst_ip") or "").strip()
@@ -619,7 +639,7 @@ def main() -> None:
             res = {"ok": False, "message": f"Unknown method: {method}"}
 
         # Invalidate zero-Python status_rpc cache on any mutating call so UI sees fresh state immediately
-    if method not in ("status", "live", "list_apps", "get_logs", "security_logs", "nft_preview", "lookup_app_sigs"):
+    if method not in ("status", "live", "list_apps", "get_logs", "security_logs", "nft_preview", "lookup_app_sigs", "get_ai_config"):
         try:
             os.remove("/tmp/flowwall/status_rpc.json")
         except OSError:

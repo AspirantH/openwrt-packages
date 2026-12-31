@@ -36,6 +36,16 @@ cat <<'EOF'
   },
   "save_user_rules": {"aliases": {}, "domains": {}},
   "lookup_app_sigs": {"query": "str"},
+  "get_ai_config": {},
+  "save_ai_config": {
+    "enabled": false,
+    "api_url": "str",
+    "model": "str",
+    "api_key": "str",
+    "run_hour": 3,
+    "max_domains_per_run": 30
+  },
+  "run_ai_learn": {},
   "upsert_app": {
     "app_id": "str",
     "name": "str",

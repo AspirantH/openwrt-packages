@@ -93,6 +93,9 @@ BUILTIN_APP_ALIASES: Dict[str, Tuple[str, str]] = {
     "DuckDNS": ("DDNS服务", "系统与网络"),
     "Dynu": ("DDNS服务", "系统与网络"),
     "动态域名": ("DDNS服务", "系统与网络"),
+    "测速服务": ("Speedtest", "系统与网络"),
+    "Openspeedtest": ("Speedtest", "系统与网络"),
+    "境外测速与流媒体": ("Speedtest", "系统与网络"),
     # GitHub 大小写与子域重复清洗
     "github": ("GitHub", "办公与协作"),
     "GitHub服务": ("GitHub", "办公与协作"),
@@ -172,6 +175,7 @@ class SignatureDatabase:
         self.private_imported_path = os.path.join(self.sig_dir, "private_imported.json")
         self.auto_learned_path = os.path.join(self.sig_dir, "auto_learned.json")
         self.l7fp_learned_path = os.path.join(self.sig_dir, "l7fp_learned.json")
+        self.ai_learned_path = os.path.join(self.sig_dir, "ai_learned.json")
         self.user_rules_path = os.path.join(base_dir, "user_rules.json")
         self.aliases: Dict[str, Tuple[str, str]] = {}
 
@@ -196,7 +200,7 @@ class SignatureDatabase:
         ts = time.strftime("%Y%m%d_%H%M%S")
         sdir = os.path.join(self.snap_dir, f"{ts}_{tag}")
         os.makedirs(sdir, exist_ok=True)
-        for p in (self.builtin_path, self.custom_path, self.learned_path, self.private_imported_path, self.auto_learned_path):
+        for p in (self.builtin_path, self.custom_path, self.learned_path, self.private_imported_path, self.auto_learned_path, self.ai_learned_path):
             if os.path.exists(p):
                 shutil.copy2(p, os.path.join(sdir, os.path.basename(p)))
         # Keep latest 20 snapshots
@@ -224,7 +228,7 @@ class SignatureDatabase:
             return False, "暂无可用快照"
         chosen = snap_name if (snap_name and snap_name in snaps) else snaps[-1]
         latest = os.path.join(self.snap_dir, chosen)
-        for fn in ("builtin.json", "custom.json", "learned.json", "private_imported.json", "auto_learned.json"):
+        for fn in ("builtin.json", "custom.json", "learned.json", "private_imported.json", "auto_learned.json", "ai_learned.json"):
             src = os.path.join(latest, fn)
             if os.path.exists(src):
                 shutil.copy2(src, os.path.join(self.sig_dir, fn))
@@ -234,13 +238,13 @@ class SignatureDatabase:
     def reload(self, force: bool = False) -> bool:
         """Hot-compile all signature files if modified. Returns True if recompiled."""
         cur_mtimes: Dict[str, float] = {}
-        for p in (self.builtin_path, self.custom_path, self.learned_path, self.private_imported_path, self.auto_learned_path, self.l7fp_learned_path, self.user_rules_path):
+        for p in (self.builtin_path, self.custom_path, self.learned_path, self.private_imported_path, self.auto_learned_path, self.l7fp_learned_path, self.ai_learned_path, self.user_rules_path):
             cur_mtimes[p] = os.path.getmtime(p) if os.path.exists(p) else 0.0
         if not force and cur_mtimes == self._mtimes:
             return False
 
         eng = CompiledEngine()
-        for p in (self.builtin_path, self.learned_path, self.private_imported_path, self.auto_learned_path, self.l7fp_learned_path, self.custom_path):
+        for p in (self.builtin_path, self.learned_path, self.private_imported_path, self.auto_learned_path, self.l7fp_learned_path, self.ai_learned_path, self.custom_path):
             doc = self._read_json(p)
             for cid, cname in (doc.get("categories") or {}).items():
                 eng.categories[str(cid)] = str(cname)
