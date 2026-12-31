@@ -420,6 +420,10 @@
                                         {
                                             "type":  "domain",
                                             "value":  "amemv.com"
+                                        },
+                                        {
+                                            "type":  "user_agent",
+                                            "value":  "ttplayer"
                                         }
                                     ]
                  },
@@ -604,6 +608,10 @@
                                         {
                                             "type":  "domain",
                                             "value":  "gstatic.com"
+                                        },
+                                        {
+                                            "type":  "domain",
+                                            "value":  "turns.goog"
                                         }
                                     ]
                  },
@@ -772,6 +780,10 @@
                                         {
                                             "type":  "domain",
                                             "value":  "dbankcloud.cn"
+                                        },
+                                        {
+                                            "type":  "cidr",
+                                            "value":  "110.41.0.0/16"
                                         }
                                     ]
                  },
@@ -1908,6 +1920,38 @@
                                         {
                                             "type":  "domain",
                                             "value":  "apple.com"
+                                        }
+                                    ]
+                 },
+                 {
+                     "id":  "workbuddy",
+                     "name":  "WorkBuddy",
+                     "category":  "ai",
+                     "priority":  168,
+                     "signatures":  [
+                                        {
+                                            "type":  "user_agent",
+                                            "value":  "WorkBuddy/"
+                                        },
+                                        {
+                                            "type":  "domain",
+                                            "value":  "workbuddy.tencent.com"
+                                        },
+                                        {
+                                            "type":  "domain",
+                                            "value":  "workbuddy.ai"
+                                        },
+                                        {
+                                            "type":  "domain",
+                                            "value":  "workbuddystatic.com"
+                                        },
+                                        {
+                                            "type":  "domain",
+                                            "value":  "workbuddystatic-intl.com"
+                                        },
+                                        {
+                                            "type":  "domain_glob",
+                                            "value":  "*workbuddy*"
                                         }
                                     ]
                  }

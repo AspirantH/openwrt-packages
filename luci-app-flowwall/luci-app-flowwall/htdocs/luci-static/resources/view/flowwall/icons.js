@@ -43,7 +43,7 @@ var BRAND_REGISTRY = [
 	[['优酷', 'youku'], ['#38bdf8', '#ef4444', '优', '#ffffff']],
 	[['芒果tv', 'mgtv'], ['#fb923c', '#f97316', '芒', '#ffffff']],
 	[['netflix'], ['#dc2626', '#991b1b', 'N', '#ffffff']],
-	[['emby', 'jellyfin', 'plex'], ['#22c55e', '#15803d', '@play', '#ffffff']],
+	[['emby', 'jellyfin', 'plex'], ['#52b54b', '#3e9938', '@emby', '#ffffff']],
 	[['spotify'], ['#22c55e', '#15803d', '@music', '#ffffff']],
 	[['网易云音乐', 'netease'], ['#ef4444', '#b91c1c', '@music', '#ffffff']],
 	[['qq音乐', '汽水音乐'], ['#10b981', '#059669', '@music', '#ffffff']],
@@ -57,6 +57,7 @@ var BRAND_REGISTRY = [
 	[['kimi'], ['#1e293b', '#334155', 'K', '#ffffff']],
 	[['通义千问', 'qwen'], ['#6366f1', '#4338ca', '千', '#ffffff']],
 	[['copilot'], ['#0ea5e9', '#6366f1', '@spark', '#ffffff']],
+	[['workbuddy', 'codebuddy'], ['#111827', '#2563eb', 'WB', '#ffffff']],
 
 	[['淘宝', 'taobao', '天猫', 'tmall'], ['#f97316', '#ea580c', '淘', '#ffffff']],
 	[['京东', 'jd'], ['#ef4444', '#dc2626', 'JD', '#ffffff']],
@@ -69,7 +70,7 @@ var BRAND_REGISTRY = [
 	[['今日头条', 'toutiao'], ['#ef4444', '#dc2626', '头', '#ffffff']],
 	[['番茄小说'], ['#f97316', '#ea580c', '番', '#ffffff']],
 
-	[['google play', 'playstore'], ['#34d399', '#3b82f6', '@play', '#ffffff']],
+	[['google play', 'playstore'], ['#ffffff', '#f8fafc', '@gplay', '#4285f4']],
 	[['google'], ['#4285f4', '#34a853', 'G', '#ffffff']],
 	[['apple', 'icloud', 'app store', 'applestore'], ['#334155', '#0f172a', '@apple', '#ffffff']],
 	[['microsoft edge', 'edge'], ['#0ea5e9', '#10b981', 'E', '#ffffff']],
@@ -77,7 +78,11 @@ var BRAND_REGISTRY = [
 	[['microsoft', 'm365', 'office'], ['#2563eb', '#0ea5e9', '@grid', '#ffffff']],
 	[['github'], ['#1e293b', '#0f172a', '@code', '#ffffff']],
 	[['cloudflare'], ['#f97316', '#f59e0b', '@cloud', '#ffffff']],
+	[['华为智慧生活', 'hilink', 'huawei_iot'], ['#0a59f7', '#2563eb', '@hilink', '#ffffff']],
 	[['华为', 'huaweicloud', 'huawei'], ['#ef4444', '#b91c1c', '华', '#ffffff']],
+	[['hamachi'], ['#0072ce', '#004c97', '@hamachi', '#ffffff']],
+	[['websocket'], ['#0f766e', '#0d9488', '@websocket', '#ffffff']],
+	[['重庆本地', '本地服务'], ['#0ea5e9', '#0284c7', '@city', '#ffffff']],
 	[['阿里', 'aliyun', 'alibaba'], ['#f97316', '#ea580c', '阿', '#ffffff']],
 	[['腾讯', 'qcloud'], ['#2563eb', '#1d4ed8', '腾', '#ffffff']],
 	[['百度', 'baidu'], ['#2563eb', '#1e40af', '度', '#ffffff']],
@@ -180,6 +185,40 @@ function buildGlyphNode(glyph, fg) {
 			return svgEl('path', { d: 'M8.5 7.2c.5-.4 1.3-.3 1.7.3l1.1 1.7c.3.5.2 1.1-.2 1.5l-.8.8a8.5 8.5 0 0 0 3.4 3.4l.8-.8c.4-.4 1-.5 1.5-.2l1.7 1.1c.6.4.7 1.2.3 1.7l-.9 1c-.8.8-2 .9-3 .5A13.5 13.5 0 0 1 7 10.2c-.4-1-.3-2.2.5-3z', fill: fg });
 		case '@apple':
 			return svgEl('circle', { cx: 12, cy: 12.5, r: 4.8, fill: fg });
+		case '@gplay':
+			return svgEl('g', {}, [
+				svgEl('path', { d: 'M6.8 5.2c-.3.3-.5.8-.5 1.4v10.8c0 .6.2 1.1.5 1.4l6.6-6.8-6.6-6.8z', fill: '#4285f4' }),
+				svgEl('path', { d: 'M15.6 9.8L8.2 5.5c-.6-.3-1.1-.3-1.4-.3l6.6 6.8 2.2-2.2z', fill: '#34a853' }),
+				svgEl('path', { d: 'M15.6 14.2l-2.2-2.2-6.6 6.8c.3 0 .8 0 1.4-.3l7.4-4.3z', fill: '#ea4335' }),
+				svgEl('path', { d: 'M18.3 11.3l-2.7-1.5-2.2 2.2 2.2 2.2 2.7-1.5c.8-.5.8-1 0-1.4z', fill: '#fbbc05' })
+			]);
+		case '@emby':
+			return svgEl('g', {}, [
+				svgEl('rect', { x: 6.2, y: 6.2, width: 11.6, height: 11.6, rx: 2.2, transform: 'rotate(45 12 12)', fill: 'rgba(255,255,255,0.22)' }),
+				svgEl('path', { d: 'M10 8.2L16.8 12L10 15.8Z', fill: fg })
+			]);
+		case '@hilink':
+			return svgEl('g', { fill: 'none', stroke: fg, 'stroke-width': '1.7', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, [
+				svgEl('path', { d: 'M5.5 11.2L12 5.8l6.5 5.4' }),
+				svgEl('path', { d: 'M7.5 10.5v7h9v-7' }),
+				svgEl('path', { d: 'M10 14.5a2.8 2.8 0 0 1 4 0' }),
+				svgEl('circle', { cx: 12, cy: 16.2, r: 0.8, fill: fg, stroke: 'none' })
+			]);
+		case '@hamachi':
+			return svgEl('g', {}, [
+				svgEl('path', { d: 'M12 7.2L7.5 15.5h9L12 7.2z', fill: 'none', stroke: fg, 'stroke-width': '1.6' }),
+				svgEl('circle', { cx: 12, cy: 7.2, r: 2.1, fill: fg }),
+				svgEl('circle', { cx: 7.5, cy: 15.5, r: 2.1, fill: fg }),
+				svgEl('circle', { cx: 16.5, cy: 15.5, r: 2.1, fill: fg })
+			]);
+		case '@websocket':
+			return svgEl('path', { d: 'M6 9.5h11m0 0l-3-2.8m3 2.8l-3 2.8M18 14.5H7m0 0l3-2.8m-3 2.8l3 2.8', stroke: fg, 'stroke-width': '1.8', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', fill: 'none' });
+		case '@city':
+			return svgEl('g', { fill: fg }, [
+				svgEl('rect', { x: 5.5, y: 10, width: 3.5, height: 8, rx: 0.6 }),
+				svgEl('rect', { x: 10.2, y: 6.2, width: 4, height: 11.8, rx: 0.6 }),
+				svgEl('rect', { x: 15.4, y: 12, width: 3.2, height: 6, rx: 0.6 })
+			]);
 		default:
 			var fsize = glyph.length > 1 ? '9.2' : '11';
 			return svgEl('text', {

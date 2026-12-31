@@ -116,14 +116,7 @@ class AutoLearner:
             c_ln = f"{expr} /usr/bin/flowwall-ctl update-online >/dev/null 2>&1 # flowwall-online"
             lines.append(c_ln)
             added_cron.append(c_ln)
-        if cfg.get("auto_learn_enabled", True):
-            iv = int(cfg.get("auto_learn_interval_min", 10))
-            if iv not in (10, 15, 30, 60):
-                iv = 10
-            expr_l = "5 * * * *" if iv == 60 else f"*/{iv} * * * *"
-            c_ln2 = f"{expr_l} /usr/bin/flowwall-ctl learn-now >/dev/null 2>&1 # flowwall-learn"
-            lines.append(c_ln2)
-            added_cron.append(c_ln2)
+        # The daemon schedules learning. Avoid a second concurrent cron job.
         try:
             with open(cron_p + ".tmp", "w", encoding="utf-8") as f:
                 for ln in lines:
@@ -134,6 +127,62 @@ class AutoLearner:
         except Exception as exc:
             return {"ok": False, "cron": added_cron, "message": str(exc)}
         return {"ok": True, "cron": added_cron, "message": "自动化更新与自学习定时计划已生效"}
+
+    def _count_disk_learned(self) -> Tuple[int, int]:
+        """Fast mtime-cached count of (non_domain_sigs, domain_sigs) across auto_learned + l7fp_learned."""
+        l7fp_p = getattr(self.sigdb, "l7fp_learned_path", os.path.join(self.sigdb.sig_dir, "l7fp_learned.json"))
+        try:
+            mt1 = os.path.getmtime(self.auto_sig_path) if os.path.exists(self.auto_sig_path) else 0.0
+            mt2 = os.path.getmtime(l7fp_p) if os.path.exists(l7fp_p) else 0.0
+        except OSError:
+            mt1 = mt2 = 0.0
+        cache = getattr(self, "_disk_cnt_cache", None)
+        if cache is not None and cache[0] == (mt1, mt2):
+            return cache[1], cache[2]
+        tot_nondom = 0
+        tot_dom = 0
+        if mt1 > 0:
+            try:
+                d = json.load(open(self.auto_sig_path, "r", encoding="utf-8"))
+                for a in (d.get("apps") or []):
+                    for s in (a.get("signatures") or []):
+                        if isinstance(s, dict):
+                            if s.get("type") in ("domain", "domain_exact"):
+                                tot_dom += 1
+                            else:
+                                tot_nondom += 1
+            except Exception:
+                pass
+        if mt2 > 0:
+            try:
+                l7d = json.load(open(l7fp_p, "r", encoding="utf-8"))
+                for a in (l7d.get("apps") or []):
+                    tot_nondom += len(a.get("signatures") or [])
+            except Exception:
+                pass
+        self._disk_cnt_cache = ((mt1, mt2), tot_nondom, tot_dom)
+        return tot_nondom, tot_dom
+
+    def refresh_learned_counts(self, added: int = 0) -> None:
+        """Sync learn_state.json immediately when L7 fingerprint auto-learning writes new rules."""
+        tot_nondom, tot_dom = self._count_disk_learned()
+        tot = tot_nondom + tot_dom
+        st = self.load_state()
+        if tot == st.get("total_learned_sigs") and added <= 0:
+            return
+        st["last_learn_ts"] = int(time.time())
+        st["last_learn_ok"] = True
+        if added > 0:
+            st["last_learn_added"] = int(added)
+        st["total_learned_sigs"] = tot
+        st["learned_non_domain"] = tot_nondom
+        st["learned_cname_domains"] = tot_dom
+        st["last_learn_msg"] = (
+            f"自学习完成: 累计 {tot} 条 "
+            f"(非域名 CIDR/L7/JA4 特征 {tot_nondom} 条 · CNAME溯源 {tot_dom} 条)"
+            + (f"，本次新增 +{added} 条" if added > 0 else "")
+        )
+        self.save_state(st)
 
     def load_state(self) -> Dict[str, Any]:
         default = {
@@ -158,6 +207,11 @@ class AutoLearner:
                     default.update(d)
             except Exception:
                 pass
+        disk_nd, disk_dom = self._count_disk_learned()
+        if disk_nd + disk_dom > 0 and (disk_nd + disk_dom != int(default.get("total_learned_sigs") or 0)):
+            default["learned_non_domain"] = disk_nd
+            default["learned_cname_domains"] = disk_dom
+            default["total_learned_sigs"] = disk_nd + disk_dom
         return default
 
     def save_state(self, st: Dict[str, Any]) -> None:
@@ -321,6 +375,43 @@ class AutoLearner:
             return True
 
         # ------------------------------------------------------------------
+        # Track 0: FlowWall-native live L7 sniffer dedicated public IPs
+        #          (works on ANY clean OpenWrt router with ZERO ntopng/OpenClash/dnsq.log!)
+        # ------------------------------------------------------------------
+        native_cand_p = "/tmp/flowwall/native_learn_candidates.json"
+        if os.path.exists(native_cand_p):
+            try:
+                nc = json.load(open(native_cand_p, "r", encoding="utf-8"))
+                for row in (nc.get("dedicated_ips") or []):
+                    if not isinstance(row, list) or len(row) < 3:
+                        continue
+                    sip, anm, acat = str(row[0]), str(row[1]), str(row[2])
+                    if not anm or anm == "未识别" or self._is_shared_infra(anm):
+                        continue
+                    cidr_c = self._is_public_unicast(sip)
+                    if cidr_c:
+                        if _add_learned_sig(anm, "auto_learned", acat or "自学习特征", "cidr", cidr_c):
+                            added_nondom += 1
+            except Exception:
+                pass
+        elif os.path.exists("/tmp/flowwall/status.json"):
+            try:
+                st_doc = json.load(open("/tmp/flowwall/status.json", "r", encoding="utf-8"))
+                for a in ((st_doc.get("app_windows") or {}).get("24h") or [])[:60]:
+                    anm = str(a.get("app") or "")
+                    acat = str(a.get("category") or "自学习特征")
+                    lf = a.get("last_flow") or {}
+                    sip = str(lf.get("dst") or "")
+                    if not anm or anm == "未识别" or self._is_shared_infra(anm):
+                        continue
+                    cidr_c = self._is_public_unicast(sip)
+                    if cidr_c:
+                        if _add_learned_sig(anm, "auto_learned", acat, "cidr", cidr_c):
+                            added_nondom += 1
+            except Exception:
+                pass
+
+        # ------------------------------------------------------------------
         # Track 1 & 2: Harvest live ntopng L7 protocols + dedicated server CIDRs
         # ------------------------------------------------------------------
         ntop_rows = live_ntop_flows
@@ -412,7 +503,7 @@ class AutoLearner:
         self._save_auto_doc(doc)
         self.sigdb.reload(force=True)
 
-        # Count totals in auto_learned.json
+        # Count totals in auto_learned.json + l7fp_learned.json (JA3/JA4/JA4_CTX)
         tot_nondom = 0
         tot_dom = 0
         for a in apps_list:
@@ -422,6 +513,14 @@ class AutoLearner:
                         tot_dom += 1
                     else:
                         tot_nondom += 1
+        l7fp_p = getattr(self.sigdb, "l7fp_learned_path", os.path.join(self.config_dir, "signatures", "l7fp_learned.json"))
+        if os.path.exists(l7fp_p):
+            try:
+                l7d = json.load(open(l7fp_p, "r", encoding="utf-8"))
+                for a in (l7d.get("apps") or []):
+                    tot_nondom += len(a.get("signatures") or [])
+            except Exception:
+                pass
 
         st = self.load_state()
         st["last_learn_ts"] = int(time.time())
@@ -825,3 +924,4 @@ class AutoLearner:
                 break
 
         return results
+

@@ -25,6 +25,19 @@ MAX_PAYLOAD = 1536
 _VLAN_TPIDS = (0x8100, 0x88A8, 0x9100)
 
 
+def merge_l7_meta(old: L7PacketMeta, new: L7PacketMeta) -> L7PacketMeta:
+    """Keep handshake evidence while filling fields discovered on later packets."""
+    generic = {"", "TLS", "QUIC", "HTTP", "TCP", "UDP"}
+    if new.l7_proto and (not old.l7_proto or
+                         (old.l7_proto.upper() in generic and new.l7_proto.upper() not in generic)):
+        old.l7_proto = new.l7_proto
+    for field in ("ja3_hash", "ja4_fp", "alpn", "http_method", "http_ctype",
+                  "user_agent", "sni_hint", "cert_sha1", "cert_sans", "tcp_fp", "splt_class"):
+        if not getattr(old, field) and getattr(new, field):
+            setattr(old, field, getattr(new, field))
+    return old
+
+
 class L7Sniffer(threading.Thread):
     """Background thread: raw-socket capture -> L7PacketMeta cache."""
 
@@ -52,7 +65,16 @@ class L7Sniffer(threading.Thread):
     def run(self) -> None:  # noqa: D401
         try:
             sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
-            sock.bind((self.iface, ETH_P_ALL))
+            bound = False
+            if self.iface and self.iface not in ("any", "auto"):
+                try:
+                    sock.bind((self.iface, ETH_P_ALL))
+                    bound = True
+                except OSError:
+                    bound = False
+            if not bound:
+                sock.bind(("", ETH_P_ALL))
+                self.iface = "any"
             sock.settimeout(1.0)
         except Exception as exc:  # pragma: no cover - depends on kernel perms
             self.failed = f"{type(exc).__name__}: {exc}"
@@ -165,8 +187,8 @@ class L7Sniffer(threading.Thread):
             self.store[rkey] = (rmeta, now)
             return
 
-        if prev is not None and prev[0].l7_proto:
-            # Already fingerprinted client->server: still append SPLT up to 16 packets
+        if prev is not None and prev[0].l7_proto and len(prev[0].splt_lens) >= 8:
+            # Limit additional parsing to the first few packets.
             pmeta = prev[0]
             if len(pmeta.splt_lens) < 16:
                 if pmeta.splt_last_ts > 0:
@@ -208,11 +230,14 @@ class L7Sniffer(threading.Thread):
 
         # keep the richer of old/new meta (e.g. QUIC then HTTP on same 5-tuple)
         if prev is not None:
-            old = prev[0]
-            if not meta.sni_hint and old.sni_hint:
-                meta.sni_hint = old.sni_hint
-            if old.splt_lens:
-                meta.splt_lens = (old.splt_lens + [plen_real])[:16]
+            old = merge_l7_meta(prev[0], meta)
+            if old.splt_last_ts > 0 and len(old.splt_lens) < 16:
+                old.splt_iats.append(min(60000, max(0, int((now - old.splt_last_ts) * 1000))))
+            old.splt_last_ts = now
+            old.splt_lens = (old.splt_lens + [plen_real])[:16]
+            if len(old.splt_lens) >= 8 and not old.splt_class:
+                old.splt_class = classify_splt(old.splt_lens, old.splt_iats, proto)
+            meta = old
         self.store[key] = (meta, now)
         self.metas += 1
         if len(self.store) > self.max_flows or now - self._last_prune > 30.0:

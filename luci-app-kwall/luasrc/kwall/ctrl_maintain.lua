@@ -488,12 +488,11 @@ end
 
 local SECRET_UCI_KEYS = {
 	password = true, uuid = true, auth_str = true, hysteria2_auth_password = true,
-	hysteria_auth_password = true, hysteria_auth_string = true, snell_psk = true,
 	wireguard_secret_key = true, wireguard_preshared_key = true, warp_private_key = true,
 	warp_license = true, masque_private_key = true, masque_license = true,
-	masque_warp_private_key = true, sudoku_key = true, reality_privateKey = true,
+	masque_warp_private_key = true, reality_privateKey = true,
 	reality_publicKey = true, reality_shortId = true, hysteria2_obfs_password = true,
-	hysteria_obfs = true, ssh_priv_key = true, tuic_uuid = true, tuic_password = true,
+	ssh_priv_key = true, ssh_priv_key_pp = true, tuic_uuid = true, tuic_password = true,
 	webdav_password = true, webdav_user = true, webdav_url = true,
 	custom_headers = true, info_url = true, custom_override_json = true,
 }
@@ -1583,7 +1582,7 @@ local function srs_inspector()
 						if st and (st.size or 0) > 0 then
 							items[#items + 1] = {
 								key = ident,
-								label = ident .. " (Cached)",
+								label = ident .. " (" .. i18n.translate("Cached") .. ")",
 								group = i18n.translate("Custom Cached .srs"),
 								cached = true,
 								size = st.size,
@@ -1596,10 +1595,10 @@ local function srs_inspector()
 		end
 		local stocks = {}
 		for _, sf in ipairs({
-			{ key = "stock:gfwlist", path = "/usr/share/kwall/rules/gfwlist", label = "GFW List (gfwlist)" },
-			{ key = "stock:chnlist", path = "/usr/share/kwall/rules/chnlist", label = "China Domains (chnlist)" },
-			{ key = "stock:chnroute", path = "/usr/share/kwall/rules/chnroute", label = "China IPv4 (chnroute)" },
-			{ key = "stock:chnroute6", path = "/usr/share/kwall/rules/chnroute6", label = "China IPv6 (chnroute6)" },
+			{ key = "stock:gfwlist", path = "/usr/share/kwall/rules/gfwlist", label = i18n.translate("GFW List (gfwlist)") },
+			{ key = "stock:chnlist", path = "/usr/share/kwall/rules/chnlist", label = i18n.translate("China Domains (chnlist)") },
+			{ key = "stock:chnroute", path = "/usr/share/kwall/rules/chnroute", label = i18n.translate("China IPv4 (chnroute)") },
+			{ key = "stock:chnroute6", path = "/usr/share/kwall/rules/chnroute6", label = i18n.translate("China IPv6 (chnroute6)") },
 		}) do
 			local st = fs.stat(sf.path)
 			if st and (st.size or 0) > 0 then

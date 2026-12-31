@@ -841,11 +841,11 @@ local function resolve_cert_probe_params()
 	local port = tonumber(port_raw:match("^(%d+)") or port_raw) or 0
 	sni = (sni ~= "") and sni or address
 	local h3, timeout = false, 8
-	if protocol == "hysteria2" or ntype == "Hysteria2" or protocol == "hysteria" or protocol == "tuic" or protocol == "masque" then
+	if protocol == "hysteria2" or ntype == "Hysteria2" or protocol == "tuic" or protocol == "masque" then
 		h3 = true
 		timeout = 15
 		if port == 0 and id ~= "" then
-			local hop = http.formvalue("hop") or uci_get(id, "hysteria2_hop") or uci_get(id, "hysteria_hop") or "0"
+			local hop = http.formvalue("hop") or uci_get(id, "hysteria2_hop") or "0"
 			port = tonumber(tostring(hop):match("^%s*(%d+)")) or 0
 		end
 	end
@@ -1292,6 +1292,7 @@ local function node_overview_data()
 		end
 	end)
 
+	local global_post_wf = tostring(uci_get("@global_subscribe[0]", "post_update_workflow") or "1")
 	local subs = {}
 	uci_foreach("subscribe_list", function(s)
 		local sid = s[".name"]
@@ -1323,6 +1324,7 @@ local function node_overview_data()
 			update_time_mode = s.update_time_mode or "04:30",
 			update_interval_mode = s.update_interval_mode or "12",
 			post_update_workflow = s.post_update_workflow or "global",
+			eff_post_update_workflow = (not s.post_update_workflow or s.post_update_workflow == "" or s.post_update_workflow == "global") and global_post_wf or tostring(s.post_update_workflow),
 			filter_discard_list = type(s.filter_discard_list) == "table" and s.filter_discard_list or (s.filter_discard_list and { s.filter_discard_list } or {}),
 			filter_keep_list = type(s.filter_keep_list) == "table" and s.filter_keep_list or (s.filter_keep_list and { s.filter_keep_list } or {}),
 			access_mode = s.access_mode or "",
@@ -1388,6 +1390,7 @@ local function node_overview_data()
 		fav_count = total_fav_nodes,
 		tested_ok = total_tested_ok,
 		subscriptions = subs,
+		global_post_update_workflow = global_post_wf,
 		pools = pools,
 		protocols = proto_counts,
 		delays_cache = delays_cache,
@@ -2267,7 +2270,7 @@ local function test_chain_proxy()
 					ob.transport.download.detour = ob.detour or "direct"
 				end
 			end
-			if ob.server and not api.datatypes.hostname(ob.server) and not ob.realm and ob.domain_resolver then
+			if ob.server and not api.datatypes.hostname(ob.server) and ob.domain_resolver then
 				ob.domain_resolver = nil
 			end
 			outbounds[#outbounds + 1] = ob
@@ -2367,11 +2370,10 @@ local function test_chain_proxy()
 			util_sb.add_ech_dns(dns_cfg, outbounds, "direct")
 		end
 
-		local need_warp_db, need_masque_db, has_realm = false, false, false
+		local need_warp_db, need_masque_db = false, false
 		for _, ob in ipairs(outbounds) do
 			if ob.type == "warp" then need_warp_db = true end
 			if ob.type == "masque" and api.is_singbox_extended() then need_masque_db = true end
-			if ob.realm ~= nil then has_realm = true end
 		end
 		util_sb.extract_endpoints(outbounds, endpoints)
 		outbounds[#outbounds + 1] = { type = "direct", tag = "direct", routing_mark = 255 }
@@ -2401,9 +2403,6 @@ local function test_chain_proxy()
 			},
 			outbounds = outbounds,
 			endpoints = (#endpoints > 0) and endpoints or nil,
-			http_clients = has_realm and {
-				{ tag = "direct_http_client", detour = "direct" },
-			} or nil,
 			experimental = exp_cfg,
 			route = {
 				final = main_tag,
@@ -2419,7 +2418,7 @@ local function test_chain_proxy()
 	end
 
 	fs.writefile(cfg_file, cfg_json)
-	local chk_out = api.trim(luci.sys.exec(util.shellquote(bin_path) .. " check -c " .. util.shellquote(cfg_file) .. " 2>&1; printf '\n__RC=%d' $?") or "")
+	local chk_out = api.trim(luci.sys.exec(util.shellquote(bin_path) .. " check --disable-color -c " .. util.shellquote(cfg_file) .. " 2>&1; printf '\n__RC=%d' $?") or "")
 	local chk_rc = tonumber(chk_out:match("__RC=(%d+)%s*$") or "1") or 1
 	if chk_rc ~= 0 then
 		local clean_chk = api.trim(chk_out:gsub("__RC=%d+%s*$", "")):sub(1, 240)
@@ -2431,7 +2430,7 @@ local function test_chain_proxy()
 		})
 		return
 	end
-	luci.sys.call(string.format("(%s run -c %s >%s 2>&1 & echo $! >%s) </dev/null >/dev/null 2>&1",
+	luci.sys.call(string.format("(%s run --disable-color -c %s >%s 2>&1 & echo $! >%s) </dev/null >/dev/null 2>&1",
 		util.shellquote(bin_path), util.shellquote(cfg_file), util.shellquote(err_file), util.shellquote(pid_file)))
 	local probe_pid = api.trim(fs.readfile(pid_file) or "")
 
@@ -3432,7 +3431,27 @@ local function sub_retry_via_proxy()
 	http_write_json({ ok = true, section = sid, access_mode = "proxy" })
 end
 
+local function save_node_list_pref()
+	local vm = api.trim(http.formvalue("view_mode") or "")
+	if vm ~= "grid" and vm ~= "table" then
+		http_write_json({ ok = false, message = i18n.translate("Invalid view mode.") })
+		return
+	end
+	local gother_id = nil
+	uci_foreach("global_other", function(s)
+		gother_id = s[".name"]
+		return false
+	end)
+	if not gother_id or gother_id == "" then
+		gother_id = uci:add(c_config, "global_other")
+	end
+	uci_set(gother_id, "node_list_view", vm)
+	local chg = persist_uci_without_procd_reload()
+	http_write_json({ ok = true, view_mode = vm, uci_changes_count = chg })
+end
+
 M.toggle_node_fav = toggle_node_fav
+M.save_node_list_pref = save_node_list_pref
 M.clean_timeout_nodes = clean_timeout_nodes
 M.preview_batch_group = preview_batch_group
 local function dangling_refs_action()
@@ -3628,11 +3647,11 @@ end
 local PROTO_PRETTY_MAP = {
 	vless = "VLESS", vmess = "VMess", trojan = "Trojan",
 	ss = "Shadowsocks", ssr = "SSR",
-	hysteria2 = "Hysteria2", hy2 = "Hysteria2", hysteria = "Hysteria",
+	hysteria2 = "Hysteria2", hy2 = "Hysteria2",
 	tuic = "TUIC", anytls = "AnyTLS", wireguard = "WireGuard",
 	warp = "WARP", masque = "MASQUE", socks = "SOCKS5", socks5 = "SOCKS5",
-	http = "HTTP", https = "HTTPS", snell = "Snell", naive = "NaiveProxy",
-	mieru = "Mieru", shadowtls = "ShadowTLS",
+	http = "HTTP", https = "HTTPS", ssh = "SSH", naive = "NaiveProxy",
+	shadowtls = "ShadowTLS",
 }
 
 local function preview_subscribe_url()
@@ -3985,7 +4004,7 @@ local function validate_singbox_json()
 
 	local tmp_cfg = "/tmp/kwl_sbchk_" .. api.gen_random_char(8) .. ".json"
 	fs.writefile(tmp_cfg, api.json_stringify(probe_cfg, 1))
-	local out = luci.sys.exec(util.shellquote(sb_bin) .. " check -c " .. util.shellquote(tmp_cfg) .. " 2>&1; printf '\\n__RC=%d' $?") or ""
+	local out = luci.sys.exec(util.shellquote(sb_bin) .. " check --disable-color -c " .. util.shellquote(tmp_cfg) .. " 2>&1; printf '\\n__RC=%d' $?") or ""
 	api.remove(tmp_cfg)
 
 	local rc = tonumber(out:match("__RC=(%d+)%s*$")) or 1

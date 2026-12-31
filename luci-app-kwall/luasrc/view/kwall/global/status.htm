@@ -20,9 +20,9 @@ local init_fo_enabled = map:get("@global[0]", "failover_enable") == "1"
 local INIT_PROTO_LABELS = {
 	vless = "VLESS", vmess = "VMess", trojan = "Trojan",
 	shadowsocks = "SS", ss = "SS", hysteria2 = "Hysteria2", hy2 = "Hysteria2",
-	hysteria = "Hysteria", tuic = "TUIC", anytls = "AnyTLS",
+	tuic = "TUIC", anytls = "AnyTLS",
 	wireguard = "WireGuard", warp = "WARP", socks = "SOCKS",
-	http = "HTTP", ssh = "SSH", mieru = "Mieru", naive = "Naive",
+	http = "HTTP", ssh = "SSH", naive = "Naive",
 	shadowtls = "ShadowTLS", masque = "MASQUE", _urltest = "URLTest",
 }
 local function init_clean_parts(sec, fallback_id)
@@ -2110,7 +2110,7 @@ end
 			};
 
 			var CHAIN_INFO_URL = '<%=api.url("entry_exit_chain_info")%>';
-			var LOG_DIAG_TRACE_URL = '<%=api.url("log")%>?tab=diag&autorun=entry_trace';
+			var LOG_DIAG_TRACE_URL = '<%=api.url("log")%>?type=diag&autorun=entry_trace';
 			var _lastChainSnapshotText = "";
 
 			window.pwCopyChainText = function(val, label, btn) {
@@ -2294,7 +2294,7 @@ end
 				}
 				if (!latestServiceRunning) {
 					if (tEl) tEl.textContent = "⚠ <%:Main Switch Enabled · Core Service Not Running%>";
-					if (aEl) aEl.textContent = "<%:Global proxy switch is ON, but Sing-Box is not running (stopped manually, rejected config, or missing valid node). Open Event Logbook or Click Save & Apply to restart.%>";
+					if (aEl) aEl.textContent = (window.pwDecodePcdata || String)("<%:Global proxy switch is ON, but Sing-Box is not running (stopped manually, rejected config, or missing valid node). Open Event Logbook or Click Save & Apply to restart.%>");
 					if (swBtn) swBtn.style.display = "";
 					if (lbBtn) lbBtn.style.display = "";
 					if (exBtn) exBtn.style.display = "";
@@ -2325,7 +2325,7 @@ end
 				if (probeStates.aliyun === "ok" && probeStates.google === "timeout" && probeStates.github === "timeout" && !isReturnHomeActive) {
 					if (probeAlertDismissedSig === curSig) { box.style.display = "none"; return; }
 					if (tEl) tEl.textContent = "<%:Domestic Direct OK · Overseas Proxy Timed Out%>";
-					if (aEl) aEl.textContent = "<%:Broadband & domestic routing are healthy, but both Google and GitHub probes timed out through the current proxy outbound. Switch active node or run 1-click self-check.%>";
+					if (aEl) aEl.textContent = (window.pwDecodePcdata || String)("<%:Broadband & domestic routing are healthy, but both Google and GitHub probes timed out through the current proxy outbound. Switch active node or run 1-click self-check.%>");
 					if (swBtn) swBtn.style.display = "";
 					if (exBtn) exBtn.style.display = "none";
 					if (dmBtn) dmBtn.style.display = "";
@@ -2334,7 +2334,7 @@ end
 				}
 				if (probeStates.aliyun === "timeout" && probeStates.google === "timeout" && probeStates.github === "timeout") {
 					if (probeAlertDismissedSig === curSig) { box.style.display = "none"; return; }
-					if (tEl) tEl.textContent = "<%:Both Domestic & Overseas Connectivity Timed Out%>";
+					if (tEl) tEl.textContent = (window.pwDecodePcdata || String)("<%:Both Domestic & Overseas Connectivity Timed Out%>");
 					if (aEl) aEl.textContent = "<%:All HTTP probes timed out. Check upstream WAN / PPPoE broadband connectivity or local DNS port conflicts first.%>";
 					if (swBtn) swBtn.style.display = "none";
 					if (exBtn) exBtn.style.display = "";
@@ -2351,7 +2351,7 @@ end
 						if (aEl) {
 							aEl.textContent = (latestTunDegraded.reason === "missing_tun")
 								? "<%:TUN mode is configured, but /dev/net/tun is missing on this system (install kmod-tun). KWall automatically fell back to Standard nftables mode so internet access continues uninterrupted.%>"
-								: "<%:TUN mode requires a Sing-Box active core (>= 1.14.0). KWall automatically fell back to Standard nftables mode for the current outbound node.%>";
+								: (window.pwDecodePcdata || String)("<%:TUN mode requires a Sing-Box active core (>= 1.14.0). KWall automatically fell back to Standard nftables mode for the current outbound node.%>");
 						}
 						if (swBtn) swBtn.style.display = "none";
 						if (dgBtn) dgBtn.style.display = "none";
@@ -3030,7 +3030,7 @@ end
 				}
 				if (!fromSwrCache) {
 					pwWriteSwrItem(PW_IP_SWR_KEY, data);
-					lastRouterExit = { ip: data.ip || "", cc: (data.cc || "").toUpperCase() };
+					lastRouterExit = { ip: data.ip || "", cc: (data.cc || data.flag_code || "").toUpperCase() };
 					probeBrowserPerspective(lastRouterExit);
 				}
 			}

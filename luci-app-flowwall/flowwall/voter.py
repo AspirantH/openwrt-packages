@@ -141,6 +141,7 @@ def run_engines(
         out.append(_verdict("tls_alpn", eng.alpn_map[meta.alpn.lower()], 1.0, meta.alpn))
 
     # 3) L7 protocol fingerprints (local parser + nDPI)
+    seen_l7 = set()
     for cand_proto in (ndpi_l7, meta.l7_proto):
         if not cand_proto:
             continue
@@ -149,7 +150,9 @@ def run_engines(
                 continue
             aid = eng.l7_map.get(part)
             if aid:
-                out.append(_verdict("l7_proto", aid, 1.0, cand_proto))
+                if aid not in seen_l7:
+                    out.append(_verdict("l7_proto", aid, 1.0, cand_proto))
+                    seen_l7.add(aid)
                 break
 
     # 4) Behavioural flow profile + SPLT encrypted-packet-sequence classifier
@@ -194,13 +197,23 @@ def run_engines(
     if not strict_no_domain:
         sni = (getattr(meta, "sni_hint", "") or "").strip().lower().rstrip(".")
         h_dns = (host_hint or "").strip().lower().rstrip(".")
-        if sni and "." in sni and not sni.replace(".", "").isdigit():
-            aid_s = eng.domains.lookup(sni)
-            if aid_s:
-                # Extracted directly from live TLS ClientHello / QUIC Initial packet (zero DNS needed!)
-                out.append(_verdict("sni", aid_s, 1.0, sni))
-        elif h_dns and "." in h_dns and not h_dns.replace(".", "").isdigit():
-            aid_d = eng.domains.lookup(h_dns)
+        def domain_candidate(host):
+            if not host or "." not in host or host.replace(".", "").isdigit():
+                return None
+            candidates = eng.domains.lookup_all(host)
+            ids = {aid for aid, _, _ in candidates}
+            if len(ids) == 1:
+                return next(iter(ids))
+            if len(ids) > 1:
+                supported = {v["aid"] for v in out if v["aid"] in ids and
+                             v["engine"] in ("payload_ac", "payload_regex", "http_ua", "l7_proto")}
+                return next(iter(supported)) if len(supported) == 1 else eng.domains.lookup(host)
+            return eng.domains.lookup(host)
+        aid_s = domain_candidate(sni)
+        if aid_s:
+            out.append(_verdict("sni", aid_s, 1.0, sni))
+        elif h_dns and h_dns != sni:
+            aid_d = domain_candidate(h_dns)
             if aid_d:
                 out.append(_verdict("domain_opt", aid_d, 1.0, h_dns))
 
@@ -243,6 +256,7 @@ def identify_voted(sdb: Any, **kwargs: Any) -> Tuple[str, str, str]:
     app_cat: Dict[str, str] = {}
     app_best_layer: Dict[str, Tuple[float, str]] = {}
 
+    tls_scores: Dict[str, float] = {}
     for v, nm, ct in resolved_verdicts:
         w = ENGINE_WEIGHTS.get(v["engine"], 0.3)
         conf = v["confidence"] * ENGINE_CONF.get(v["engine"], 0.5)
@@ -251,7 +265,12 @@ def identify_voted(sdb: Any, **kwargs: Any) -> Tuple[str, str, str]:
         # also matched, downweight umbrella buckets (e.g. Cloudflare / Google服务) by 0.35x!
         if has_specific and nm in UMBRELLA_APPS:
             contrib *= 0.35
-        scores[nm] = scores.get(nm, 0.0) + contrib
+        if v["engine"] in ("tls_ja3", "tls_ja4"):
+            previous = tls_scores.get(nm, 0.0)
+            tls_scores[nm] = max(previous, contrib)
+            scores[nm] = scores.get(nm, 0.0) + max(0.0, contrib - previous)
+        else:
+            scores[nm] = scores.get(nm, 0.0) + contrib
         app_cat[nm] = ct
         # Normalize L7 TLS/Cert/SNI handshake engines to 'tls_ja3' (TLS 握手/指纹特征),
         # while pure dnsmasq DNS lookups remain 'domain_opt' (域名辅助).
@@ -269,8 +288,6 @@ def identify_voted(sdb: Any, **kwargs: Any) -> Tuple[str, str, str]:
     tally = sorted(scores.items(), key=lambda kv: -kv[1])
     top_nm, top_score = tally[0]
     runner_score = tally[1][1] if len(tally) > 1 else 0.0
-    if top_score > 0.0 and (top_score >= runner_score * WINNER_MARGIN or top_score >= WINNER_ABS or len(tally) == 1):
-        return (top_nm, app_cat[top_nm], app_best_layer[top_nm][1])
-
-    # Tie fallback: pick highest-scoring specific app
+    if len(tally) > 1 and top_score < runner_score * WINNER_MARGIN:
+        return ("未识别", "未识别", "unknown")
     return (top_nm, app_cat[top_nm], app_best_layer[top_nm][1])

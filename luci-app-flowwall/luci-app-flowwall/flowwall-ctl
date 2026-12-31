@@ -1,0 +1,152 @@
+#!/usr/bin/python3
+"""FlowWall CLI controller (`/usr/bin/flowwall-ctl`).
+
+Supports status inspection, signature stats, PCAP offline learning, IP ban/unban,
+nftables script preview, snapshot rollback, and 10,000-signature benchmark.
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, "/usr/share/flowwall")
+
+from flowwall.enforcer import PolicyEnforcer, UnifiedFirewallCollector  # noqa: E402
+from flowwall.learner import AutoLearner  # noqa: E402
+from flowwall.matcher import AhoCorasickAutomaton  # noqa: E402
+from flowwall.sigdb import SignatureDatabase  # noqa: E402
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    st_file = os.path.join(args.runtime_dir, "status.json")
+    if os.path.exists(st_file):
+        with open(st_file, "r", encoding="utf-8") as f:
+            print(f.read())
+        return
+    sdb = SignatureDatabase(args.config_dir)
+    enf = PolicyEnforcer(args.config_dir, dry_run=True)
+    print(json.dumps({
+        "daemon_running": False,
+        "signatures": sdb.summary(),
+        "firewall": UnifiedFirewallCollector.collect(enf),
+    }, ensure_ascii=False, indent=2))
+
+
+def cmd_learn_pcap(args: argparse.Namespace) -> None:
+    sdb = SignatureDatabase(args.config_dir)
+    res = sdb.learn_from_pcap(
+        args.pcap,
+        commit_app_id=args.app_id or "",
+        commit_name=args.app_name or "",
+        commit_cat=args.category or "learned",
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_benchmark(args: argparse.Namespace) -> None:
+    count = int(args.count)
+    t0 = time.perf_counter()
+    ac = AhoCorasickAutomaton()
+    for i in range(count):
+        pat = f"FlowWall-Unlimited-Signature-Pattern-{i:06d}-LongPayloadMarker".encode("utf-8")
+        ac.add_pattern(pat, "bench_app", 100)
+    ac.build()
+    t_build = time.perf_counter() - t0
+
+    sample = (
+        b"\x00" * 512
+        + f"FlowWall-Unlimited-Signature-Pattern-{count - 1:06d}-LongPayloadMarker".encode("utf-8")
+        + b"\xff" * 512
+    )
+    iters = 2000
+    t1 = time.perf_counter()
+    hit = None
+    for _ in range(iters):
+        hit = ac.search_best(sample)
+    t_scan = time.perf_counter() - t1
+    mb_per_sec = (len(sample) * iters / 1048576.0) / max(t_scan, 1e-9)
+    print(json.dumps({
+        "patterns_loaded": ac.pattern_count,
+        "max_pattern_bytes": ac.max_pattern_length,
+        "build_time_ms": round(t_build * 1000, 2),
+        "scan_2000_pkts_ms": round(t_scan * 1000, 2),
+        "throughput_mb_s": round(mb_per_sec, 2),
+        "matched": hit,
+    }, indent=2))
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="FlowWall CLI Management Utility")
+    p.add_argument("--config-dir", default="/etc/flowwall")
+    p.add_argument("--data-dir", default="/var/lib/flowwall")
+    p.add_argument("--runtime-dir", default="/tmp/flowwall")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Show live daemon, DPI & unified firewall status")
+    sub.add_parser("learn-now", help="Run multi-track local auto-learning immediately")
+    sub.add_parser("update-online", help="Sync upstream open-source signatures + auto-learn")
+    sub.add_parser("check-update", help="Check GitHub latest FlowWall release")
+    sub.add_parser("self-update", help="Download, verify and install latest FlowWall .ipk if newer")
+    sub.add_parser("sync-user-assets", help="Import user's curated icons & .cfg features into FlowWall")
+
+    lp = sub.add_parser("learn-pcap", help="Extract L7 fingerprints (JA3/JA4/ALPN/UA/CIDR) from PCAP")
+    lp.add_argument("pcap", help="Path to .pcap / .pcapng / .gz file")
+    lp.add_argument("--app-id", default="", help="Optional app_id to commit learned signatures")
+    lp.add_argument("--app-name", default="", help="Optional display name when committing")
+    lp.add_argument("--category", default="learned")
+
+    bp = sub.add_parser("ban", help="Ban an external IP or CIDR in isolated table inet flowwall")
+    bp.add_argument("ip")
+    bp.add_argument("--reason", default="CLI封禁")
+
+    up = sub.add_parser("unban", help="Unban an IP or CIDR")
+    up.add_argument("ip")
+
+    sub.add_parser("nft-preview", help="Preview generated isolated nftables script")
+    sub.add_parser("rollback", help="Rollback custom/learned signatures to latest snapshot")
+
+    bm = sub.add_parser("benchmark", help="Run Aho-Corasick stress benchmark (default 10,000 rules)")
+    bm.add_argument("--count", type=int, default=10000)
+
+    args = p.parse_args()
+    if args.cmd == "status":
+        cmd_status(args)
+    elif args.cmd == "learn-now":
+        sdb = SignatureDatabase(args.config_dir)
+        res = AutoLearner(args.config_dir, args.data_dir, sdb).learn_now()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == "update-online":
+        sdb = SignatureDatabase(args.config_dir)
+        res = AutoLearner(args.config_dir, args.data_dir, sdb).update_online()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == "check-update":
+        from flowwall.updater import check_latest_release
+        print(json.dumps(check_latest_release(), ensure_ascii=False, indent=2))
+    elif args.cmd == "self-update":
+        from flowwall.updater import download_and_install
+        print(json.dumps(download_and_install(async_install=False), ensure_ascii=False, indent=2))
+    elif args.cmd == "sync-user-assets":
+        sdb = SignatureDatabase(args.config_dir)
+        res = AutoLearner(args.config_dir, args.data_dir, sdb).sync_user_oaf_assets()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == "learn-pcap":
+        cmd_learn_pcap(args)
+    elif args.cmd == "ban":
+        ok, msg = PolicyEnforcer(args.config_dir).ban_ip(args.ip, args.reason)
+        print(json.dumps({"ok": ok, "message": msg}, ensure_ascii=False))
+    elif args.cmd == "unban":
+        ok, msg = PolicyEnforcer(args.config_dir).unban_ip(args.ip)
+        print(json.dumps({"ok": ok, "message": msg}, ensure_ascii=False))
+    elif args.cmd == "nft-preview":
+        print(PolicyEnforcer(args.config_dir, dry_run=True).render_nft_script())
+    elif args.cmd == "rollback":
+        ok, msg = SignatureDatabase(args.config_dir).rollback_latest()
+        print(json.dumps({"ok": ok, "message": msg}, ensure_ascii=False))
+    elif args.cmd == "benchmark":
+        cmd_benchmark(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -56,6 +56,70 @@ UMBRELLA_APPS = {
 }
 
 
+# Built-in default app name consolidation (user_rules.json can override any entry).
+# Merges duplicate / case-variant / fragmented generic vendor buckets cleanly,
+# while keeping distinct flagship apps separate.
+BUILTIN_APP_ALIASES: Dict[str, Tuple[str, str]] = {
+    # Google 碎片基础服务 -> Google服务（保留 Gemini / YouTube / Google Play / Gmail / Drive / Maps 独立）
+    "Google": ("Google服务", "云服务与基础设施"),
+    "谷歌": ("Google服务", "云服务与基础设施"),
+    "Google网页服务": ("Google服务", "云服务与基础设施"),
+    "Google Cloud": ("Google服务", "云服务与基础设施"),
+    "Google Registry": ("Google服务", "云服务与基础设施"),
+    "Google Trust Services": ("Google服务", "云服务与基础设施"),
+    "Googlefcm": ("Google服务", "云服务与基础设施"),
+    "Google加密DNS": ("Google服务", "云服务与基础设施"),
+    "GoogleCall": ("Google服务", "云服务与基础设施"),
+    "Google学术": ("Google服务", "云服务与基础设施"),
+    "GoogleClassroom": ("Google服务", "云服务与基础设施"),
+    "Google Docs": ("Google服务", "云服务与基础设施"),
+    "Google Chat": ("Google服务", "云服务与基础设施"),
+    "Google Meet": ("Google服务", "云服务与基础设施"),
+    # Microsoft 重复项清洗（保留 OneDrive / Edge / Teams / Xbox / Outlook / Bing / MSN 独立）
+    "Microsoft": ("Microsoft / M365", "办公与协作"),
+    "Microsoft 365": ("Microsoft / M365", "办公与协作"),
+    "Microsoft PKI": ("Microsoft / M365", "办公与协作"),
+    "Azure云服务": ("Microsoft / M365", "办公与协作"),
+    "windows更新": ("Windows更新", "系统与网络"),
+    "微软Bing": ("Bing搜索", "办公与协作"),
+    "MSN": ("MSN资讯", "办公与协作"),
+    "Teams/Skype": ("Microsoft Teams", "办公与协作"),
+    "TeamsCall": ("Microsoft Teams", "办公与协作"),
+    # GitHub 大小写与子域重复清洗
+    "github": ("GitHub", "办公与协作"),
+    "GitHub服务": ("GitHub", "办公与协作"),
+    "GitHub网页": ("GitHub", "办公与协作"),
+    "GithubActions": ("GitHub", "办公与协作"),
+    "GithubPackages": ("GitHub", "办公与协作"),
+    "Github Copilot": ("GitHub Copilot", "AI与大模型"),
+    "GithubCopilot": ("GitHub Copilot", "AI与大模型"),
+    # 华为 / Apple / 阿里 / 腾讯 / 百度 / 字节 / Cloudflare 重复项清洗
+    "华为云": ("华为云服务", "云服务与基础设施"),
+    "HuaweiCloud": ("华为云服务", "云服务与基础设施"),
+    "Huawei DEV": ("华为云服务", "云服务与基础设施"),
+    "Apple App Store / iCloud": ("Apple服务", "云服务与基础设施"),
+    "Apple Store": ("Apple服务", "云服务与基础设施"),
+    "Apple云服务": ("Apple服务", "云服务与基础设施"),
+    "Apple PKI": ("Apple服务", "云服务与基础设施"),
+    "Apple Update": ("Apple服务", "云服务与基础设施"),
+    "苹果官网": ("Apple服务", "云服务与基础设施"),
+    "Apple音乐": ("Apple Music", "音乐与流媒体"),
+    "AppleTVPlus": ("Apple TV+", "视频与短剧"),
+    "AliCloud": ("阿里服务", "云服务与基础设施"),
+    "阿里CDN": ("阿里服务", "云服务与基础设施"),
+    "腾讯服务补充": ("腾讯服务", "云服务与基础设施"),
+    "Tencent DEV": ("腾讯服务", "云服务与基础设施"),
+    "Tencentvideo": ("腾讯视频", "视频与短剧"),
+    "百度": ("百度服务", "云服务与基础设施"),
+    "百度静态资源": ("百度服务", "云服务与基础设施"),
+    "Tiktok": ("TikTok", "视频与短剧"),
+    "字节监控": ("字节基础服务", "云服务与基础设施"),
+    "Cloudflare CN": ("Cloudflare", "云服务与基础设施"),
+    "Cloudflare Ipfs": ("Cloudflare", "云服务与基础设施"),
+    "Cloudflare加密DNS": ("Cloudflare", "云服务与基础设施"),
+}
+
+
 class CompiledEngine:
     """Immutable compiled snapshot of all unlimited signatures for lock-free hot-swap."""
 
@@ -175,7 +239,7 @@ class SignatureDatabase:
             for app in (doc.get("apps") or []):
                 self._compile_app_into(eng, app)
 
-        aliases_map: Dict[str, Tuple[str, str]] = {}
+        aliases_map: Dict[str, Tuple[str, str]] = dict(BUILTIN_APP_ALIASES)
         if os.path.exists(self.user_rules_path):
             try:
                 ur = json.load(open(self.user_rules_path, "r", encoding="utf-8"))
@@ -199,6 +263,7 @@ class SignatureDatabase:
 
         eng.ac.build()
         eng.ua_ac.build()
+        eng.ja4_prefix_map.sort(key=lambda item: -len(item[0]))
         self.engine = eng
         self._mtimes = cur_mtimes
         return True
@@ -496,8 +561,14 @@ class SignatureDatabase:
             if res:
                 return _refine_umbrella(res)
         if meta.ja4_fp:
+            ja4 = meta.ja4_fp.lower()
+            exact = eng.ja4_map.get(ja4)
+            if exact:
+                res = _resolve(exact, "tls_ja4")
+                if res:
+                    return _refine_umbrella(res)
             for pref, aid in eng.ja4_prefix_map:
-                if meta.ja4_fp.startswith(pref):
+                if ja4.startswith(pref):
                     res = _resolve(aid, "tls_ja4")
                     if res:
                         return _refine_umbrella(res)

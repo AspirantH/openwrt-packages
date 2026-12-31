@@ -172,16 +172,15 @@ class PolicyEnforcer:
                             a_obj = ipaddress.ip_address(ip_v)
                         except ValueError:
                             continue
-                        if a_obj.version != 4:
-                            continue
                         # Convert Mbps -> kbytes/second (1 Mbps = 125 KB/s)
                         kbps = max(64, int(round(mbps * 125.0)))
                         burst_kb = max(128, kbps)
+                        family = "ip" if a_obj.version == 4 else "ip6"
                         dev_limit_rules.append(
-                            f'        ip daddr {ip_v} limit rate over {kbps} kbytes/second burst {burst_kb} kbytes counter drop comment "FlowWall Limit Down {ip_v}"'
+                            f'        {family} daddr {ip_v} limit rate over {kbps} kbytes/second burst {burst_kb} kbytes counter drop comment "FlowWall Limit Down {ip_v}"'
                         )
                         dev_limit_rules.append(
-                            f'        ip saddr {ip_v} limit rate over {kbps} kbytes/second burst {burst_kb} kbytes counter drop comment "FlowWall Limit Up {ip_v}"'
+                            f'        {family} saddr {ip_v} limit rate over {kbps} kbytes/second burst {burst_kb} kbytes counter drop comment "FlowWall Limit Up {ip_v}"'
                         )
             except Exception:
                 pass
@@ -357,19 +356,30 @@ class PolicyEnforcer:
         if is_v6 and ((":" not in src_ip) or (":" not in dst_ip)):
             return False
         ekey = (src_ip, dst_ip, dport, proto.lower())
-        if now - self._applied_endpoints.get(ekey, 0.0) < 25.0:
+        if ekey in self._applied_endpoints and 0 <= now - self._applied_endpoints[ekey] < 25.0:
             return True
-        self._applied_endpoints[ekey] = now
         if self.dry_run:
             return True
         set_name = "app_block_flows_v6" if is_v6 else "app_block_flows_v4"
         elem = f"{{ {src_ip} . {dst_ip} . {proto.lower()} . {dport} timeout 3m }}"
-        r = subprocess.run(
-            ["nft", "add", "element", "inet", NFT_TABLE_NAME, set_name, elem],
-            capture_output=True,
-            timeout=3,
-        )
-        return r.returncode == 0
+        try:
+            r = subprocess.run(
+                ["nft", "add", "element", "inet", NFT_TABLE_NAME, set_name, elem],
+                capture_output=True,
+                timeout=3,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if r.returncode == 0:
+            if len(self._applied_endpoints) >= 4096:
+                self._applied_endpoints = {
+                    k: t for k, t in self._applied_endpoints.items() if 0 <= now - t < 25.0
+                }
+                if len(self._applied_endpoints) >= 4096:
+                    self._applied_endpoints.pop(next(iter(self._applied_endpoints)))
+            self._applied_endpoints[ekey] = now
+            return True
+        return False
 
     def toggle_block_app(self, app_name: str, src_ip: str = "*", block: bool = True) -> Tuple[bool, str, List[str]]:
         """One-click block or unblock an application from accessing the Internet."""

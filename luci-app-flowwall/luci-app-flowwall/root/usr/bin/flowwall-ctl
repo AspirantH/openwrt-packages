@@ -87,6 +87,8 @@ def main() -> None:
     sub.add_parser("status", help="Show live daemon, DPI & unified firewall status")
     sub.add_parser("learn-now", help="Run multi-track local auto-learning immediately")
     sub.add_parser("update-online", help="Sync upstream open-source signatures + auto-learn")
+    sub.add_parser("check-update", help="Check GitHub latest FlowWall release")
+    sub.add_parser("self-update", help="Download, verify and install latest FlowWall .ipk if newer")
     sub.add_parser("sync-user-assets", help="Import user's curated icons & .cfg features into FlowWall")
 
     lp = sub.add_parser("learn-pcap", help="Extract L7 fingerprints (JA3/JA4/ALPN/UA/CIDR) from PCAP")
@@ -119,6 +121,12 @@ def main() -> None:
         sdb = SignatureDatabase(args.config_dir)
         res = AutoLearner(args.config_dir, args.data_dir, sdb).update_online()
         print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == "check-update":
+        from flowwall.updater import check_latest_release
+        print(json.dumps(check_latest_release(), ensure_ascii=False, indent=2))
+    elif args.cmd == "self-update":
+        from flowwall.updater import download_and_install
+        print(json.dumps(download_and_install(async_install=False), ensure_ascii=False, indent=2))
     elif args.cmd == "sync-user-assets":
         sdb = SignatureDatabase(args.config_dir)
         res = AutoLearner(args.config_dir, args.data_dir, sdb).sync_user_oaf_assets()

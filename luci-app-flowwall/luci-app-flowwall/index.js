@@ -12,6 +12,10 @@ var renderDualDonutCard = fwIcons.renderDualDonutCard;
 
 var callStatus = rpc.declare({ object: 'luci.flowwall', method: 'status', expect: {} });
 var callLive = rpc.declare({ object: 'luci.flowwall', method: 'live', expect: {} });
+var callAppCatalog = rpc.declare({ object: 'luci.flowwall', method: 'app_catalog', expect: {} });
+var callCheckUpdate = rpc.declare({ object: 'luci.flowwall', method: 'check_update', expect: {} });
+var callDoSelfUpdate = rpc.declare({ object: 'luci.flowwall', method: 'do_self_update', params: ['download_url', 'force'], expect: {} });
+var callSetAutoUpdate = rpc.declare({ object: 'luci.flowwall', method: 'set_auto_update', params: ['enabled', 'hour'], expect: {} });
 var callListApps = rpc.declare({ object: 'luci.flowwall', method: 'list_apps', expect: {} });
 var callGetLogs = rpc.declare({ object: 'luci.flowwall', method: 'get_logs', expect: {} });
 var callSecurityLogs = rpc.declare({ object: 'luci.flowwall', method: 'security_logs', params: ['days'], expect: {} });
@@ -213,6 +217,9 @@ function ensureResponsiveCss() {
 		'.fw-root.fw-dark [style*="color:#1d4ed8"], .fw-root.fw-dark [style*="color:#2563eb"] { color:#60a5fa !important; }',
 		'.fw-root.fw-dark [style*="color:#047857"], .fw-root.fw-dark [style*="color:#15803d"], .fw-root.fw-dark [style*="color:#166534"], .fw-root.fw-dark [style*="color:#059669"] { color:#34d399 !important; }',
 		'.fw-root.fw-dark [style*="color:#92400e"] { color:#fbbf24 !important; }',
+		'.fw-tg-pill { display:inline-flex; align-items:center; gap:5px; font-size:12px; font-weight:600; padding:4px 10px; border-radius:999px; background:rgba(14,165,233,.12); color:#0284c7 !important; text-decoration:none !important; border:1px solid rgba(14,165,233,.28); transition:background .15s; }',
+		'.fw-tg-pill:hover { background:rgba(14,165,233,.22); }',
+		'.fw-root.fw-dark .fw-tg-pill { background:rgba(56,189,248,.16); color:#38bdf8 !important; border-color:rgba(56,189,248,.35); }',
 		'.fw-root button[style*="background:#fff"] { background:var(--fw-sub) !important; color:var(--fw-text) !important; }',
 		'.fw-root button[style*="background:#eff6ff"] { background:rgba(37,99,235,.22) !important; color:var(--fw-text) !important; }',
 		'.fw-root button[style*="background:#ecfdf5"] { background:rgba(5,150,105,.24) !important; color:var(--fw-text) !important; }',
@@ -557,6 +564,14 @@ return view.extend({
 				self._loadingSig = false;
 				if (self.activeTab === 'signatures') self.rerenderTabs();
 			}).catch(function() { self._loadingSig = false; });
+		} else if (tab === 'policies' && !this.appCatalog) {
+			if (this._loadingCat) return;
+			this._loadingCat = true;
+			callAppCatalog().then(function(res) {
+				self.appCatalog = (res && res.apps) || [];
+				self._loadingCat = false;
+				if (self.activeTab === 'policies' && self.catalogSearch) self.rerenderTabs();
+			}).catch(function() { self._loadingCat = false; });
 		} else if (tab === 'firewall' && !this.secData) {
 			if (this._loadingSec) return;
 			this._loadingSec = true;
@@ -660,7 +675,19 @@ return view.extend({
 				Number(sig.signature_count || 0).toLocaleString() + ' / ' + Number(sig.app_count || 0).toLocaleString(),
 				'在线 ' + terminals.length + ' 台 · 活跃 ' + winApps.length + ' 个 · 自学习 +' + (al.total_learned_sigs || 0) + ' 条',
 				'#8b5cf6'),
-			makeKpi('三合一防火墙总拦截', Number(fw.total_intercepts || 0).toLocaleString(), 'Gately + banIP + FlowWall 联动防线', '#f59e0b')
+			(function() {
+				var ns = data.native_security || {};
+				var nIntercepts = Number(fw.total_intercepts || 0);
+				var nBans = Number(ns.autoban_count || 0) + Number(fw.total_active_bans || 0);
+				var nThreats = Number(ns.threat_count || 0);
+				var hasLegacy = !!((fw.gately && fw.gately.detected) || (fw.banip && fw.banip.detected));
+				return makeKpi(
+					'安全防线（拦截 / 封禁 / 威胁库）',
+					nIntercepts.toLocaleString() + ' / ' + nBans.toLocaleString() + ' / ' + nThreats.toLocaleString(),
+					(hasLegacy ? 'FlowWall + Gately/banIP 联动' : 'FlowWall 原生防线') + ' · 拦截 / 封禁IP / 威胁库',
+					'#f59e0b'
+				);
+			})()
 		]);
 
 		// Filter bar for Dual Pie Charts (Window + Terminal)
@@ -1093,6 +1120,75 @@ return view.extend({
 		}));
 
 		var secSchedule = E('div', { style: 'background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px 18px;margin-bottom:14px;' }, [
+			E('h4', { style: 'margin:0 0 10px 0;font-size:15px;' }, '软件版本与在线更新（GitHub Release · 多镜像加速）'),
+			(function() {
+				var autoUpdOn = !!(cfg.self_update_enabled);
+				var updStatusEl = E('div', { style: 'font-size:12.5px;color:#64748b;margin-top:8px;' },
+					self._updateInfo
+						? (self._updateInfo.message || '')
+						: ('当前更新方式：' + (autoUpdOn ? '自动模式（每天 04:50 自动拉取并安装新版）' : '手动模式（按需点击下方按钮检测与升级）')));
+				var notesBox = E('div', { style: 'margin-top:8px;' });
+				var paintUpdateInfo = function(info) {
+					self._updateInfo = info;
+					notesBox.innerHTML = '';
+					if (!info) return;
+					updStatusEl.textContent = info.message || '';
+					if (info.ok && info.has_update) {
+						notesBox.appendChild(E('div', { style: 'padding:10px 12px;border-radius:8px;background:#f0fdf4;border:1px solid #bbf7d0;font-size:12px;' }, [
+							E('div', { style: 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;' }, [
+								E('strong', {}, '发现新版本：' + (info.release_title || ('v' + info.latest_version))),
+								E('button', {
+									type: 'button',
+									class: 'btn cbi-button cbi-button-apply',
+									click: function() {
+										if (!confirm('确认下载并升级到 v' + info.latest_version + '？升级过程约 5 秒，完成后刷新页面即可。')) return;
+										updStatusEl.textContent = '正在多源拉取并校验 .ipk 安装包，请稍候…';
+										callDoSelfUpdate(info.download_url || '', false).then(function(r) {
+											ui.addNotification(null, E('p', r.message || ''), r.ok ? 'info' : 'error');
+											updStatusEl.textContent = r.message || '';
+										});
+									}
+								}, '立即一键升级到 v' + info.latest_version)
+							]),
+							info.release_notes ? E('pre', { style: 'margin:0;white-space:pre-wrap;font-size:11.5px;max-height:140px;overflow:auto;color:inherit;opacity:0.85;' }, info.release_notes) : ''
+						]));
+					}
+				};
+				if (self._updateInfo) paintUpdateInfo(self._updateInfo);
+				var modeSel = E('select', {
+					class: 'cbi-input-select',
+					style: 'width:225px;',
+					change: function() {
+						var en = modeSel.value === 'auto';
+						callSetAutoUpdate(en, 4).then(function(r) {
+							ui.addNotification(null, E('p', r.message || ''), r.ok ? 'info' : 'error');
+							updStatusEl.textContent = r.message || '';
+						});
+					}
+				}, [
+					E('option', { value: 'manual', selected: !autoUpdOn ? '' : null }, '手动更新（推荐，按需点击）'),
+					E('option', { value: 'auto', selected: autoUpdOn ? '' : null }, '自动更新（每天 04:50 静默升级）')
+				]);
+				return E('div', { style: 'margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid #e2e8f0;' }, [
+					E('div', { style: 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
+						E('span', { style: 'font-size:12.5px;color:#64748b;' }, '更新方式：'),
+						modeSel,
+						E('button', {
+							type: 'button',
+							class: 'btn cbi-button cbi-button-action',
+							click: function() {
+								updStatusEl.textContent = '正在连接 GitHub 检测最新版本…';
+								callCheckUpdate().then(function(r) {
+									paintUpdateInfo(r);
+									ui.addNotification(null, E('p', r.message || ''), r.ok ? 'info' : 'warning');
+								});
+							}
+						}, '检查新版本')
+					]),
+					updStatusEl,
+					notesBox
+				]);
+			})(),
 			E('h4', { style: 'margin:0 0 12px 0;font-size:15px;' }, '长期自动化更新与性能/识别策略'),
 			E('div', { style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:12px;font-size:13px;margin-bottom:14px;' }, [
 				E('div', {}, ['性能档位：', selPerf, perfInfo.arch ? E('span', { style: 'font-size:11.5px;color:#64748b;margin-left:6px;' }, '(' + perfInfo.arch + ' · ' + (perfInfo.mem_mb || '?') + 'MB → ' + (perfInfo.profile || 'high') + ')') : '']),
@@ -1385,92 +1481,223 @@ return view.extend({
 			}
 		});
 
-		// 1. Live Terminals Active APPs Matrix
-		var termCards = terminals.length ? E('div', {
-			class: 'fw-term-grid'
-		}, terminals.map(function(t) {
-			var selected = self.policyTerm === t.ip;
-			var titleTxt = (t.name && t.name !== t.ip) ? (t.name + ' · ' + t.ip) : t.ip;
-			var appPills = (t.apps || []).slice(0, 10).map(function(a) {
-				var col = ACT_COLORS[a.action] || '#64748b';
-				return E('span', {
-					style: 'display:inline-flex;align-items:center;gap:5px;padding:3px 8px;margin:3px 5px 3px 0;border-radius:8px;font-size:12px;border:1px solid ' +
-						(a.blocked ? '#fecaca;background:#fef2f2;' : (a.active_now ? '#bbf7d0;background:#f0fdf4;' : '#e2e8f0;background:#f8fafc;'))
-				}, [
-					appIcon(a.app, 18),
-					E('strong', { style: 'color:#0f172a;' }, a.app),
-					E('span', { style: 'padding:1px 5px;border-radius:999px;font-size:10.5px;color:#fff;background:' + col + ';' }, a.action),
-					E('span', { style: 'color:#64748b;font-size:11px;' }, fmtDur(a.dur_sec) + ' · ' + fmtBytes((a.up || 0) + (a.down || 0))),
+		// 1. Single-Card Terminal Switcher + Neat Responsive App Grid (replaces multi-card wall)
+		var curTerm = null;
+		if (self.policyTerm && self.policyTerm !== '*') {
+			curTerm = terminals.filter(function(t) { return t.ip === self.policyTerm; })[0] || null;
+		}
+
+		var termSel = E('select', {
+			class: 'cbi-input-select',
+			style: 'min-width:210px;max-width:280px;font-weight:600;',
+			change: function() {
+				self.policyTerm = termSel.value;
+				self.rerenderTabs();
+			}
+		}, [
+			E('option', { value: '*', selected: !curTerm ? '' : null }, '全部终端 (' + terminals.length + ' 台)')
+		].concat(terminals.map(function(t) {
+			var lbl = (t.name && t.name !== t.ip) ? (t.name + ' (' + t.ip + ')') : t.ip;
+			var opt = E('option', { value: t.ip }, lbl);
+			if (curTerm && curTerm.ip === t.ip) opt.selected = true;
+			return opt;
+		})));
+
+		// Terminal meta info bar (shown cleanly inside the single card)
+		var metaBar;
+		if (curTerm) {
+			var wf = curTerm.work_fun || {};
+			var hasWf = (Number(wf.work_sec || 0) + Number(wf.fun_sec || 0)) > 0;
+			metaBar = E('div', { style: 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding:8px 12px;margin-bottom:12px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;font-size:12px;' }, [
+				E('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;' }, [
+					E('strong', { style: 'font-size:13.5px;' }, (curTerm.device_icon || '🔌') + ' ' + ((curTerm.name && curTerm.name !== curTerm.ip) ? (curTerm.name + ' · ' + curTerm.ip) : curTerm.ip)),
+					curTerm.device_type ? E('span', { style: 'font-size:11px;padding:1px 8px;border-radius:999px;background:#eef2ff;color:#4338ca;' }, curTerm.device_type) : '',
+					(curTerm.limit_mbps && curTerm.limit_mbps > 0) ? E('span', { style: 'font-size:11px;font-weight:600;padding:1px 8px;border-radius:999px;background:#fef2f2;color:#b91c1c;' }, '限速 ' + curTerm.limit_mbps + ' Mbps') : '',
+					curTerm.mac ? E('span', { style: 'font-family:monospace;color:#64748b;' }, 'MAC: ' + curTerm.mac.toUpperCase() + (curTerm.vendor ? ' (' + curTerm.vendor + ')' : '')) : ''
+				]),
+				E('div', { style: 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
+					E('span', { style: 'color:#475569;font-variant-numeric:tabular-nums;' }, '时长 ' + fmtDur(curTerm.dur_sec) + ' · 流量 ' + fmtBytes(curTerm.total)),
+					hasWf ? E('span', { style: 'color:#64748b;' }, '办公/工具 ' + wf.work_pct + '% · 娱乐 ' + wf.fun_pct + '%') : '',
 					E('button', {
-						title: a.blocked ? '点击恢复该终端访问此APP' : '禁止该终端访问此APP',
-						style: 'border:none;border-radius:5px;padding:1px 6px;cursor:pointer;font-size:11px;font-weight:600;' +
-							(a.blocked ? 'background:#16a34a;color:#fff;' : 'background:#fee2e2;color:#b91c1c;'),
-						click: function(ev) {
-							ev.stopPropagation();
-							callToggleBlockApp(a.app, t.ip, !a.blocked).then(function(r) {
+						type: 'button',
+						class: 'btn cbi-button',
+						style: 'padding:2px 10px;font-size:12px;min-height:0;',
+						click: function() {
+							var newAlias = prompt('修改设备备注名（留空恢复默认）：', curTerm.name || '');
+							if (newAlias === null) return;
+							var newType = prompt('设备类型（电脑 / 手机 / 平板 / NAS/服务器 / 路由器/AP / 智能家居）：', curTerm.device_type || '终端设备');
+							if (newType === null) return;
+							var newLim = prompt('单设备限速 (Mbps，填 0 为不限速)：', String(curTerm.limit_mbps || 0));
+							if (newLim === null) return;
+							callSaveDeviceOverride(curTerm.mac || curTerm.ip, curTerm.ip, newAlias.trim(), newType.trim(), parseFloat(newLim) || 0).then(function(r) {
+								ui.addNotification(null, E('p', r.message || '已保存'), r.ok ? 'info' : 'error');
+								self.reloadAll();
+							});
+						}
+					}, '备注 / 限速')
+				])
+			]);
+		} else {
+			var totAllBytes = terminals.reduce(function(s, t) { return s + Number(t.total || 0); }, 0);
+			metaBar = E('div', { style: 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding:8px 12px;margin-bottom:12px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;font-size:12px;color:#64748b;' }, [
+				E('span', {}, '当前展示全网 ' + terminals.length + ' 台在线终端聚合应用 · 下拉选择单台终端可查看 MAC、办公/娱乐占比与设置单机备注/限速'),
+				E('span', { style: 'font-variant-numeric:tabular-nums;font-weight:600;color:#0f172a;' }, '全网终端总流量 ' + fmtBytes(totAllBytes))
+			]);
+		}
+
+		// Build uniform grid items for either the selected terminal or all terminals aggregated
+		var gridApps = curTerm ? (curTerm.apps || []).slice(0, 24).map(function(a) {
+			return {
+				app: a.app,
+				action: a.action || '网页/API',
+				dur_sec: a.dur_sec || 0,
+				bytes: (a.up || 0) + (a.down || 0),
+				active_now: !!a.active_now,
+				blocked: !!a.blocked,
+				targetIp: curTerm.ip,
+				subInfo: ''
+			};
+		}) : apps24.slice(0, 24).map(function(a) {
+			var act0 = (a.actions && a.actions.length) ? a.actions[0][0] : '网页/API';
+			var devs = (a.devices || []).slice(0, 3).join(' · ');
+			return {
+				app: a.app,
+				action: act0,
+				dur_sec: a.dur_sec || 0,
+				bytes: a.total || ((a.up || 0) + (a.down || 0)),
+				active_now: !!a.active_now,
+				blocked: !!a.blocked,
+				targetIp: '*',
+				subInfo: devs
+			};
+		});
+
+		var appGrid = gridApps.length ? E('div', {
+			style: 'display:grid;grid-template-columns:repeat(auto-fill, minmax(265px, 1fr));gap:10px;'
+		}, gridApps.map(function(a) {
+			var col = ACT_COLORS[a.action] || '#64748b';
+			return E('div', {
+				style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 11px;border-radius:10px;border:1px solid ' +
+					(a.blocked ? '#fecaca;background:#fef2f2;' : (a.active_now ? '#bbf7d0;background:#f0fdf4;' : '#e2e8f0;background:#f8fafc;'))
+			}, [
+				E('div', { style: 'display:flex;align-items:center;gap:8px;min-width:0;flex:1;' }, [
+					appIcon(a.app, 24),
+					E('div', { style: 'min-width:0;flex:1;' }, [
+						E('div', { style: 'display:flex;align-items:center;gap:6px;' }, [
+							E('strong', { style: 'font-size:13px;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;' }, a.app),
+							E('span', { style: 'flex:0 0 auto;padding:1px 6px;border-radius:999px;font-size:10px;color:#fff;background:' + col + ';white-space:nowrap;' }, a.action)
+						]),
+						E('div', { style: 'font-size:11px;color:#64748b;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums;' },
+							fmtDur(a.dur_sec) + ' · ' + fmtBytes(a.bytes) + (a.subInfo ? (' · ' + a.subInfo) : ''))
+					])
+				]),
+				E('button', {
+					type: 'button',
+					title: a.blocked ? '点击恢复联网' : (a.targetIp === '*' ? '全网禁止此应用联网' : ('禁止 ' + a.targetIp + ' 访问此应用')),
+					style: 'flex:0 0 auto;border:none;border-radius:6px;padding:4px 10px;cursor:pointer;font-size:11.5px;font-weight:600;white-space:nowrap;' +
+						(a.blocked ? 'background:#16a34a;color:#fff;' : 'background:#fee2e2;color:#b91c1c;'),
+					click: function() {
+						callToggleBlockApp(a.app, a.targetIp, !a.blocked).then(function(r) {
+							ui.addNotification(null, E('p', r.message || ''), 'info');
+							self.reloadAll();
+						});
+					}
+				}, a.blocked ? '恢复' : '禁网')
+			]);
+		})) : E('div', { style: 'color:#94a3b8;font-size:13px;padding:8px 0;' }, '当前无活跃外网应用');
+
+		// Instant All-Database App Search & 1-Click Block (searches ALL 2,670+ apps in sigdb!)
+		var blockedLookup = {};
+		blockedList.forEach(function(entry) {
+			blockedLookup[entry] = true;
+			if (entry.indexOf('|') === -1) blockedLookup['*|' + entry] = true;
+		});
+		var targetScopeIp = curTerm ? curTerm.ip : '*';
+		var isBlockedForTarget = function(apName) {
+			if (targetScopeIp === '*') return !!(blockedLookup[apName] || blockedLookup['*|' + apName]);
+			return !!(blockedLookup[targetScopeIp + '|' + apName] || blockedLookup[apName] || blockedLookup['*|' + apName]);
+		};
+
+		var catResultBox = E('div', { style: 'margin-bottom:12px;' });
+		var renderCatalogMatches = function(q) {
+			catResultBox.innerHTML = '';
+			var kw = (q || '').trim().toLowerCase();
+			if (!kw) return;
+			var pool = self.appCatalog || [];
+			if (!pool.length) {
+				self._ensureTabData('policies');
+				catResultBox.appendChild(E('div', { style: 'font-size:12px;color:#64748b;padding:6px 2px;' }, '正在加载全库应用目录…'));
+				return;
+			}
+			var hits = [];
+			for (var i = 0; i < pool.length && hits.length < 18; i++) {
+				var nm = String(pool[i][0] || '');
+				var ct = String(pool[i][1] || '');
+				if (nm.toLowerCase().indexOf(kw) !== -1 || ct.toLowerCase().indexOf(kw) !== -1) {
+					hits.push([nm, ct]);
+				}
+			}
+			if (!hits.length) {
+				catResultBox.appendChild(E('div', { style: 'font-size:12px;color:#94a3b8;padding:6px 2px;' }, '未在特征库中找到包含“' + q.trim() + '”的应用'));
+				return;
+			}
+			catResultBox.appendChild(E('div', { style: 'font-size:12px;color:#64748b;margin-bottom:6px;' },
+				'全库匹配到 ' + hits.length + ' 个应用（管控对象：' + (curTerm ? (curTerm.name + ' · ' + curTerm.ip) : '全部终端') + '）：'));
+			catResultBox.appendChild(E('div', {
+				style: 'display:grid;grid-template-columns:repeat(auto-fill, minmax(240px, 1fr));gap:8px;padding:10px;border-radius:10px;background:#f8fafc;border:1px solid #e2e8f0;'
+			}, hits.map(function(h) {
+				var ap = h[0], ct = h[1];
+				var blk = isBlockedForTarget(ap);
+				return E('div', {
+					style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;border:1px solid ' +
+						(blk ? '#fecaca;background:#fef2f2;' : '#e2e8f0;background:#fff;')
+				}, [
+					E('div', { style: 'display:flex;align-items:center;gap:7px;min-width:0;flex:1;' }, [
+						appIcon(ap, 20),
+						E('div', { style: 'min-width:0;flex:1;' }, [
+							E('div', { style: 'font-size:12.5px;font-weight:600;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;' }, ap),
+							E('div', { style: 'font-size:10.5px;color:#64748b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;' }, ct || '应用')
+						])
+					]),
+					E('button', {
+						type: 'button',
+						style: 'flex:0 0 auto;border:none;border-radius:6px;padding:3px 9px;cursor:pointer;font-size:11px;font-weight:600;white-space:nowrap;' +
+							(blk ? 'background:#16a34a;color:#fff;' : 'background:#fee2e2;color:#b91c1c;'),
+						click: function() {
+							callToggleBlockApp(ap, targetScopeIp, !blk).then(function(r) {
 								ui.addNotification(null, E('p', r.message || ''), 'info');
 								self.reloadAll();
 							});
 						}
-					}, a.blocked ? '恢复' : '禁网')
+					}, blk ? '恢复' : '禁网')
 				]);
-			});
+			})));
+		};
 
-			var wf = t.work_fun || {};
-			var hasWf = (Number(wf.work_sec || 0) + Number(wf.fun_sec || 0)) > 0;
-			return E('div', {
-				style: 'border:1.5px solid ' + (selected ? '#2563eb' : '#e2e8f0') + ';border-radius:10px;padding:12px 14px;background:#fff;cursor:pointer;',
-				click: function() {
-					self.policyTerm = (self.policyTerm === t.ip) ? '*' : t.ip;
-					self.rerenderTabs();
-				}
-			}, [
-				E('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap;' }, [
-					E('div', { style: 'display:flex;align-items:center;gap:6px;font-weight:700;font-size:13.5px;color:#0f172a;' }, [
-						E('span', {}, (t.device_icon || '🔌') + ' ' + titleTxt),
-						t.device_type ? E('span', { style: 'font-size:11px;font-weight:500;padding:1px 7px;border-radius:999px;background:#eef2ff;color:#4338ca;' }, t.device_type) : '',
-						(t.limit_mbps && t.limit_mbps > 0) ? E('span', { style: 'font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;background:#fef2f2;color:#b91c1c;' }, '限速 ' + t.limit_mbps + 'M') : ''
-					]),
-					E('div', { style: 'display:flex;align-items:center;gap:8px;' }, [
-						E('span', { style: 'font-size:12px;color:#475569;font-variant-numeric:tabular-nums;' },
-							'时长 ' + fmtDur(t.dur_sec) + ' · ' + fmtBytes(t.total)),
-						E('button', {
-							type: 'button',
-							class: 'btn cbi-button',
-							style: 'padding:1px 7px;font-size:11px;min-height:0;',
-							click: function(ev) {
-								ev.stopPropagation();
-								var newAlias = prompt('修改设备备注名（留空恢复默认）：', t.name || '');
-								if (newAlias === null) return;
-								var newType = prompt('设备类型（电脑 / 手机 / 平板 / NAS/服务器 / 路由器/AP / 智能家居）：', t.device_type || '终端设备');
-								if (newType === null) return;
-								var newLim = prompt('单设备限速 (Mbps，填 0 为不限速)：', String(t.limit_mbps || 0));
-								if (newLim === null) return;
-								callSaveDeviceOverride(t.mac || t.ip, t.ip, newAlias.trim(), newType.trim(), parseFloat(newLim) || 0).then(function(r) {
-									ui.addNotification(null, E('p', r.message || '已保存'), r.ok ? 'info' : 'error');
-									self.reloadAll();
-								});
-							}
-						}, '备注/限速')
-					])
-				]),
-				E('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11px;color:#94a3b8;margin-bottom:6px;flex-wrap:wrap;' }, [
-					t.mac ? E('span', { style: 'font-family:monospace;' }, 'MAC: ' + t.mac.toUpperCase() + (t.vendor ? ' (' + t.vendor + ')' : '')) : E('span', {}, ''),
-					hasWf ? E('span', { style: 'color:#475569;' }, '办公/工具 ' + wf.work_pct + '% · 娱乐 ' + wf.fun_pct + '%') : ''
-				]),
-				E('div', {}, appPills.length ? appPills : E('span', { style: 'font-size:12px;color:#94a3b8;' }, '当前无活跃外网应用'))
-			]);
-		})) : E('div', { style: 'color:#94a3b8;font-size:13px;' }, '正在识别内网活跃终端…');
+		var catSearchIn = E('input', {
+			class: 'cbi-input-text',
+			placeholder: '搜索全库应用一键管控（如 抖音 / 王者 / WorkBuddy）…',
+			value: self.catalogSearch || '',
+			style: 'width:290px;max-width:100%;',
+			input: function() {
+				self.catalogSearch = catSearchIn.value;
+				renderCatalogMatches(self.catalogSearch);
+			}
+		});
+		if (self.catalogSearch) renderCatalogMatches(self.catalogSearch);
 
 		var secTerminals = E('div', { style: 'background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px 18px;margin-bottom:14px;' }, [
-			E('div', { style: 'display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;' }, [
-				E('h4', { style: 'margin:0;font-size:15px;' }, '各终端实时访问监控（点击终端卡片可筛选下方应用表，也可单机禁网指定 APP）'),
-				self.policyTerm !== '*' ? E('button', {
-					class: 'btn cbi-button',
-					click: function() { self.policyTerm = '*'; self.rerenderTabs(); }
-				}, '清除终端筛选 (' + self.policyTerm + ')') : ''
+			E('div', { style: 'display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:10px;' }, [
+				E('h4', { style: 'margin:0;font-size:15px;' }, '终端应用监控与全库一键管控'),
+				E('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;' }, [
+					catSearchIn,
+					E('span', { style: 'font-size:12.5px;color:#64748b;' }, '终端范围：'),
+					termSel
+				])
 			]),
-			termCards
+			catResultBox,
+			metaBar,
+			appGrid
 		]);
 
 		// 2. All APPs Action / Duration / Traffic / 1-Click Internet Block Table
@@ -2126,7 +2353,7 @@ return view.extend({
 		var tabs = [
 			['overview', '首页概览'],
 			['signatures', '特征库'],
-			['policies', '应用动作与流控'],
+			['policies', '应用管控'],
 			['firewall', '防火墙']
 		];
 		this.tabBar.innerHTML = '';
@@ -2164,6 +2391,7 @@ return view.extend({
 
 		/* Silent background prefetch after first paint so switching tabs is instant too */
 		setTimeout(function() {
+			if (!self.appCatalog) self._ensureTabData('policies');
 			if (!self.appsData || !self.logsData) self._ensureTabData('signatures');
 			if (!self.secData) self._ensureTabData('firewall');
 		}, 350);
@@ -2213,15 +2441,34 @@ return view.extend({
 		}, liveMs);
 
 		var isDark = detectDarkMode();
+		var tgIcon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+		tgIcon.setAttribute('viewBox', '0 0 24 24');
+		tgIcon.setAttribute('width', '14');
+		tgIcon.setAttribute('height', '14');
+		tgIcon.setAttribute('fill', 'currentColor');
+		tgIcon.style.flex = '0 0 auto';
+		var tgPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+		tgPath.setAttribute('d', 'M21.9 3.6c.3-.9-.5-1.7-1.4-1.3L2.4 9.5c-.9.4-.9 1.7.1 2l4.7 1.5 1.8 5.6c.3.8 1.3 1 1.9.4l2.7-2.6 4.7 3.5c.7.5 1.7.1 1.9-.7l1.7-15.6zm-3.6 3.3-8.4 7.5-.4 3.1-1.3-4.2 10.1-6.4z');
+		tgIcon.appendChild(tgPath);
+
 		var rootEl = E('div', { class: 'cbi-map fw-root' + (isDark ? ' fw-dark' : '') }, [
 			E('div', { class: 'fw-header' }, [
 				E('h2', { style: 'margin:0;' }, '流控防火墙 · FlowWall'),
-				E('span', {
-					style: 'font-size:12px;padding:4px 10px;border-radius:999px;background:' +
-						(this.lastData.daemon_running ? '#dcfce7;color:#166534' : '#fef3c7;color:#92400e')
-				}, this.lastData.daemon_running
-					? '● flowwalld 引擎运行中'
-					: '● 守护进程未启动')
+				E('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;' }, [
+					E('a', {
+						class: 'fw-tg-pill',
+						href: 'https://t.me/DsFirewall',
+						target: '_blank',
+						rel: 'noopener noreferrer',
+						title: 'Telegram 联系作者 @DsFirewall'
+					}, [tgIcon, E('span', {}, '@DsFirewall')]),
+					E('span', {
+						style: 'font-size:12px;padding:4px 10px;border-radius:999px;background:' +
+							(this.lastData.daemon_running ? '#dcfce7;color:#166534' : '#fef3c7;color:#92400e')
+					}, this.lastData.daemon_running
+						? '● flowwalld 引擎运行中'
+						: '● 守护进程未启动')
+				])
 			]),
 			E('div', { class: 'cbi-map-descr', style: 'margin-bottom:12px;color:var(--fw-muted);' },
 				'集应用时长/流量可视化、无上限持续自进化特征库、终端活跃应用与一键禁网管控、以及原生安全防线与日志监控于一体。'

@@ -76,8 +76,6 @@ e.cfgvalue = function(t, n)
 			protocol = "SS"
 		elseif protocol == "wireguard" then
 			protocol = "WG"
-		elseif protocol == "hysteria" then
-			protocol = "HY"
 		elseif protocol == "hysteria2" then
 			protocol = "HY2"
 		elseif protocol == "anytls" then

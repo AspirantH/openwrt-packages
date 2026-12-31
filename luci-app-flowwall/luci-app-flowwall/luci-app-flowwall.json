@@ -6,6 +6,8 @@
 				"luci.flowwall": [
 					"status",
 					"live",
+					"app_catalog",
+					"check_update",
 					"list_apps",
 					"get_logs",
 					"security_logs",
@@ -37,6 +39,8 @@
 					"classify_unknown",
 					"save_security_config",
 					"update_threat_feeds",
+					"do_self_update",
+					"set_auto_update",
 					"reset_stats",
 					"restart_daemon"
 				]

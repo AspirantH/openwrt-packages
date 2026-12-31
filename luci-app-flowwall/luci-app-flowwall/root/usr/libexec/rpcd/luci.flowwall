@@ -9,6 +9,10 @@ cat <<'EOF'
 {
   "status": {},
   "live": {},
+  "app_catalog": {},
+  "check_update": {},
+  "do_self_update": {"download_url": "str", "force": false},
+  "set_auto_update": {"enabled": false, "hour": 4},
   "list_apps": {},
   "get_logs": {},
   "security_logs": {"days": 1},
@@ -78,6 +82,10 @@ call)
   fi
   if [ "$2" = "status" ] && [ -s /tmp/flowwall/status_rpc.json ]; then
     cat /tmp/flowwall/status_rpc.json
+    exit 0
+  fi
+  if [ "$2" = "app_catalog" ] && [ -s /tmp/flowwall/app_catalog.json ]; then
+    cat /tmp/flowwall/app_catalog.json
     exit 0
   fi
   exec /usr/bin/python3 -B /usr/share/flowwall/rpcd_backend.py call "$2"

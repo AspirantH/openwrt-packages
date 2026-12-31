@@ -386,6 +386,33 @@ def main() -> None:
             res = rpc_status()
         elif method == "live":
             res = rpc_live()
+        elif method == "app_catalog":
+            res = read_json("/tmp/flowwall/app_catalog.json", {"apps": []})
+        elif method == "check_update":
+            from flowwall.updater import check_latest_release
+            res = check_latest_release()
+        elif method == "do_self_update":
+            from flowwall.updater import download_and_install
+            res = download_and_install(
+                str(payload.get("download_url") or "").strip(),
+                async_install=True,
+                force=bool(payload.get("force", False)),
+            )
+        elif method == "set_auto_update":
+            from flowwall.updater import sync_self_update_cron
+            en = bool(payload.get("enabled", False))
+            hr = int(payload.get("hour", 4) or 4)
+            cfg_p = os.path.join(CONFIG_DIR, "config.json")
+            cfg = read_json(cfg_p, {})
+            cfg["self_update_enabled"] = en
+            cfg["self_update_hour"] = hr
+            write_json_atomic(cfg_p, cfg)
+            sync_self_update_cron(en, hr)
+            res = {
+                "ok": True,
+                "enabled": en,
+                "message": f"已开启每日 {hr:02d}:50 自动拉取更新" if en else "已切换为手动检查更新模式",
+            }
         elif method == "list_apps":
             res = rpc_list_apps()
         elif method == "get_logs":
