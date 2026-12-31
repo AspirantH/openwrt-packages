@@ -170,8 +170,9 @@ def run_engines(
             except Exception:
                 continue
 
-    # 5) Dedicated non-web service ports (never 53/80/443/8080/8443)
-    for pnum in (dport, sport):
+    # 5) Dedicated non-web destination server ports (never 53/80/443/8080/8443,
+    #    and never match random client ephemeral source ports!)
+    for pnum in (dport,):
         if pnum <= 0 or pnum in (53, 80, 443, 8080, 8443):
             continue
         aid = eng.port_map.get((proto_l, pnum))
@@ -289,5 +290,29 @@ def identify_voted(sdb: Any, **kwargs: Any) -> Tuple[str, str, str]:
     top_nm, top_score = tally[0]
     runner_score = tally[1][1] if len(tally) > 1 else 0.0
     if len(tally) > 1 and top_score < runner_score * WINNER_MARGIN:
+        # Close tie between two concrete apps: NEVER discard into '未识别' when one
+        # candidate has an explicit strong signal (payload_ac / payload_regex / port /
+        # http_ua / sni / domain_opt) while the other only has ambiguous JA3/CIDR!
+        tied_names = {nm for nm, sc in tally if sc * WINNER_MARGIN >= top_score}
+        strong_order = ("payload_ac", "payload_regex", "port", "http_ua", "sni", "domain_opt")
+        picked_nm = ""
+        for eng_name in strong_order:
+            hits = [nm for v, nm, _ in resolved_verdicts if nm in tied_names and v["engine"] == eng_name]
+            uniq_hits = list(dict.fromkeys(hits))
+            if len(uniq_hits) == 1:
+                picked_nm = uniq_hits[0]
+                break
+        if picked_nm:
+            top_nm, top_score = picked_nm, scores[picked_nm]
+        else:
+            return ("未识别", "未识别", "unknown")
+    # Tiered absolute confidence floor: a lone generic weak signal (e.g. tls_alpn alone,
+    # score ~0.275) cannot claim a concrete app without corroboration, while dedicated
+    # ip_cidr (0.348) / flow_profile (0.26+) / strong L7 engines pass cleanly.
+    win_layer = app_best_layer[top_nm][1]
+    top_engines = {v["engine"] for v, nm, _ in resolved_verdicts if nm == top_nm}
+    if top_engines == {"tls_alpn"} and top_score < WINNER_ABS:
         return ("未识别", "未识别", "unknown")
-    return (top_nm, app_cat[top_nm], app_best_layer[top_nm][1])
+    if top_score < 0.24:
+        return ("未识别", "未识别", "unknown")
+    return (top_nm, app_cat[top_nm], win_layer)

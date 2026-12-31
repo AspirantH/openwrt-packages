@@ -89,9 +89,9 @@ GENERIC_CDN_SUFFIXES = (
     "bytedns1.com", "bytecdntp.com", "douyinvod.com", "douyinstatic.com", "douyinpic.com",
     "snssdk.com", "fqnovel.com", "fqnovelpic.com",
 )
-# 这些是「聚合桶」应用，命中它们说明是通用 CDN / 云基础设施兜底，可以被同设备的具体应用或具体域名覆盖
+# 这些是「聚合桶」应用，命中它们说明是通用 CDN / 云基础设施兜底，需要本连接的证据才能进一步细分
 AGGREGATE_CDN_APPS = {
-    "字节监控", "字节基础服务", "字节跳动", "字节视频",
+    "字节监控", "字节基础服务", "字节跳动", "字节视频", "火山引擎",
     "华为云服务", "HuaweiCloud", "华为云",
     "阿里服务", "阿里云",
     "腾讯服务", "腾讯云",
@@ -100,6 +100,72 @@ AGGREGATE_CDN_APPS = {
     "Microsoft",
     "Chinaunicom", "网宿CDN", "Akamai",
 }
+
+
+FAKE_IP_PREFIXES = ("198.18.", "198.19.")
+CLASH_TTL = 4.0
+
+
+def _flow_host(value: Any) -> str:
+    h = str(value or "").strip().lower().rstrip(".")
+    if not 3 <= len(h) <= 253 or "." not in h or not re.fullmatch(r"[a-z0-9_.-]+", h):
+        return ""
+    return "" if h.replace(".", "").isdigit() or ".." in h or h.startswith(".") else h
+
+
+def _clash_index(conns: list) -> Dict[FlowKey, Tuple[str, str]]:
+    out: Dict[FlowKey, Tuple[str, str]] = {}
+
+    def add(dst: str, hit: Tuple[str, str]) -> None:
+        key = (sip, dst, sp, dp, net)
+        # A conflicting key stays blocked for this snapshot, regardless of order.
+        out[key] = hit if out.get(key, hit) == hit else ("", "")
+
+    for c in conns:
+        md = c.get("metadata") if isinstance(c, dict) else None
+        if not isinstance(md, dict):
+            continue
+        net = str(md.get("network") or "").lower()
+        if net not in ("tcp", "udp"):
+            continue
+        try:
+            sp, dp = int(str(md.get("sourcePort"))), int(str(md.get("destinationPort")))
+            if not (1 <= sp <= 65535 and 1 <= dp <= 65535):
+                continue
+            sip = str(ipaddress.ip_address(str(md.get("sourceIP"))))
+            dst = str(ipaddress.ip_address(str(md["destinationIP"]))) if md.get("destinationIP") else ""
+        except ValueError:
+            continue
+        host, sniff = _flow_host(md.get("host")), _flow_host(md.get("sniffHost"))
+        chains = c.get("chains")
+        # Only DIRECT's final endpoint is the destination; a proxy's address is never evidence.
+        direct = isinstance(chains, list) and chains and str(chains[0]).upper() == "DIRECT"
+        remote = ""
+        if direct and md.get("remoteDestination"):
+            try:
+                remote = str(ipaddress.ip_address(str(md["remoteDestination"])))
+            except ValueError:
+                pass
+        if not dst:
+            dst = remote
+        real = (remote or dst) if direct else ""
+        if real.startswith(FAKE_IP_PREFIXES) or (dst and not dst.startswith(FAKE_IP_PREFIXES) and dst != real):
+            real = ""
+        if host and sniff and host != sniff:
+            if dst:
+                add(dst, ("", ""))
+            for h in (host, sniff):
+                add(h, ("", ""))
+            continue
+        host = host or sniff
+        hit = (real, host)
+        if dst:
+            add(dst, hit)
+        # Some sidecars expose only a resolved/empty destination. A Fake-IP lookup
+        # must independently confirm the hostname before consulting this alias.
+        if host and not dst.startswith(FAKE_IP_PREFIXES):
+            add(host, hit)
+    return out
 
 
 class FlowWallDaemon:
@@ -156,6 +222,17 @@ class FlowWallDaemon:
                 app TEXT,
                 action TEXT
             );
+            CREATE TABLE IF NOT EXISTS hourly_unknown(
+                h INTEGER NOT NULL,
+                dst TEXT NOT NULL,
+                dport INTEGER NOT NULL,
+                proto TEXT NOT NULL,
+                host TEXT NOT NULL DEFAULT '',
+                src TEXT NOT NULL DEFAULT '',
+                bytes INTEGER NOT NULL DEFAULT 0,
+                last_ts INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(h, dst, dport, proto)
+            );
             """
         )
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(hourly_flow)")}
@@ -166,6 +243,9 @@ class FlowWallDaemon:
         self.started_at = int(time.time())
         self.layer_bytes: Dict[str, int] = collections.Counter()
         self._rt_ring: Deque[Tuple[float, str, int]] = collections.deque(maxlen=4000)
+        self._wan_mtime = None
+        self._wan_windows = {}
+        self._wan_live = collections.deque(maxlen=160)
         self.action_bytes: Dict[str, List[int]] = collections.defaultdict(lambda: [0, 0])
         self.app_action_bytes: Dict[str, Dict[str, List[int]]] = collections.defaultdict(
             lambda: collections.defaultdict(lambda: [0, 0])
@@ -173,19 +253,26 @@ class FlowWallDaemon:
         self.pending_db: Dict[Tuple[int, str, str, str, str, str], List[int]] = collections.defaultdict(
             lambda: [0, 0, 0]
         )
+        # Persisted per-hour unidentified target breakdown: (h, dst, dport, proto) -> [bytes, host, src, last_ts]
+        self.pending_unk: Dict[Tuple[int, str, int, str], List[Any]] = {}
         self.app_last_seen: Dict[str, int] = {}
         self.app_last_flow: Dict[str, Tuple[int, str, str, str, int, int]] = {}  # app -> (ts, src, dst, proto, sport, dport)
-        self.dev_app_last_seen: Dict[Tuple[str, str], Tuple[int, str, int]] = {}  # (dev, app) -> (ts, action, rate_bps)
+        # Most recent sample per source and application. Bound memory even with many IPv6 addresses.
+        self.dev_app_last_seen = collections.OrderedDict()
         self._term_cache: Tuple[float, Dict[str, Dict[str, str]], Dict[str, str]] = (0.0, {}, {})
         self._router_v6_addrs: Set[str] = self._detect_router_v6_addrs()
+        self._wan_ip_v4: str = self._detect_wan_ipv4(self._detected_wan)
+        self._wan_ip_ts: float = time.time()
         self._prev_ct: Dict[FlowKey, Tuple[int, int, int, int, float]] = {}
         self._ntop_ifid: Optional[int] = None
         self._ntop_cache: Dict[FlowKey, Tuple[str, str]] = {}
         self._ntop_ts = 0.0
-        self._clash_cache: Dict[Tuple[str, int, int, str], Tuple[str, str]] = {}
+        self._clash_cache: Dict[FlowKey, Tuple[str, str]] = {}
         self._clash_ts = 0.0
         self._clash_secret: Optional[str] = None
         self._dns_ip_cache: Dict[str, Tuple[str, float]] = {}
+        # Multi-candidate DNS cache: ip -> list of (host, ts) to detect shared CDN IPs
+        self._dns_ip_multi: Dict[str, List[Tuple[str, float]]] = {}
         self._dnsq_pos: int = 0
         self._dnsq_ts: float = 0.0
         self._dnsq_qid_host: Dict[str, Tuple[str, float]] = {}
@@ -199,7 +286,6 @@ class FlowWallDaemon:
         self._ja4_ctx_votes: Dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
         self._ja3_owner: Dict[str, str] = {}
         self._ja3_learn_ts: float = 0.0
-        self._dev_specific_app: Dict[str, Tuple[str, str, float]] = {}
         # 每台设备最近用过的具体应用（app -> last_ts），用于共享域名的归属仲裁
         self._dev_app_recent: Dict[str, Dict[str, float]] = {}
         # 实时专属服务端 IP（/32）学习与冲突驱逐：单应用独享 IP 自动晋升为纯非域名 ip_cidr 特征，
@@ -332,9 +418,9 @@ class FlowWallDaemon:
             pass
         return self._ntop_cache
 
-    def poll_clash_sidecar(self, now: float) -> Dict[Tuple[str, int, int, str], Tuple[str, str]]:
-        """Unwrap OpenClash Fake-IP (198.18.x.x) real remote IP & metadata if Clash API exists."""
-        if now - self._clash_ts < 4.0:
+    def poll_clash_sidecar(self, now: float) -> Dict[FlowKey, Tuple[str, str]]:
+        """Cache one bounded-age OpenClash connections snapshot."""
+        if 0 <= now - self._clash_ts < CLASH_TTL:
             return self._clash_cache
         self._clash_ts = now
         if self._clash_secret is None:
@@ -358,27 +444,31 @@ class FlowWallDaemon:
         if self._clash_secret:
             cmd[1:1] = ["-H", f"Authorization: Bearer {self._clash_secret}"]
         try:
-            raw = subprocess.check_output(cmd, stderr=subprocess.DEVNULL)
-            conns = json.loads(raw).get("connections") or []
-            out: Dict[Tuple[str, int, int, str], Tuple[str, str]] = {}
-            for c in conns:
-                md = c.get("metadata") or {}
-                sip = str(md.get("sourceIP") or "")
-                sp = int(md.get("sourcePort") or 0)
-                dp = int(md.get("destinationPort") or 0)
-                net = str(md.get("network") or "tcp").lower()
-                chains = [str(x).lower() for x in (c.get("chains") or [])]
-                is_direct = any("direct" in ch for ch in chains)
-                # Only unwrap remoteDestination for DIRECT flows! For proxied flows,
-                # remoteDestination is the shared proxy server IP and must NEVER be used as real_dst.
-                real_dst = str(md.get("remoteDestination") or md.get("destinationIP") or "") if is_direct else ""
-                host = str(md.get("host") or md.get("sniffHost") or "").lower()
-                if sip and sp and dp:
-                    out[(sip, sp, dp, net)] = (real_dst, host)
-            self._clash_cache = out
-        except Exception:
-            pass
+            raw = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2.0)
+            conns = json.loads(raw).get("connections")
+            self._clash_cache = _clash_index(conns) if isinstance(conns, list) else {}
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError, TypeError):
+            self._clash_cache = {}
         return self._clash_cache
+
+    def _clash_connection(self, key: FlowKey, now: float, known_host: str, strict: bool) -> Tuple[str, str]:
+        if not self._clash_cache or not 0 <= now - self._clash_ts < CLASH_TTL:
+            return "", ""
+        hit = self._clash_cache.get(key)
+        src, dst, sp, dp, net = key
+        if hit is None and dst.startswith(FAKE_IP_PREFIXES) and not strict:
+            host = known_host
+            if not host:
+                h, t = self._dns_ip_cache.get(dst, ("", 0))
+                if 0 <= now - t <= 60 and not any(
+                    x != h and 0 <= now - ts <= 300 for x, ts in self._dns_ip_multi.get(dst, ())
+                ):
+                    host = _flow_host(h)
+            if host:
+                hit = self._clash_cache.get((src, host, sp, dp, net))
+        if not hit or (known_host and hit[1] and known_host != hit[1]):
+            return "", ""
+        return hit[0], "" if strict else hit[1]
 
     def poll_dnsq_log(self, now: float) -> None:
         """Tail dnsmasq query log for `reply <host> is <ip>` lines -> fill `_dns_ip_cache`."""
@@ -420,6 +510,13 @@ class FlowWallDaemon:
                     if rec and now - rec[1] <= 120.0:
                         host = rec[0]
                 self._dns_ip_cache[ip] = (host, now)
+                _ml = self._dns_ip_multi.get(ip)
+                if _ml is None:
+                    self._dns_ip_multi[ip] = [(host, now)]
+                else:
+                    _ml = [(h, t) for h, t in _ml if now - t <= 300.0 and h != host]
+                    _ml.append((host, now))
+                    self._dns_ip_multi[ip] = _ml[-6:]
             # prune stale query-id entries
             if len(self._dnsq_qid_host) > 4096:
                 cutoff = now - 120.0
@@ -438,6 +535,7 @@ class FlowWallDaemon:
             with open(path, "r", encoding="utf-8", errors="ignore") as f:
                 lines = f.readlines()[1:]
         except OSError:
+            self._af_host_cache = {}
             return
         out: Dict[Tuple[str, str, str, str, str], str] = {}
         for line in lines:
@@ -665,6 +763,19 @@ class FlowWallDaemon:
             pass
         return r_ip, r_net, wan_if
 
+    @staticmethod
+    def _detect_wan_ipv4(wan_if: str) -> str:
+        if not wan_if:
+            return ""
+        try:
+            out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "dev", wan_if], text=True, stderr=subprocess.DEVNULL, timeout=2)
+            m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/", out)
+            if m:
+                return m.group(1)
+        except Exception:
+            pass
+        return ""
+
     def _is_lan_v4(self, ip_s: str, lan_pref: str) -> bool:
         if lan_pref and lan_pref != "auto":
             return ip_s.startswith(lan_pref)
@@ -684,6 +795,10 @@ class FlowWallDaemon:
         lan_pref = str(self.cfg.get("lan_prefix_v4") or "auto")
         router_ip_cfg = str(self.cfg.get("router_ip_v4") or "auto")
         router_ip = self._detected_router_ip if router_ip_cfg in ("", "auto") else router_ip_cfg
+        if now - self._wan_ip_ts > 60.0:
+            self._wan_ip_v4 = self._detect_wan_ipv4(self._detected_wan)
+            self._wan_ip_ts = now
+        wan_ip = self._wan_ip_v4
         strict_no_dom = bool(self.cfg.get("strict_no_domain", False))
         ndpi_map = self._ntop_cache
         pol_state = self.enforcer.load_state()
@@ -696,6 +811,7 @@ class FlowWallDaemon:
             if not m:
                 continue
             src, dst, sp_s, dp_s, up_s, ub_s, dpkt_s, db_s = m.groups()
+            flow_dir = "out"
             if ":" in src:
                 try:
                     s_obj, d_obj = ipaddress.ip_address(src), ipaddress.ip_address(dst)
@@ -711,12 +827,22 @@ class FlowWallDaemon:
                 except ValueError:
                     continue
             else:
-                if (
-                    not self._is_lan_v4(src, lan_pref)
-                    or (router_ip and src == router_ip)
-                    or self._is_lan_v4(dst, lan_pref)
-                    or dst.startswith(("224.", "239.", "255.", "127."))
-                ):
+                if src.startswith(("224.", "239.", "255.", "127.")) or dst.startswith(("224.", "239.", "255.", "127.")):
+                    continue
+                # Never treat LAN -> router-own-LAN-IP (DNS 53 / LuCI 80 / OpenClash 9090) as internet traffic
+                if router_ip and dst == router_ip:
+                    continue
+                src_lan = self._is_lan_v4(src, lan_pref) and (not router_ip or src != router_ip)
+                dst_lan = self._is_lan_v4(dst, lan_pref) and (not router_ip or dst != router_ip)
+                if src_lan and not dst_lan:
+                    flow_dir = "out"
+                elif dst_lan and not src_lan:
+                    # External / VPN inbound connection to a LAN device (e.g. VPN RDP -> PC:3389, WAN -> NAS)
+                    flow_dir = "in_lan"
+                elif wan_ip and dst == wan_ip and not src_lan and (not router_ip or src != router_ip):
+                    # External inbound tunnel terminating on router WAN IP (e.g. WireGuard / UDP VPN)
+                    flow_dir = "wan_vpn"
+                else:
                     continue
 
             parts = line.split()
@@ -743,33 +869,69 @@ class FlowWallDaemon:
             if du + dd <= 0:
                 continue
 
+            if flow_dir in ("in_lan", "wan_vpn"):
+                # Perspective swap: from the local device/router side, reply bytes are upload and orig bytes are download
+                du, dd = dd, du
+                dpu, dpd = dpd, dpu
+                dev_src = dst if flow_dir == "in_lan" else (router_ip or wan_ip)
+                peer_dst = src
+                src, dst = dev_src, peer_dst
+
             processed += 1
             st, feats = self.behavior.update_flow(key, now, dt, du, dd, dpu, dpd)
             nhost, nl7 = ndpi_map.get(key, ("", ""))
             real_dst = dst
-            if dst.startswith(("198.18.", "198.19.")) or not nhost:
-                c_dst, c_host = self._clash_cache.get((src, sport, dport, proto), ("", ""))
-                if c_dst and not c_dst.startswith(("198.18.", "198.19.")):
-                    real_dst = c_dst
-                if not nhost and c_host:
-                    nhost = c_host
-            if not nhost and real_dst in self._dns_ip_cache:
-                cached_h, cached_t = self._dns_ip_cache[real_dst]
-                if now - cached_t < 1800:
-                    nhost = cached_h
-            if not nhost:
-                ah = self._af_host_cache.get((src, dst, str(sport), str(dport), proto))
-                if not ah:
-                    ah = self._af_host_cache.get((src, real_dst, str(sport), str(dport), proto))
-                if ah:
-                    nhost = ah
-
             meta_obj = (self._l7_cache.get(key) or (None, 0))[0]
-            # L7 SNI 回填：当 DNS 未命中但 TLS ClientHello / QUIC Initial 已解出真实 SNI 时补齐 nhost
-            if not nhost and (not strict_no_dom) and meta_obj is not None:
-                _sni = (getattr(meta_obj, "sni_hint", "") or "").strip().lower().rstrip(".")
-                if _sni and "." in _sni and not re.fullmatch(r"[0-9.]+", _sni) and ":" not in _sni:
-                    nhost = _sni
+            # 同一五元组的 SNI、内核 Host、OpenClash 才是连接证据。
+            # ntopng 的 server.name 可能来自反查，不用于解包 Fake-IP 或汽水纠偏。
+            conn_host = ""
+            if not strict_no_dom:
+                if meta_obj is not None:
+                    conn_host = _flow_host(getattr(meta_obj, "sni_hint", ""))
+                if not conn_host and self._af_host_cache:
+                    conn_host = _flow_host(self._af_host_cache.get((src, dst, sp_s, dp_s, proto)))
+            if self._clash_cache and (dst.startswith(FAKE_IP_PREFIXES) or not conn_host):
+                c_dst, c_host = self._clash_connection(key, now, conn_host, strict_no_dom)
+                if c_dst and dst.startswith(FAKE_IP_PREFIXES):
+                    real_dst = c_dst
+                conn_host = conn_host or c_host
+                if not conn_host and not strict_no_dom and real_dst != dst and self._af_host_cache:
+                    conn_host = _flow_host(self._af_host_cache.get((src, real_dst, sp_s, dp_s, proto)))
+            nhost = conn_host or nhost
+            # 4) DNS 缓存兜底：仅当该 IP 近期无多应用共享冲突（或 TTL<=300s 唯一归属）时才采信，
+            #    避免共享 CDN IP 上 B 应用覆盖 A 应用的 DNS 缓存导致误判！
+            if not nhost and real_dst in self._dns_ip_cache:
+                _cands_dns = [(h, t) for h, t in (self._dns_ip_multi.get(real_dst) or []) if now - t <= 300.0]
+                if len(_cands_dns) > 1:
+                    # Multiple distinct domains recently resolved to this IP (shared CDN!):
+                    # pick candidate only if all share the same 2-label root or match this device's recent app
+                    _roots = {".".join(h.split(".")[-2:]) for h, _ in _cands_dns}
+                    if len(_roots) == 1:
+                        nhost = _cands_dns[-1][0]
+                    else:
+                        _rec_dev = self._dev_app_recent.get(src) or {}
+                        _best_h, _best_dt = "", 0.0
+                        for _dh, _dt in _cands_dns:
+                            _da = self.sigdb.lookup_domain_app(_dh)
+                            if _da and _rec_dev.get(_da[0], 0.0) > _best_dt:
+                                _best_h, _best_dt = _dh, _rec_dev[_da[0]]
+                        if _best_h and now - _best_dt <= 300.0:
+                            nhost = _best_h
+                else:
+                    cached_h, cached_t = self._dns_ip_cache[real_dst]
+                    if now - cached_t < 300.0:
+                        nhost = cached_h
+            low_host = (nhost or "").lower().rstrip(".")
+            qishui_host = low_host == "qishui.com" or low_host.endswith(".qishui.com")
+            # A DNS/reverse-name hint alone must not vote for a music stream on a shared IP.
+            if qishui_host and not conn_host:
+                nhost = ""
+            is_generic_cdn = bool(low_host) and any(
+                low_host == sfx or low_host.endswith("." + sfx) or ("." + sfx + ".") in low_host
+                for sfx in GENERIC_CDN_SUFFIXES
+            )
+            shared_host = is_generic_cdn or qishui_host
+
             # 单次多引擎加权投票识别（消除双遍扫描开销 + 杜绝大桶覆盖专属端口/子应用）
             app, cat, layer = voter.identify_voted(
                 self.sigdb,
@@ -791,7 +953,10 @@ class FlowWallDaemon:
                 bool(real_dst)
                 and not real_dst.startswith(("10.", "192.168.", "127.", "198.18.", "198.19.", "fe80:", "::1"))
             )
-            if _is_pub_real and layer in ("domain_opt", "unknown") and real_dst not in self._shared_ips:
+            if _is_pub_real and shared_host and real_dst in self._dedicated_ip:
+                self._shared_ips.add(real_dst)
+                self._dedicated_ip.pop(real_dst, None)
+            if _is_pub_real and not shared_host and layer in ("domain_opt", "unknown") and real_dst not in self._shared_ips:
                 _dip = self._dedicated_ip.get(real_dst)
                 if _dip is not None and now - _dip[2] <= 3600.0:
                     if layer == "unknown" or _dip[0] == app:
@@ -803,15 +968,15 @@ class FlowWallDaemon:
 
             # 共享域名仲裁：同一域名被多个应用认领（如 fqnovel.com → 番茄小说 / 红果短剧）
             # 时，优先按“该设备最近用过的应用”归属，避免后加载的规则把另一应用全吃掉。
-            if not strict_no_dom and nhost and (layer == "domain_opt" or app in AGGREGATE_CDN_APPS):
+            if not strict_no_dom and nhost and not qishui_host and (layer == "domain_opt" or app in AGGREGATE_CDN_APPS):
                 try:
                     _cands = self.sigdb.lookup_domain_all(nhost)
                 except Exception:
                     _cands = []
                 if len(_cands) > 1:
-                    # 通配符/精确匹配（depth>=998）比后缀 trie 更精确，先按这一层筛选
-                    _hi = [c for c in _cands if c[3] >= 998]
-                    _pool = _hi if _hi else _cands
+                    # 严格按「全匹配(999) > 通配符(998) > 最长后缀(depth最大) > 优先级」分层筛选
+                    _max_d = max(c[3] for c in _cands)
+                    _pool = [c for c in _cands if c[3] == _max_d]
                     _top = max(c[2] for c in _pool)
                     _tied = [c for c in _pool if c[2] == _top]
                     if len(_tied) > 1:
@@ -840,20 +1005,30 @@ class FlowWallDaemon:
                     else:
                         app, cat, layer = _tied[0][0], _tied[0][1], "domain_opt"
 
+            # 汽水只纠正本连接上的弱命中。保留已识别的具体应用、端口、载荷和 UA。
+            if (not strict_no_dom and qishui_host and conn_host
+                and (app == "未识别" or app in AGGREGATE_CDN_APPS)
+                and layer in ("tls_ja3", "tls_ja4", "tls_cert", "tls_alpn", "domain_opt",
+                              "ip_cidr", "l7_proto", "peer_cdn_cluster", "unknown")):
+                _qm = self.sigdb.lookup_domain_app(conn_host)
+                if _qm and _qm[0] == "汽水音乐":
+                    app, cat, layer = _qm[0], _qm[1], "domain_opt"
+
             # 具体域名防误判细化：
             # 1) 绝不覆盖高置信非域名层（port / payload_ac / payload_regex / http_ua），避免把
             #    华为智慧生活(tcp/5683)、Cloudflare Tunnel(tcp/7844) 等专属端口倒退回 domain_opt！
             # 2) 仅当当前命中大桶应用（AGGREGATE_CDN_APPS）或 ip_cidr/tls_ja3/l7_proto 与具体域名
             #    明确冲突（指向不同的非大桶具体应用）时，才以域名纠偏；同应用一律保留非域名层！
-            if not strict_no_dom and nhost and layer in ("ip_cidr", "tls_ja3"):
+            if not strict_no_dom and nhost and not qishui_host and layer in ("ip_cidr", "tls_ja3", "l7_proto"):
                 try:
                     _fc = self.sigdb.lookup_domain_all(nhost)
                 except Exception:
                     _fc = []
                 _fc = [c for c in _fc if c[0] not in AGGREGATE_CDN_APPS]
                 if _fc:
-                    _fhi = [c for c in _fc if c[3] >= 998]
-                    _fpool = _fhi if _fhi else _fc
+                    # 严格按「全匹配(999) > 通配符(998) > 最长后缀(depth最大) > 优先级」分层筛选
+                    _fmax_d = max(c[3] for c in _fc)
+                    _fpool = [c for c in _fc if c[3] == _fmax_d]
                     _ftop = max(c[2] for c in _fpool)
                     _ftied = [c for c in _fpool if c[2] == _ftop]
                     _fbest = None
@@ -886,7 +1061,7 @@ class FlowWallDaemon:
                                 self._dedicated_ip.pop(real_dst, None)
 
             # 聚合桶（字节监控/阿里服务/华为云服务…）同上：域名能给出具体应用时以域名为主
-            if app in AGGREGATE_CDN_APPS and layer != "domain_opt" and not strict_no_dom:
+            if app in AGGREGATE_CDN_APPS and not qishui_host and layer != "domain_opt" and not strict_no_dom:
                 cand_h = nhost or ""
                 if cand_h:
                     try:
@@ -896,14 +1071,22 @@ class FlowWallDaemon:
                     if dom_hit and dom_hit[0] and dom_hit[0] not in AGGREGATE_CDN_APPS:
                         app, cat, layer = dom_hit[0], dom_hit[1], "domain_opt"
 
-            # JA3/ALPN/UA 指纹反哺：只让**域名层确认**的具体应用给 TLS 指纹投票。
-            # 用 IP/端口/协议层命中就投票会把通用客户端指纹（如 NAS 的 0149f47e…）
-            # 学成小应用（动态DNS），抢走整台设备的 TLS 流量。
-            # 同设备具体应用记忆 + 实时专属服务端 IP (/32) 固着与冲突免疫
-            low_host = (nhost or "").lower()
-            is_generic_cdn = any(low_host.endswith(sfx) or ("." + sfx) in low_host for sfx in GENERIC_CDN_SUFFIXES)
+            # Inbound / VPN tunnel direct labeling when standard DPI didn't match a specific app
+            if flow_dir == "in_lan" and app == "未识别":
+                if dport == 3389:
+                    app, cat, layer = "远程桌面RDP", "办公与协作", "port"
+                elif dport == 22:
+                    app, cat, layer = "SSH远程连接", "系统与网络", "port"
+                elif real_dst.startswith(("10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.3", "100.64.")):
+                    app, cat, layer = "VPN/内网穿透", "安全与代理", "port"
+            elif flow_dir == "wan_vpn" and app == "未识别":
+                if proto == "udp" or dport in (443, 500, 1194, 4500, 51820, 51903):
+                    app, cat, layer = "VPN/隧道", "安全与代理", "port"
 
-            if meta_obj is not None and app not in ("未识别",) and app not in AGGREGATE_CDN_APPS:
+            # 共享 CDN 只用于本连接，不反哺设备记忆、指纹、IP 或 /24 关联。
+            can_learn = (not shared_host and app != "未识别"
+                         and app not in AGGREGATE_CDN_APPS)
+            if meta_obj is not None and can_learn:
                 w_vote = max(1, min(20, (du + dd) // 4096 + 1))
                 jh = getattr(meta_obj, "ja3_hash", "") or ""
                 j4 = getattr(meta_obj, "ja4_fp", "") or ""
@@ -911,12 +1094,11 @@ class FlowWallDaemon:
                     self._ja3_votes[jh][app] += w_vote
                 if j4 and layer in ("domain_opt", "tls_ja3"):
                     self._ja4_votes[j4][app] += w_vote
-                    if _is_pub_real and not is_generic_cdn and real_dst and "." in real_dst and ":" not in real_dst and not real_dst.startswith(("100.64.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.3")):
+                    if _is_pub_real and real_dst and "." in real_dst and ":" not in real_dst and not real_dst.startswith(("100.64.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.3")):
                         _p = real_dst.split(".")
                         if len(_p) == 4:
                             self._ja4_ctx_votes[f"{j4}@{_p[0]}.{_p[1]}.{_p[2]}.0/24"][app] += w_vote
-            if app != "未识别" and not is_generic_cdn:
-                self._dev_specific_app[src] = (app, cat, now)
+            if can_learn:
                 _dr = self._dev_app_recent.setdefault(src, {})
                 _dr[app] = now
                 if len(_dr) > 40:
@@ -925,7 +1107,7 @@ class FlowWallDaemon:
                         _dr.pop(_k, None)
             # 仅对非共享通用 CDN 的具体非大桶应用公网 IP 记录专属归属；
             # 共享字节 CDN（douyinvod / fqnovel / byteimg 等）绝不按 IP 固着，彻底根治 红果↔番茄、汽水↔抖音 串台！
-            if app != "未识别" and _is_pub_real and (not is_generic_cdn) and app not in AGGREGATE_CDN_APPS:
+            if can_learn and _is_pub_real:
                 _aset = self._ip_apps[real_dst]
                 _aset.add(app)
                 if len(_aset) >= 2:
@@ -937,15 +1119,10 @@ class FlowWallDaemon:
                         _dcut = now - 3600.0
                         for _dk in [k for k, v in self._dedicated_ip.items() if v[2] < _dcut]:
                             self._dedicated_ip.pop(_dk, None)
-            # 通用 CDN 兜底命中聚合桶时，用该设备最近的具体应用覆盖（如 汽水音乐 → *.cdnbuild.net）
-            if is_generic_cdn and app in AGGREGATE_CDN_APPS and dd >= du:
-                hit = self._dev_specific_app.get(src)
-                if hit and now - hit[2] <= 120.0:
-                    app, cat, layer = hit[0], hit[1], "peer_cdn_cluster"
 
             if app == "未识别":
                 inferred = self.behavior.peers.infer_unidentified((src, real_dst, sport, dport, proto), feats, self.cfg)
-                if inferred is not None:
+                if inferred is not None and not (shared_host and inferred[2] == "peer_cdn_cluster"):
                     app, cat, layer = inferred
                 else:
                     uk = (real_dst, dport, proto.upper())
@@ -971,7 +1148,8 @@ class FlowWallDaemon:
                 if dst != real_dst:
                     self._unknown_flows.pop((dst, dport, _pu), None)
 
-            self.behavior.peers.observe(src, real_dst, dport, app, cat, nl7, now)
+            peer_app = "未识别" if shared_host or app == "汽水音乐" else app
+            self.behavior.peers.observe(src, real_dst, dport, peer_app, cat, nl7, now)
             action = self.behavior.classify_action(
                 app=app,
                 category=cat,
@@ -1020,17 +1198,25 @@ class FlowWallDaemon:
                 dur_inc = tick_sec
             now_i = int(now)
             self.app_last_seen[app] = now_i
-            self.dev_app_last_seen[(src, app)] = (now_i, action, int(feats.get("rate_bps", 0)))
-            if app != "未识别":
-                prevf = self.app_last_flow.get(app)
-                if prevf is None or now_i >= prevf[0]:
-                    self.app_last_flow[app] = (now_i, src, real_dst, proto.upper(), sport, dport)
+            self._remember_app_flow(now_i, src, app, action, int(feats.get("rate_bps", 0)),
+                                    real_dst, proto, sport, dport)
 
             h_bucket = now_i // 3600 * 3600
             pdb = self.pending_db[(h_bucket, app, cat, action, layer, src)]
             pdb[0] += du
             pdb[1] += dd
             pdb[2] += dur_inc
+            if app == "未识别":
+                _puk = (h_bucket, real_dst, dport, proto.upper())
+                _puv = self.pending_unk.get(_puk)
+                _uh = nhost or (getattr(meta_obj, "sni_hint", "") if meta_obj else "") or ""
+                if _puv is None:
+                    self.pending_unk[_puk] = [du + dd, _uh, src, now_i]
+                else:
+                    _puv[0] += du + dd
+                    if _uh and not _puv[1]:
+                        _puv[1] = _uh
+                    _puv[3] = now_i
 
         # Preserve recently-seen conntrack entries for 45s so Linux kernel /proc/net/nf_conntrack
         # lockless seq_file read races never cause long-lived flows to be double-counted!
@@ -1041,21 +1227,36 @@ class FlowWallDaemon:
         return processed
 
     def flush_db(self, now: float) -> None:
-        if not self.pending_db:
+        if not self.pending_db and not self.pending_unk:
             return
         rows = [(k[0], k[1], k[2], k[3], k[4], k[5], int(v[0]), int(v[1]), int(round(v[2]))) for k, v in self.pending_db.items()]
+        urows = [(k[0], k[1], k[2], k[3], str(v[1] or ""), str(v[2] or ""), int(v[0]), int(v[3])) for k, v in self.pending_unk.items()]
         with self.db:
-            self.db.executemany(
-                """
-                INSERT INTO hourly_flow(h,app,cat,action,layer,dev,u,d,dur_sec) VALUES(?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(h,app,cat,action,layer,dev)
-                DO UPDATE SET u=u+excluded.u, d=d+excluded.d, dur_sec=dur_sec+excluded.dur_sec
-                """,
-                rows,
-            )
+            if rows:
+                self.db.executemany(
+                    """
+                    INSERT INTO hourly_flow(h,app,cat,action,layer,dev,u,d,dur_sec) VALUES(?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(h,app,cat,action,layer,dev)
+                    DO UPDATE SET u=u+excluded.u, d=d+excluded.d, dur_sec=dur_sec+excluded.dur_sec
+                    """,
+                    rows,
+                )
+            if urows:
+                self.db.executemany(
+                    """
+                    INSERT INTO hourly_unknown(h,dst,dport,proto,host,src,bytes,last_ts) VALUES(?,?,?,?,?,?,?,?)
+                    ON CONFLICT(h,dst,dport,proto)
+                    DO UPDATE SET bytes=bytes+excluded.bytes,
+                                  host=CASE WHEN excluded.host != '' THEN excluded.host ELSE host END,
+                                  last_ts=MAX(last_ts, excluded.last_ts)
+                    """,
+                    urows,
+                )
             self.db.execute("DELETE FROM hourly_flow WHERE h < ?", (int(now) - 32 * 86400,))
+            self.db.execute("DELETE FROM hourly_unknown WHERE h < ?", (int(now) - 32 * 86400,))
             self.db.execute("DELETE FROM policy_hits WHERE ts < ?", (int(now) - 7 * 86400,))
         self.pending_db.clear()
+        self.pending_unk.clear()
 
     def resolve_terminals(self, now: float) -> Tuple[Dict[str, Dict[str, str]], Dict[str, str]]:
         """Map LAN IPv4/IPv6 addresses to unified terminals with friendly names & MACs."""
@@ -1124,8 +1325,44 @@ class FlowWallDaemon:
             nm = mac_name.get(mc) or canon
             terminals[canon] = {"ip": canon, "name": nm, "mac": mc}
 
+        if self._detected_router_ip and self._detected_router_ip not in terminals:
+            terminals[self._detected_router_ip] = {"ip": self._detected_router_ip, "name": "路由器本机", "mac": ""}
+
         self._term_cache = (now, terminals, ip_to_canon)
         return terminals, ip_to_canon
+
+    def _remember_app_flow(self, ts, src, app, action, rate, dst, proto, sport, dport):
+        flow = (ts, src, dst, proto.upper(), sport, dport)
+        key = (src, app)
+        seen = self.dev_app_last_seen
+        seen[key] = (ts, action, rate, flow)
+        seen.move_to_end(key)
+        if len(seen) > 4096:
+            seen.popitem(last=False)
+        self.app_last_flow[app] = flow
+
+    @staticmethod
+    def _flow_details(flow, terminals_meta, ip_to_canon):
+        if not flow:
+            return None
+        ts, src, dst, proto, sport, dport = flow
+        dev = ip_to_canon.get(src, src)
+        meta = terminals_meta.get(dev) or {}
+        return {"ts": int(ts), "user": str(meta.get("name") or dev),
+                "mac": str(meta.get("mac") or ""), "src": src, "dst": dst,
+                "proto": proto, "sport": int(sport), "dport": int(dport)}
+
+    def _recent_device_apps(self, now_i, ip_to_canon, age):
+        # Most recent first, so multiple addresses of one client never duplicate a row.
+        found = set()
+        for (src, app), sample in reversed(self.dev_app_last_seen.items()):
+            elapsed = now_i - sample[0]
+            if elapsed < 0 or elapsed > age:
+                continue
+            key = (ip_to_canon.get(src, src), app)
+            if key not in found:
+                found.add(key)
+                yield key, sample
 
     def build_analytics_windows(self, now: float) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Dict[str, Any]]]:
         """Aggregate per-window (1h / 24h / 7d) app duration & traffic + per-terminal live usage."""
@@ -1168,7 +1405,7 @@ class FlowWallDaemon:
                     app_agg[ap] = ent
                 ent["up"] += u_b
                 ent["down"] += d_b
-                ent["dur_sec"] += max(dur_s, 3 if (u_b + d_b > 0 and dur_s == 0) else 0)
+                ent["dur_sec"] += max(0, dur_s)
                 ent["actions"][ac] += u_b + d_b
                 ent["devices"].add(dev_label)
 
@@ -1181,23 +1418,7 @@ class FlowWallDaemon:
                     for ak, av in ent["actions"].most_common(4)
                 ]
                 last_t = self.app_last_seen.get(ap, 0)
-                lf = self.app_last_flow.get(ap)
-                if lf:
-                    lf_ts, lf_src, lf_dst, lf_proto, lf_sp, lf_dp = lf
-                    cdev = ip_to_canon.get(lf_src, lf_src)
-                    tmeta = terminals_meta.get(cdev) or {}
-                    last_flow = {
-                        "ts": int(lf_ts),
-                        "user": str(tmeta.get("name") or cdev),
-                        "mac": str(tmeta.get("mac") or ""),
-                        "src": lf_src,
-                        "dst": lf_dst,
-                        "proto": lf_proto,
-                        "sport": int(lf_sp),
-                        "dport": int(lf_dp),
-                    }
-                else:
-                    last_flow = None
+                last_flow = self._flow_details(self.app_last_flow.get(ap), terminals_meta, ip_to_canon)
                 app_list.append({
                     "app": ap,
                     "category": ent["category"],
@@ -1238,7 +1459,7 @@ class FlowWallDaemon:
                 dev_agg[cdev] = dent
             dent["up"] += u_b
             dent["down"] += d_b
-            inc_d = max(dur_s, 3 if (u_b + d_b > 0 and dur_s == 0) else 0)
+            inc_d = max(0, dur_s)
             dent["dur_sec"] += inc_d
             a_ent = dent["apps"].get(ap)
             if a_ent is None:
@@ -1249,25 +1470,22 @@ class FlowWallDaemon:
             a_ent["dur_sec"] += inc_d
             a_ent["action"] = ac
 
-        for (raw_dev, ap), (seen_ts, last_act, r_bps) in list(self.dev_app_last_seen.items()):
-            if now_i - seen_ts > 300:
-                continue
-            cdev = ip_to_canon.get(raw_dev, raw_dev)
+        for (cdev, ap), (seen_ts, last_act, r_bps, flow) in self._recent_device_apps(now_i, ip_to_canon, 300):
             if cdev in dev_agg and ap in dev_agg[cdev]["apps"]:
                 ae = dev_agg[cdev]["apps"][ap]
-                if now_i - seen_ts <= 45:
-                    ae["active_now"] = True
-                    ae["action"] = last_act
-                    ae["rate_bps"] = r_bps
+                ae["last_flow"] = self._flow_details(flow, terminals_meta, ip_to_canon)
+                if now_i - seen_ts <= 20:
+                    ae.update(active_now=True, action=last_act, rate_bps=r_bps)
 
         terminals_out: List[Dict[str, Any]] = []
         for cdev, dent in sorted(dev_agg.items(), key=lambda kv: -(kv[1]["up"] + kv[1]["down"])):
             apps_sorted = sorted(
                 dent["apps"].values(),
-                key=lambda a: (0 if a["active_now"] else 1, -(a["up"] + a["down"])),
+                key=lambda a: (-(a["up"] + a["down"]), -a["dur_sec"], a["app"]),
             )
             for ae in apps_sorted:
-                ae["blocked"] = (ae["app"] in blocked_set) or (f"{cdev}|{ae['app']}" in blocked_set)
+                ae["blocked"] = (ae["app"] in blocked_set or f"*|{ae['app']}" in blocked_set
+                                 or f"{cdev}|{ae['app']}" in blocked_set)
             dtype, dicon, dvendor = classify_device(dent["name"], dent["mac"], apps_sorted)
             ov_map = self.load_device_overrides()
             ov = ov_map.get(dent["mac"].lower()) or ov_map.get(dent["ip"]) or {}
@@ -1278,6 +1496,10 @@ class FlowWallDaemon:
                 dicon = DEVICE_TYPE_ICONS.get(dtype, dicon)
             limit_mbps = float(ov.get("limit_mbps") or 0)
             wf = compute_work_fun_ratio(apps_sorted)
+            # Keep both rankings independent. Extra active rows are for controls only.
+            extra_active = [a for a in apps_sorted[20:] if a["active_now"]]
+            extra_active.sort(key=lambda a: -a["last_flow"]["ts"])
+            duration_top = sorted(apps_sorted, key=lambda a: -a["dur_sec"])[:20]
             terminals_out.append({
                 "ip": dent["ip"],
                 "name": disp_name,
@@ -1291,7 +1513,11 @@ class FlowWallDaemon:
                 "down": dent["down"],
                 "total": dent["up"] + dent["down"],
                 "dur_sec": dent["dur_sec"],
-                "apps": apps_sorted[:20],
+                "unknown_bytes": sum(a["up"] + a["down"] for a in apps_sorted if a["app"] == "未识别"),
+                "unknown_dur_sec": sum(a["dur_sec"] for a in apps_sorted if a["app"] == "未识别"),
+                "apps": apps_sorted[:20] + extra_active[:16],
+                "duration_apps": [{k: a[k] for k in ("app", "category", "dur_sec", "up", "down", "last_flow") if k in a}
+                                  for a in duration_top if a["dur_sec"] > 0],
             })
 
         try:
@@ -1300,38 +1526,99 @@ class FlowWallDaemon:
             pass
         return windows_out, terminals_out
 
+    def _read_wan_windows(self, now, path="/tmp/vt-flow/.wan_hourly.json"):
+        """Reuse the WAN collector's hourly deltas; never add conntrack to interface bytes."""
+        try:
+            meta = os.stat(path)
+            if meta.st_size > 262144 or not -3 <= now - meta.st_mtime <= 45:
+                raise ValueError("stale WAN history")
+            stamp = (meta.st_mtime_ns, meta.st_ino, int(now)//3600)
+            if stamp == self._wan_mtime:
+                return self._wan_windows
+            with open(path, encoding="utf-8") as f:
+                h = json.load(f)
+            dev, since = h["dev"], int(h["since"])
+            if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,14}", dev) or not 0 < since <= now+3:
+                raise ValueError("WAN metadata")
+            rows = sorted((int(k), int(v[0]), int(v[1])) for k,v in h["hours"].items())
+            if not rows or any(u < 0 or d < 0 or t%3600 for t,u,d in rows):
+                raise ValueError("WAN buckets")
+            since = max(since, rows[0][0])
+            result = {}
+            for name, hours in (("1h",1),("3h",3),("24h",24),("7d",168),("31d",744)):
+                start = int(now)//3600*3600 - hours*3600
+                up = sum(u for t,u,d in rows if start <= t <= now)
+                down = sum(d for t,u,d in rows if start <= t <= now)
+                result[name] = dict(dev=dev, since=max(start,since), complete=since<=start,
+                                    up=up, down=down, total=up+down, t=int(meta.st_mtime))
+            self._wan_mtime, self._wan_windows = stamp, result
+        except (OSError, TypeError, ValueError, KeyError, AttributeError, IndexError, OverflowError):
+            self._wan_mtime, self._wan_windows = None, {}
+            self._wan_live.clear()
+        return self._wan_windows
+
+    @staticmethod
+    def _apply_wan(report, wan):
+        # Attach WAN exit totals purely as reference metadata; NEVER dump WAN/L2/tunnel
+        # overhead into `unknown` or degrade true sampled application recognition rate!
+        if not wan:
+            return report
+        total = wan["total"]
+        sampled = report["total_bytes"]
+        unmatched = report["unknown_bytes"]
+        missing = max(0, total - sampled)
+        report.update(wan=wan, sampled_bytes=sampled, sampled_unknown_bytes=unmatched,
+                      unsampled_bytes=missing, excess_bytes=max(0, sampled - total))
+        return report
+
+    def _live_wan(self, now, seconds):
+        info = self._wan_windows.get("24h")
+        if not info or now-info["t"] > 45:
+            self._wan_live.clear()
+            return None
+        dev = info["dev"]
+        ring = self._wan_live
+        try:
+            if not ring or ring[-1][0] != now:
+                with open("/sys/class/net/" + dev + "/statistics/tx_bytes") as tx:
+                    up = int(tx.read())
+                with open("/sys/class/net/" + dev + "/statistics/rx_bytes") as rx:
+                    down = int(rx.read())
+                if ring and (ring[-1][1]!=dev or up<ring[-1][2] or down<ring[-1][3] or now<ring[-1][0]):
+                    ring.clear()
+                ring.append((now,dev,up,down))
+            while len(ring)>1 and ring[1][0] <= now-seconds:
+                ring.popleft()
+            if ring[0][0] > now-seconds or now-seconds-ring[0][0] > 4:
+                return None
+            up, down = ring[-1][2]-ring[0][2], ring[-1][3]-ring[0][3]
+            return dict(dev=dev, since=ring[0][0], up=up, down=down, total=up+down, complete=True)
+        except (OSError,ValueError):
+            ring.clear()
+            return None
+
     def build_live_recognition(self, now: float, window_sec: float = 15.0) -> Dict[str, Any]:
         """True real-time sliding window (default last 15s) for the `实时` tab."""
-        cutoff = now - window_sec
+        wan = self._live_wan(now, window_sec)
+        cutoff = wan["since"] if wan else now - window_sec
         layers: Dict[str, int] = collections.Counter()
         for ts, ly, b in reversed(self._rt_ring):
-            if ts < cutoff:
+            if ts <= cutoff:
                 break
             layers[ly] += b
         tot = sum(layers.values())
         unk = layers.get("unknown", 0)
         rec = max(0, tot - unk)
         nondom = sum(v for k, v in layers.items() if k in NON_DOMAIN_LAYERS)
-        if tot == 0:
-            # Fallback to cumulative if completely idle in last 15s
-            tot_all = sum(self.layer_bytes.values())
-            unk_all = self.layer_bytes.get("unknown", 0)
-            rec_all = max(0, tot_all - unk_all)
-            nd_all = sum(v for k, v in self.layer_bytes.items() if k in NON_DOMAIN_LAYERS)
-            return {
-                "total_bytes": 0,
-                "non_domain_pct": round(nd_all * 100.0 / tot_all, 2) if tot_all else 100.0,
-                "total_pct": round(rec_all * 100.0 / tot_all, 2) if tot_all else 100.0,
-                "layers": {},
-                "window_sec": int(window_sec),
-            }
-        return {
+        return self._apply_wan({
             "total_bytes": tot,
-            "non_domain_pct": round(nondom * 100.0 / tot, 2),
-            "total_pct": round(rec * 100.0 / tot, 2),
+            "non_domain_bytes": nondom,
+            "unknown_bytes": unk,
+            "non_domain_pct": round(nondom * 100.0 / tot, 2) if tot else 0.0,
+            "total_pct": round(rec * 100.0 / tot, 2) if tot else 0.0,
             "layers": dict(layers),
             "window_sec": int(window_sec),
-        }
+        }, wan)
 
     def build_recognition_windows(self, now: float) -> Dict[str, Dict[str, Any]]:
         """Rolling-window recognition stats (live/1h/3h/24h/7d/31d) from persisted hourly_flow."""
@@ -1341,6 +1628,7 @@ class FlowWallDaemon:
             if ly:
                 pend_rows.append((int(hb), str(ly), int(vals[0] + vals[1])))
 
+        wan_windows = self._read_wan_windows(now)
         out: Dict[str, Dict[str, Any]] = {"live": self.build_live_recognition(now, 15.0)}
         for wkey, secs in (("1h", 3600), ("3h", 3 * 3600), ("24h", 86400), ("7d", 7 * 86400), ("31d", 31 * 86400)):
             cutoff = (now_i - secs) // 3600 * 3600
@@ -1368,6 +1656,7 @@ class FlowWallDaemon:
                 "total_pct": round((tot_b - unk_b) * 100.0 / tot_b, 2) if tot_b > 0 else 0.0,
                 "layers": dict(layers),
             }
+            self._apply_wan(out[wkey], wan_windows.get(wkey))
         return out
 
     def build_status_snapshot(self, now: float) -> Dict[str, Any]:
@@ -1407,20 +1696,54 @@ class FlowWallDaemon:
 
         windows_out, terminals_out = self.build_analytics_windows(now)
 
-        unk_filtered = []
+        # Build persisted per-window unknown targets (1h / 24h / 7d / 31d) so every
+        # unidentified flow survives restarts and reconciles 100% with the window total!
+        now_i = int(now)
+        start_31d = (now_i - 31 * 86400) // 3600 * 3600
+        unk_raw: List[Tuple[int, str, int, str, str, str, int, int]] = []
+        try:
+            for r in self.db.execute(
+                "SELECT h, dst, dport, proto, host, src, bytes, last_ts FROM hourly_unknown WHERE h >= ?",
+                (start_31d,),
+            ):
+                unk_raw.append((int(r[0]), str(r[1]), int(r[2]), str(r[3]), str(r[4] or ""), str(r[5] or ""), int(r[6] or 0), int(r[7] or 0)))
+        except Exception:
+            pass
+        for (hb, udst, udp, upr), vals in self.pending_unk.items():
+            unk_raw.append((hb, udst, udp, upr, str(vals[1] or ""), str(vals[2] or ""), int(vals[0]), int(vals[3])))
+
+        unknown_windows: Dict[str, List[Dict[str, Any]]] = {}
+        r_ip = self._detected_router_ip
+        for wkey, secs in (("1h", 3600), ("24h", 86400), ("7d", 7 * 86400), ("31d", 31 * 86400)):
+            cutoff = (now_i - secs) // 3600 * 3600
+            agg: Dict[Tuple[str, int, str], Dict[str, Any]] = {}
+            for hb, udst, udp, upr, uhost, usrc, ubytes, uts in unk_raw:
+                if hb < cutoff or ubytes <= 0:
+                    continue
+                if usrc in self._router_v6_addrs or udst in self._router_v6_addrs or udst == "::1" or (r_ip and udst == r_ip):
+                    continue
+                uk = (udst, udp, upr)
+                ent = agg.get(uk)
+                if ent is None:
+                    ent = {"dst": udst, "dport": udp, "proto": upr, "bytes": 0, "src": usrc, "host": uhost, "ua": "", "ts": uts}
+                    agg[uk] = ent
+                ent["bytes"] += ubytes
+                if uhost and not ent["host"]:
+                    ent["host"] = uhost
+                if uts > ent["ts"]:
+                    ent["ts"] = uts
+            unknown_windows[wkey] = sorted(agg.values(), key=lambda x: -x["bytes"])
+
+        # Also keep live in-memory _unknown_flows pruned for instant 1-click attribution
         for uk, ue in list(self._unknown_flows.items()):
-            if int(now) - int(ue.get("ts") or 0) > 3600:
-                self._unknown_flows.pop(uk, None)
-                continue
-            if ue.get("src") in self._router_v6_addrs or ue.get("dst") in self._router_v6_addrs or ue.get("dst") == "::1":
+            if now_i - int(ue.get("ts") or 0) > 3600 or ue.get("dst") == "::1" or (r_ip and ue.get("dst") == r_ip):
                 self._unknown_flows.pop(uk, None)
                 continue
             uh = str(ue.get("host") or "").strip().lower()
             if uh and self.sigdb.lookup_domain_app(uh) is not None:
                 self._unknown_flows.pop(uk, None)
-                continue
-            unk_filtered.append(ue)
-        unk_top = sorted(unk_filtered, key=lambda x: -x["bytes"])[:15]
+
+        unk_top = unknown_windows.get("24h") or sorted(self._unknown_flows.values(), key=lambda x: -x["bytes"])[:50]
 
         return {
             "version": "2.2.0",
@@ -1432,6 +1755,7 @@ class FlowWallDaemon:
             "signatures": self.sigdb.summary(),
             "auto_learn": self.learner.load_state(),
             "unknown_top": unk_top,
+            "unknown_windows": unknown_windows,
             "recognition_windows": self.build_recognition_windows(now),
             "recognition": {
                 "total_bytes": tot_b,
@@ -1461,31 +1785,25 @@ class FlowWallDaemon:
         now_i = int(now)
         terminals_meta, ip_to_canon = self._term_cache[1], self._term_cache[2]
         app_devs: Dict[str, Set[str]] = collections.defaultdict(set)
-        for (raw_dev, ap), (seen_ts, _act, _rb) in list(self.dev_app_last_seen.items()):
-            if now_i - seen_ts <= 30:
-                cdev = ip_to_canon.get(raw_dev, raw_dev)
-                dname = (terminals_meta.get(cdev) or {}).get("name") or cdev
-                app_devs[ap].add(dname)
+        seen = self.dev_app_last_seen
+        while seen and now_i - next(iter(seen.values()))[0] > 300:
+            seen.popitem(last=False)
+        terminal_live = {}
+        for (dev, app), (ts, action, rate, flow) in self._recent_device_apps(now_i, ip_to_canon, 20):
+            if app == "未识别":
+                continue
+            name = (terminals_meta.get(dev) or {}).get("name") or dev
+            app_devs[app].add(name)
+            entries = terminal_live.setdefault(dev, [])
+            if len(entries) < 16:
+                entries.append({"app": app, "active_now": True, "seen": ts,
+                                "action": action, "rate_bps": rate, "devices": [name],
+                                "last_flow": self._flow_details(flow, terminals_meta, ip_to_canon)})
         active_list: List[Dict[str, Any]] = []
         for ap, seen_ts in sorted(self.app_last_seen.items(), key=lambda kv: -kv[1]):
-            if now_i - seen_ts > 20:
+            if ap == "未识别" or now_i - seen_ts > 20:
                 continue
-            lf = self.app_last_flow.get(ap)
-            last_flow = None
-            if lf:
-                lf_ts, lf_src, lf_dst, lf_proto, lf_sp, lf_dp = lf
-                cdev = ip_to_canon.get(lf_src, lf_src)
-                tmeta = terminals_meta.get(cdev) or {}
-                last_flow = {
-                    "ts": int(lf_ts),
-                    "user": str(tmeta.get("name") or cdev),
-                    "mac": str(tmeta.get("mac") or ""),
-                    "src": lf_src,
-                    "dst": lf_dst,
-                    "proto": lf_proto,
-                    "sport": int(lf_sp),
-                    "dport": int(lf_dp),
-                }
+            last_flow = self._flow_details(self.app_last_flow.get(ap), terminals_meta, ip_to_canon)
             active_list.append({
                 "app": ap,
                 "active_now": True,
@@ -1496,6 +1814,7 @@ class FlowWallDaemon:
                 break
         doc = {
             "t": now_i,
+            "active_by_terminal": terminal_live,
             "active_apps": active_list,
             "live_recog": self.build_live_recognition(now, 15.0),
         }
@@ -1650,3 +1969,4 @@ class FlowWallDaemon:
             time.sleep(max(0.15, float(self.effective_perf().get("poll_sec", 0.4))))
 
         self.flush_db(time.time())
+

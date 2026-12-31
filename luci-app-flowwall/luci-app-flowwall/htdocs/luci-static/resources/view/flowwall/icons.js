@@ -76,6 +76,10 @@ var BRAND_REGISTRY = [
 	[['microsoft edge', 'edge'], ['#0ea5e9', '#10b981', 'E', '#ffffff']],
 	[['onedrive'], ['#0284c7', '#2563eb', '@cloud', '#ffffff']],
 	[['microsoft', 'm365', 'office'], ['#2563eb', '#0ea5e9', '@grid', '#ffffff']],
+	[['远程桌面', 'rdp'], ['#d83b01', '#b32d00', '@rdp', '#ffffff']],
+	[['vpn/隧道', 'vpn/内网穿透', 'wireguard'], ['#10b981', '#047857', '@shield', '#ffffff']],
+	[['ssh远程连接', 'ssh'], ['#1e293b', '#0f172a', '@code', '#ffffff']],
+	[['ddns', '动态dns', 'duckdns'], ['#0ea5e9', '#2563eb', '@globe', '#ffffff']],
 	[['github'], ['#1e293b', '#0f172a', '@code', '#ffffff']],
 	[['cloudflare'], ['#f97316', '#f59e0b', '@cloud', '#ffffff']],
 	[['华为智慧生活', 'hilink', 'huawei_iot'], ['#0a59f7', '#2563eb', '@hilink', '#ffffff']],
@@ -211,6 +215,8 @@ function buildGlyphNode(glyph, fg) {
 				svgEl('circle', { cx: 7.5, cy: 15.5, r: 2.1, fill: fg }),
 				svgEl('circle', { cx: 16.5, cy: 15.5, r: 2.1, fill: fg })
 			]);
+		case '@rdp':
+			return svgEl('path', { d: 'M10.5 7.5L6.5 11.5l4 4M13.5 8.5l4 4-4 4', stroke: fg, 'stroke-width': '2.1', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', fill: 'none' });
 		case '@websocket':
 			return svgEl('path', { d: 'M6 9.5h11m0 0l-3-2.8m3 2.8l-3 2.8M18 14.5H7m0 0l3-2.8m-3 2.8l3 2.8', stroke: fg, 'stroke-width': '1.8', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', fill: 'none' });
 		case '@city':
@@ -426,7 +432,7 @@ function renderPieCard(opts) {
 		slices.forEach(function(s, idx) {
 			var pct = (s.val * 100) / total;
 			var sweep = Math.max(1.2, (s.val / total) * 360);
-			var endAngle = Math.min(360, curAngle + sweep);
+			var endAngle = idx === slices.length - 1 ? 360 : Math.min(360, curAngle + sweep);
 			var color = (s.name === '未识别') ? '#ef4444' : PIE_COLORS[idx % PIE_COLORS.length];
 			var path = svgEl('path', {
 				d: donutArcPath(105, 105, 88, 54, curAngle, endAngle),
@@ -531,7 +537,7 @@ function renderDualDonutCard(opts) {
 		var curAngle = 0;
 		slices.forEach(function(s, idx) {
 			var pct = (s.val * 100) / total;
-			var sweep = Math.max(0.6, (s.val / total) * 360);
+			var sweep = (s.val / total) * 360;
 			var endAngle = Math.min(360, curAngle + sweep);
 			var color = (s.name === '未识别') ? '#ef4444' : (idx < PIE_COLORS.length ? PIE_COLORS[idx] : 'hsl(' + Math.round((idx * 137.508) % 360) + ',62%,52%)');
 			var path = svgEl('path', {

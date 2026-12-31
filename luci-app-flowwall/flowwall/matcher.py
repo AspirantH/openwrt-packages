@@ -289,20 +289,26 @@ class ReversedDomainTrie:
             if gx.match(h):
                 out.append((gapp, gprio, 998))
         node = self._root
+        labels = h.split(".")
+        total_labels = len(labels)
         depth = 0
-        for label in reversed(h.split(".")):
+        for label in reversed(labels):
             nxt = node.get(label)
             if nxt is None:
                 break
             node = nxt
             depth += 1
+            # Full exact match via suffix-trie rule (rule domain == full hostname) gets depth=999
+            eff_depth = 999 if depth == total_labels else depth
             for a, pr in (node.get("__apps__") or []):
-                out.append((a, pr, depth))
+                out.append((a, pr, eff_depth))
         if not out:
             cur = node.get("__app__") if isinstance(node, dict) else None
             if cur:
-                out.append((cur[0], cur[1], depth))
-        out.sort(key=lambda x: (-x[1], -x[2]))
+                eff_depth = 999 if depth == total_labels else depth
+                out.append((cur[0], cur[1], eff_depth))
+        # Exact full match (999) > glob (998) > longest suffix (deeper depth) > priority
+        out.sort(key=lambda x: (-x[2], -x[1]))
         return out
 
     def lookup(self, host: str) -> Optional[str]:
@@ -311,20 +317,18 @@ class ReversedDomainTrie:
         h = host.strip().lower().rstrip(".")
         if not h or "/" in h:
             return None
+        # 1. Explicit exact full-hostname match ALWAYS wins first
         exact = self._exact.get(h)
         if exact:
             return exact[0]
-        gbest: Optional[Tuple[str, int]] = None
-        for gx, gapp, gprio in self._globs:
-            if gx.match(h) and (gbest is None or gprio > gbest[1]):
-                gbest = (gapp, gprio)
-        if gbest:
-            return gbest[0]
+        # 2. Check suffix trie for exact full-hostname match (depth == total_labels) BEFORE globs/partial suffixes
+        labels = h.split(".")
+        total_labels = len(labels)
         node = self._root
         matched: Optional[Tuple[str, int]] = None
         depth = 0
         m_depth = -1
-        for label in reversed(h.split(".")):
+        for label in reversed(labels):
             nxt = node.get(label)
             if nxt is None:
                 break
@@ -332,10 +336,20 @@ class ReversedDomainTrie:
             depth += 1
             cur = node.get("__app__")
             if cur is not None:
-                # 优先级高者胜；同优先级则更长的后缀（更深）胜
-                if matched is None or cur[1] > matched[1] or (cur[1] == matched[1] and depth > m_depth):
+                # 全匹配/最长后缀（更深）绝对优先；仅在相同后缀深度下才比较优先级！
+                if matched is None or depth > m_depth or (depth == m_depth and cur[1] > matched[1]):
                     matched = cur
                     m_depth = depth
+        if matched and m_depth == total_labels:
+            return matched[0]
+        # 3. Wildcard glob match (e.g. *-luna.douyinvod.com)
+        gbest: Optional[Tuple[str, int]] = None
+        for gx, gapp, gprio in self._globs:
+            if gx.match(h) and (gbest is None or gprio > gbest[1]):
+                gbest = (gapp, gprio)
+        if gbest:
+            return gbest[0]
+        # 4. Longest suffix match (already prioritized by deepest label depth, then priority)
         if matched:
             return matched[0]
         if self._keywords.pattern_count > 0:

@@ -21,7 +21,10 @@ from typing import Any, Dict, Tuple
 from .l7_inspector import L7PacketMeta, classify_splt, inspect_l7_payload, parse_tls_server_cert
 
 ETH_P_ALL = 0x0003
-MAX_PAYLOAD = 1536
+MAX_PAYLOAD = 2048
+_REASM_MAX_FLOWS = 64
+_REASM_MAX_BYTES = 4096
+_REASM_TTL = 2.0
 _VLAN_TPIDS = (0x8100, 0x88A8, 0x9100)
 
 
@@ -58,6 +61,9 @@ class L7Sniffer(threading.Thread):
         self.metas = 0
         self.failed = ""
         self._last_prune = 0.0
+        # Bounded 2-packet TCP handshake reassembly for split PQ ClientHello / Server Cert
+        # (max 64 concurrent flows, 4KB/flow, 2s TTL -> <256KB worst-case RAM)
+        self._reasm: Dict[Any, Tuple[bytearray, float]] = {}
 
     def stop(self) -> None:
         self._stop_evt.set()
@@ -168,15 +174,31 @@ class L7Sniffer(threading.Thread):
 
         # Server -> Client direction of an already tracked flow:
         # 1) Passively extract TLS Server Certificate (SHA-1 + SANs, nDPI 5.0 Unified FP)
+        #    with bounded 4KB reassembly for multi-segment certificate chains
         # 2) Record negative payload length into SPLT sequence (first 16 packets)
         if prev is None and rprev is not None:
             rmeta = rprev[0]
-            if proto == "tcp" and not rmeta.cert_sha1 and payload[0] == 0x16:
-                csha, csans = parse_tls_server_cert(payload)
-                if csha:
-                    rmeta.cert_sha1 = csha
-                    if csans:
-                        rmeta.cert_sans = csans
+            if proto == "tcp" and not rmeta.cert_sha1:
+                cert_buf = payload
+                rk = ("srv", rkey)
+                if payload[0] == 0x16 and len(payload) >= 5:
+                    rec_len = ((payload[3] << 8) | payload[4]) + 5
+                    if rec_len > len(payload) and len(self._reasm) < _REASM_MAX_FLOWS:
+                        self._reasm[rk] = (bytearray(payload[:_REASM_MAX_BYTES]), now)
+                elif rk in self._reasm:
+                    buf, bts = self._reasm[rk]
+                    if now - bts <= _REASM_TTL and len(buf) < _REASM_MAX_BYTES:
+                        buf.extend(payload[: _REASM_MAX_BYTES - len(buf)])
+                        cert_buf = bytes(buf)
+                    else:
+                        self._reasm.pop(rk, None)
+                if cert_buf and cert_buf[0] == 0x16:
+                    csha, csans = parse_tls_server_cert(cert_buf)
+                    if csha:
+                        rmeta.cert_sha1 = csha
+                        if csans:
+                            rmeta.cert_sans = csans
+                        self._reasm.pop(rk, None)
             if len(rmeta.splt_lens) < 16:
                 if rmeta.splt_last_ts > 0:
                     rmeta.splt_iats.append(min(60000, max(0, int((now - rmeta.splt_last_ts) * 1000))))
@@ -200,7 +222,21 @@ class L7Sniffer(threading.Thread):
                 self.store[key] = (pmeta, now)
             return
 
-        meta = inspect_l7_payload(proto, payload)
+        # Bounded 2-packet ClientHello reassembly (e.g. Chrome X25519MLKEM768 PQ ClientHello > 1500B)
+        inspect_buf = payload
+        if proto == "tcp" and (prev is None or not prev[0].sni_hint):
+            ck = ("cli", key)
+            if ck in self._reasm:
+                buf, bts = self._reasm.pop(ck)
+                if now - bts <= _REASM_TTL and len(buf) < _REASM_MAX_BYTES:
+                    buf.extend(payload[: _REASM_MAX_BYTES - len(buf)])
+                    inspect_buf = bytes(buf)
+            elif len(payload) >= 6 and payload[0] == 0x16 and payload[5] == 0x01:
+                rec_len = ((payload[3] << 8) | payload[4]) + 5
+                if rec_len > len(payload) and len(self._reasm) < _REASM_MAX_FLOWS:
+                    self._reasm[ck] = (bytearray(payload[:_REASM_MAX_BYTES]), now)
+
+        meta = inspect_l7_payload(proto, inspect_buf)
         if not (meta.l7_proto or meta.ja3_hash or meta.ja4_fp or meta.alpn or meta.sni_hint or meta.user_agent):
             # Even if first packet has no L7 header (e.g. mid-stream or encrypted UDP),
             # start a lightweight SPLT tracker so encrypted flows can still be classified!
@@ -249,6 +285,10 @@ class L7Sniffer(threading.Thread):
         dead = [k for k, v in self.store.items() if v[1] < cutoff]
         for k in dead:
             self.store.pop(k, None)
+        if self._reasm:
+            rcut = now - _REASM_TTL
+            for rk in [k for k, v in self._reasm.items() if v[1] < rcut]:
+                self._reasm.pop(rk, None)
         if len(self.store) > self.max_flows:
             ordered = sorted(self.store.items(), key=lambda kv: kv[1][1])
             drop = len(ordered) - self.max_flows

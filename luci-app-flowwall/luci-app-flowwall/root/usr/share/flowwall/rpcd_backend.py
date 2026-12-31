@@ -72,6 +72,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "list":
 sys.path.insert(0, "/usr/share/flowwall")
 
 try:
+    from flowwall.app_lookup import lookup_app_signatures  # noqa: E402
     from flowwall.daemon import DEFAULT_CONFIG  # noqa: E402
     from flowwall.enforcer import PolicyEnforcer, UnifiedFirewallCollector  # noqa: E402
     from flowwall.learner import AutoLearner  # noqa: E402
@@ -247,6 +248,9 @@ def rpc_upsert_app(payload: dict) -> dict:
     learner = AutoLearner(CONFIG_DIR, DATA_DIR, sdb)
     app_id = str(payload.get("app_id") or "").strip()
     name = str(payload.get("name") or app_id).strip()
+    if not app_id and name:
+        _asc = "".join(ch if ch.isalnum() else "_" for ch in name.lower()).strip("_")
+        app_id = ("custom_" + _asc[:24]) if _asc else f"custom_{abs(hash(name)) % 1000000}"
     cat_id = str(payload.get("category_id") or "custom").strip()
     cat_name = str(payload.get("category_name") or cat_id).strip()
     raw_lines = str(payload.get("signatures_text") or "").splitlines()
@@ -341,6 +345,7 @@ def main() -> None:
                 "bt_min_bytes_kb": 100,
             },
             "save_user_rules": {"aliases": {}, "domains": {}},
+            "lookup_app_sigs": {"query": "str"},
             "upsert_app": {
                 "app_id": "str",
                 "name": "str",
@@ -518,6 +523,12 @@ def main() -> None:
                     res = {"ok": ok_n, "message": "设备备注/类型/限速已保存并生效" if ok_n else msg_n}
             except Exception as exc:
                 res = {"ok": False, "message": f"保存失败: {exc}"}
+        elif method == "lookup_app_sigs":
+            try:
+                sdb = SignatureDatabase(CONFIG_DIR)
+                res = lookup_app_signatures(str(payload.get("query") or ""), sdb)
+            except Exception as exc:
+                res = {"ok": False, "message": f"联网检索失败: {exc}"}
         elif method == "classify_unknown":
             try:
                 dst_ip = str(payload.get("dst_ip") or "").strip()
@@ -573,7 +584,7 @@ def main() -> None:
                     "sleep 1; "
                     "python3 -c '"
                     "import os,sqlite3\n"
-                    "for p,ts in [(\"/var/lib/flowwall/flowwall.db\",[\"hourly_flow\"]),(\"/etc/local-sec/flow.db\",[\"flow\",\"wan_flow\",\"app_dur\"])]:\n"
+                    "for p,ts in [(\"/var/lib/flowwall/flowwall.db\",[\"hourly_flow\",\"hourly_unknown\"]),(\"/etc/local-sec/flow.db\",[\"flow\",\"wan_flow\",\"app_dur\"])]:\n"
                     " if os.path.exists(p):\n"
                     "  c=sqlite3.connect(p)\n"
                     "  try: c.execute(\"PRAGMA wal_checkpoint(TRUNCATE)\")\n"
@@ -608,7 +619,7 @@ def main() -> None:
             res = {"ok": False, "message": f"Unknown method: {method}"}
 
         # Invalidate zero-Python status_rpc cache on any mutating call so UI sees fresh state immediately
-    if method not in ("status", "live", "list_apps", "get_logs", "security_logs", "nft_preview"):
+    if method not in ("status", "live", "list_apps", "get_logs", "security_logs", "nft_preview", "lookup_app_sigs"):
         try:
             os.remove("/tmp/flowwall/status_rpc.json")
         except OSError:

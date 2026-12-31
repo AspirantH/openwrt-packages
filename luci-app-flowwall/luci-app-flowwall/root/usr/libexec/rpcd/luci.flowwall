@@ -35,6 +35,7 @@ cat <<'EOF'
     "bt_min_bytes_kb": 100
   },
   "save_user_rules": {"aliases": {}, "domains": {}},
+  "lookup_app_sigs": {"query": "str"},
   "upsert_app": {
     "app_id": "str",
     "name": "str",

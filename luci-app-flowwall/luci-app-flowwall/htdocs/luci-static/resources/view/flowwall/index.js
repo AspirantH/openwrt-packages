@@ -11,6 +11,22 @@ var renderPieCard = fwIcons.renderPieCard;
 var renderDualDonutCard = fwIcons.renderDualDonutCard;
 
 var callStatus = rpc.declare({ object: 'luci.flowwall', method: 'status', expect: {} });
+// Keep raw app records cleanly reconciled with sampled totals; WAN exit total is shown separately as reference.
+function withWanGap(apps, report) {
+	return apps;
+}
+
+function basis(report) {
+	return report && report.wan && report.wan.total > 0
+		? ('采样 ' + fmtBytes(report.total_bytes || 0) + ' · WAN出口 ' + fmtBytes(report.wan.total))
+		: ('应用采样 ' + fmtBytes((report && report.total_bytes) || 0));
+}
+
+function wanSize(value) {
+	var unit = 0;
+	while (value >= 1024 && unit < 4) { value /= 1024; unit++; }
+	return value.toFixed(unit ? 1 : 0) + ' ' + ['B','KB','MB','GB','TB'][unit];
+}
 var callLive = rpc.declare({ object: 'luci.flowwall', method: 'live', expect: {} });
 var callAppCatalog = rpc.declare({ object: 'luci.flowwall', method: 'app_catalog', expect: {} });
 var callCheckUpdate = rpc.declare({ object: 'luci.flowwall', method: 'check_update', expect: {} });
@@ -31,6 +47,7 @@ var callSaveCfg = rpc.declare({
 	expect: {}
 });
 var callSaveUserRules = rpc.declare({ object: 'luci.flowwall', method: 'save_user_rules', params: ['aliases', 'domains'], expect: {} });
+var callLookupAppSigs = rpc.declare({ object: 'luci.flowwall', method: 'lookup_app_sigs', params: ['query'], expect: {} });
 var callUpsertApp = rpc.declare({
 	object: 'luci.flowwall',
 	method: 'upsert_app',
@@ -122,7 +139,8 @@ var ACT_COLORS = {
 
 var LAYER_META = [
 	['payload_ac', 'AC 自动机字节特征', '#2563eb'],
-	['tls_ja3', 'TLS JA4 / 证书 / ALPN 指纹', '#6366f1'],
+	['payload_regex', '正则字节特征', '#9333ea'],
+	['tls_ja3', 'TLS JA3/JA4 / 证书 / ALPN 指纹', '#6366f1'],
 	['http_ua', 'HTTP 头部 / UA 特征', '#0891b2'],
 	['l7_proto', '七层协议指纹 (nDPI/L7)', '#10b981'],
 	['flow_profile', '流量形态与包长特征', '#8b5cf6'],
@@ -238,6 +256,7 @@ function ensureResponsiveCss() {
 		'.fw-dual-svg { width:176px; height:176px; max-width:none; }',
 		'.fw-two-col { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:14px; margin-top:14px; align-items:stretch; }',
 		'.fw-three-col { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:14px; margin-top:14px; align-items:stretch; }',
+        '.fw-flow-four { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:14px; margin-top:14px; align-items:stretch; } @media(max-width:1400px){.fw-flow-four{grid-template-columns:repeat(2,minmax(0,1fr));}} @media(max-width:700px){.fw-flow-four{grid-template-columns:1fr;}}',
 		'.fw-term-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(320px, 1fr)); gap:12px; }',
 		'.fw-sec-cards { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:12px; margin-bottom:16px; }',
 		'.fw-sec-tri { display:grid; grid-template-columns:1.35fr 1fr 1fr; gap:20px; padding-top:4px; }',
@@ -352,7 +371,6 @@ function S(tag, attrs, children) {
 }
 
 var _flowTipEl = null;
-var siteHoverApp = '';
 function flowTipRows(a) {
 	var lf = (a && a.last_flow) || null;
 	if (!lf) return null;
@@ -410,6 +428,71 @@ function placeFlowTip(ev) {
 
 function hideFlowTip() {
 	if (_flowTipEl) _flowTipEl.style.display = 'none';
+}
+
+function editingField() {
+	var el = document.activeElement;
+	return !!(el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)));
+}
+
+function terminalApps(term, apps) {
+	return (apps || []).map(function(a) {
+		return Object.assign({}, a, {
+			total: Number(a.up || 0) + Number(a.down || 0),
+			devices: [term.name || term.ip]
+		});
+	});
+}
+
+// 终端仅下发排行前 20 项。未识别可能在榜内，也可能不在，只使用一次全量计数。
+function appDistribution(apps, field, term) {
+	var rows = [], known = 0, unknown = 0;
+	apps.forEach(function(a) {
+		var n = Number(a[field]);
+		if (!(n > 0)) return;
+		if (a.app === '未识别') unknown += n;
+		else {
+			rows.push({ name: a.app, val: n });
+			known += n;
+		}
+	});
+	if (term) {
+		var all = Number(term[field]);
+		var fullUnknown = term[field === 'total' ? 'unknown_bytes' : 'unknown_dur_sec'];
+		if (fullUnknown != null && Number(fullUnknown) >= 0 && known + Number(fullUnknown) <= all) {
+			unknown = Number(fullUnknown);
+			var rest = all - known - unknown;
+			if (rest > 0) rows.push({ name: '其他已识别', val: rest, isOther: true });
+		} else if (all > known + unknown) {
+			rows.push({ name: '其余未细分', val: all - known - unknown, isOther: true });
+		}
+	}
+	if (unknown > 0) rows.push({ name: '未识别', val: unknown });
+	return rows;
+}
+
+function recognizedPercent(rows) {
+	var total = 0, unknown = 0;
+	for (var i = 0; i < rows.length; i++) {
+		if (rows[i].name === '其余未细分') return '—';
+		total += rows[i].val;
+		if (rows[i].name === '未识别') unknown += rows[i].val;
+	}
+	return total > 0 ? (100 * (total - unknown) / total).toFixed(1) + '%' : '—';
+}
+
+function samplePercent(sample, field) {
+	return sample && !sample.wan_mismatch && Number(sample.total_bytes) > 0 && Number.isFinite(Number(sample[field]))
+		? Number(sample[field]).toFixed(2) + '%' : '—';
+}
+
+function liveApps(view) {
+	var lv = view._liveData;
+	if (!lv || Date.now() - view._liveAt > 8000) return null;
+	if (view.overviewTerm !== '*')
+		return lv.active_by_terminal ? (lv.active_by_terminal[view.overviewTerm] || []) : null;
+	if (Array.isArray(lv.active_apps)) return lv.active_apps;
+	return (lv.app_windows || {})[view.overviewWindow] || null;
 }
 
 function makeBar(labelNode, pct, right, color, subLeft, subRight) {
@@ -543,8 +626,6 @@ return view.extend({
 	secData: null,
 
 	load: function() {
-		/* Ultra-fast first paint: only load `status` (~5ms zero-Python fast path),
-		   then lazily prefetch signatures/logs/security_logs in the background! */
 		return callStatus().then(function(st) {
 			return [st || {}, null, null, null];
 		});
@@ -570,7 +651,8 @@ return view.extend({
 			callAppCatalog().then(function(res) {
 				self.appCatalog = (res && res.apps) || [];
 				self._loadingCat = false;
-				if (self.activeTab === 'policies' && self.catalogSearch) self.rerenderTabs();
+				if (self.activeTab === 'policies' && self.catalogSearch && self._catalogMatches)
+					self._catalogMatches(self.catalogSearch);
 			}).catch(function() { self._loadingCat = false; });
 		} else if (tab === 'firewall' && !this.secData) {
 			if (this._loadingSec) return;
@@ -602,41 +684,19 @@ return view.extend({
 		var cfg = data.config || {};
 		var terminals = data.terminals || [];
 		var allWin = data.app_windows || {};
-		var winApps = (allWin[this.overviewWindow] || []).slice();
-
-		// Optional terminal filter for pie charts
-		if (this.overviewTerm !== '*') {
-			var chosenT = terminals.filter(function(t) { return t.ip === self.overviewTerm; })[0];
-			if (chosenT) {
-				winApps = (chosenT.apps || []).map(function(a) {
-					return {
-						app: a.app,
-						category: a.category,
-						up: a.up,
-						down: a.down,
-						total: (a.up || 0) + (a.down || 0),
-						dur_sec: a.dur_sec || 0
-					};
-				});
-			}
-		}
-
-		// Fallback to live session app_action_bytes if hourly window hasn't accumulated yet
-		if (!winApps.length && act.by_app) {
-			Object.keys(act.by_app).forEach(function(ap) {
-				var amap = act.by_app[ap] || {};
-				var u = 0, d = 0;
-				Object.keys(amap).forEach(function(k) { u += amap[k][0] || 0; d += amap[k][1] || 0; });
-				if (u + d > 0) winApps.push({ app: ap, category: '', up: u, down: d, total: u + d, dur_sec: 6 });
-			});
-		}
+		var perTerm = this.overviewTerm !== '*';
+		var chosenT = perTerm && terminals.filter(function(t) { return t.ip === self.overviewTerm; })[0];
+		// 单终端快照只覆盖近 24 小时，返回全网时恢复原先周期。
+		var period = perTerm ? '24h' : this.overviewWindow;
+		var winApps = perTerm ? (chosenT ? terminalApps(chosenT, (chosenT.apps || []).slice(0, 20)) : []) : (allWin[period] || []);
+		var durationApps = chosenT && chosenT.duration_apps ? terminalApps(chosenT, chosenT.duration_apps) : winApps;
 
 		var kpis = E('div', { class: 'fw-kpi-grid' }, [
 			(function() {
 				var cur = self.recogRange || 'live';
 				var rw = (data.recognition_windows || {})[cur] || {};
 				var hasW = (rw.total_bytes !== undefined);
-				var pctN = Number(hasW ? rw.non_domain_pct : (rec.non_domain_pct || 0)).toFixed(2) + '%';
+				var pctN = samplePercent(hasW ? rw : rec, 'non_domain_pct');
 				var lbl = ({ 'live': '实时(15秒)', '1h': '1小时', '3h': '3小时', '24h': '24小时', '7d': '7日', '31d': '31日' })[cur] || cur;
 				var card = makeKpi('纯特征 / 行为识别率', pctN,
 					cur === 'live' ? '最近 15 秒实时滑动窗口 · 不依赖域名' : ('滚动窗口 ' + lbl + ' · 不依赖域名'),
@@ -661,11 +721,9 @@ return view.extend({
 				var rw = (data.recognition_windows || {})[cur] || {};
 				var hasW = (rw.total_bytes !== undefined);
 				var src = hasW ? rw : rec;
-				var pct = Number(src.total_pct || 0).toFixed(2) + '%';
+				var pct = samplePercent(src, 'total_pct');
 				var label = ({ 'live': '实时', '1h': '1小时', '3h': '3小时', '24h': '24小时', '7d': '7日', '31d': '31日' })[cur] || cur;
-				var sub = cur === 'live'
-					? ('最近 15 秒实时采样 ' + fmtBytes(src.total_bytes || 0))
-					: ('滚动窗口 ' + label + ' 采样 ' + fmtBytes(src.total_bytes || 0));
+				var sub = label + ' · ' + basis(src);
 				var card = makeKpi('综合识别率', pct, sub, '#10b981', btns);
 				self._kpiTotVal = card.querySelector('.fw-kpi-val');
 				self._kpiTotSub = card.lastChild;
@@ -673,7 +731,7 @@ return view.extend({
 			})(),
 			makeKpi('特征总数 / 应用总数',
 				Number(sig.signature_count || 0).toLocaleString() + ' / ' + Number(sig.app_count || 0).toLocaleString(),
-				'在线 ' + terminals.length + ' 台 · 活跃 ' + winApps.length + ' 个 · 自学习 +' + (al.total_learned_sigs || 0) + ' 条',
+				'终端 ' + terminals.length + ' 台 · 全网活跃 ' + (allWin['24h'] || []).filter(function(a) { return a.active_now; }).length + ' 个 · 自学习 +' + (al.total_learned_sigs || 0) + ' 条',
 				'#8b5cf6'),
 			(function() {
 				var ns = data.native_security || {};
@@ -697,14 +755,18 @@ return view.extend({
 			change: function() { self.overviewWindow = winSel.value; self.rerenderTabs(); }
 		}, [
 			['1h', '近 1 小时'],
-			['24h', '今日 (24小时)'],
+			['24h', '近 24 小时'],
 			['7d', '近 7 天'],
 			['31d', '近 31 天']
 		].map(function(w) {
 			var o = E('option', { value: w[0] }, w[1]);
-			if (w[0] === self.overviewWindow) o.selected = true;
+			if (w[0] === period) o.selected = true;
 			return o;
 		}));
+		if (perTerm) {
+			winSel.disabled = true;
+			winSel.title = '单终端仅提供近 24 小时统计';
+		}
 
 		var termSel = E('select', {
 			class: 'cbi-input-select',
@@ -719,6 +781,11 @@ return view.extend({
 			})
 		));
 
+		if (perTerm && !chosenT) {
+			var missing = E('option', { value: self.overviewTerm }, self.overviewTerm + '（暂无数据）');
+			termSel.appendChild(missing);
+			missing.selected = true;
+		}
 		var filterToolbar = E('div', {
 			class: 'fw-toolbar'
 		}, [
@@ -729,28 +796,25 @@ return view.extend({
 			])
 		]);
 
-		// 第三块：按识别分层统计流量占比（与 KPI 识别率同一窗口）
-		var _layerShort = {
-			payload_ac: 'AC 字节特征', tls_ja3: 'TLS JA4 / 证书指纹', http_ua: 'HTTP/UA',
-			l7_proto: '七层协议', flow_profile: '流量形态', peer_p2p: '对端关联',
-			ip_cidr: '专属 IP', port: '服务端口', domain_opt: '域名辅助', unknown: '未识别'
+		// 环图与下方分层排行使用完全相同的类别和字节数。
+		var _rl = (data.recognition_windows || {})[period] || {};
+		var layerAliases = {
+			tls_ja4: 'tls_ja3', tls_cert: 'tls_ja3', tls_alpn: 'tls_ja3', sni: 'domain_opt',
+			flow_characteristic: 'flow_profile', peer_rtc: 'peer_p2p', peer_cdn_cluster: 'peer_p2p',
+			behavior_p2p: 'peer_p2p', behavior_dht: 'peer_p2p'
 		};
-		var _rl = ((data.recognition_windows || {})[self.overviewWindow || '24h'] || {});
-		var _ll = _rl.layers || {};
-		var _merged = {
-			payload_ac: _ll.payload_ac || 0,
-			tls_ja3: (_ll.tls_ja3 || 0) + (_ll.tls_ja4 || 0) + (_ll.tls_alpn || 0),
-			http_ua: _ll.http_ua || 0,
-			l7_proto: _ll.l7_proto || 0,
-			flow_profile: (_ll.flow_profile || 0) + (_ll.flow_characteristic || 0),
-			peer_p2p: (_ll.peer_p2p || 0) + (_ll.peer_rtc || 0) + (_ll.peer_cdn_cluster || 0) + (_ll.behavior_p2p || 0) + (_ll.behavior_dht || 0),
-			ip_cidr: _ll.ip_cidr || 0,
-			port: _ll.port || 0,
-			domain_opt: _ll.domain_opt || 0,
-			unknown: _ll.unknown || 0
-		};
-		var _layerRows = Object.keys(_layerShort).map(function(k) {
-			return { name: _layerShort[k], val: Number(_merged[k] || 0) };
+		var layerTotals = Object.create(null);
+		Object.keys(_rl.layers || {}).forEach(function(k) {
+			var key = layerAliases[k] || k;
+			layerTotals[key] = (layerTotals[key] || 0) + Number(_rl.layers[k] || 0);
+		});
+		var layerMeta = LAYER_META.slice();
+		Object.keys(layerTotals).forEach(function(k) {
+			if (!layerMeta.some(function(m) { return m[0] === k; }))
+				layerMeta.push([k, '其他识别 · ' + k, '#64748b']);
+		});
+		var _layerRows = layerMeta.map(function(m) {
+			return { name: m[1], val: layerTotals[m[0]] || 0, color: m[2] };
 		}).filter(function(r) { return r.val > 0; });
 
 		// 三个独立环形图一排展示：
@@ -771,46 +835,71 @@ return view.extend({
 			}, t[1]);
 		}));
 
-		var recogPctVal = Number(_rl.total_pct != null ? _rl.total_pct : (rec.total_pct || 0)).toFixed(1) + '%';
+		var wan = perTerm ? null : _rl.wan;
+		var sampled = winApps.reduce(function(n, row) { return n + Number(row.total || 0); }, 0);
+		var trafficApps = perTerm ? winApps : withWanGap(winApps, _rl);
+		var appRows = appDistribution(trafficApps, 'total', chosenT);
+		var appRecognized = wan && _rl.wan_mismatch ? '—' : recognizedPercent(appRows);
+		var layerRecognized = _rl.wan_mismatch ? '—' : recognizedPercent(_layerRows);
+		var wanSummary = '';
+		if (wan) {
+			var missing = Number(_rl.unsampled_bytes || 0);
+			var since = new Date(wan.since * 1000);
+			var pad = function(n) { return ('0' + n).slice(-2); };
+			var span = wan.complete ? period : '自 ' + (since.getMonth()+1) + '/' + since.getDate() + ' ' +
+				pad(since.getHours()) + ':' + pad(since.getMinutes()) + ' 起';
+			wanSummary = E('div', {
+				style: 'display:flex;align-items:center;flex-wrap:wrap;gap:6px 20px;margin:12px 0 0;padding:10px 14px;border:1px solid var(--fw-border);border-radius:10px;font-size:13px;background:var(--fw-card);font-variant-numeric:tabular-nums;',
+				title: '未识别 = 已采集未识别 + WAN 未采集差额。未采集的部分不推断终端、域名或使用时长。'
+			}, [
+				E('strong', {}, 'WAN 总流量 ' + wanSize(wan.total)),
+				E('span', {}, wan.dev + ' · ' + span),
+				E('span', {}, '↓ ' + wanSize(wan.down) + '　↑ ' + wanSize(wan.up)),
+				E('span', {}, '应用采样 ' + fmtBytes(sampled)),
+				_rl.wan_mismatch ? E('span', {}, basis(_rl)) : E('strong', {}, '未识别 ' + fmtBytes(_rl.unknown_bytes)),
+				_rl.wan_mismatch ? '' : E('span', {}, '已采集未识别 ' + fmtBytes(_rl.sampled_unknown_bytes) + ' + 未采集 ' + fmtBytes(missing))
+			]);
+		}
 
 		var dualDonutCard = renderDualDonutCard({
 			blocks: [
 				pLeft === 'dur' ? {
 					label: '应用使用时长分布',
 					rightNode: leftTabs,
-					rows: winApps.map(function(a) { return { name: a.app, val: Number(a.dur_sec || 0) }; }),
+					rows: appDistribution(durationApps, 'dur_sec', chosenT),
 					fmtVal: fmtDur,
 					emptyText: '正在采集应用活跃时长…'
 				} : {
-					label: '应用流量消耗分布',
+					label: perTerm ? '终端应用流量' : (wan && !_rl.wan_mismatch ? '应用流量 · WAN 占比' : '应用流量 · 采样占比'),
+					centerLabel: wan && !_rl.wan_mismatch ? 'WAN 总流量' : (perTerm ? '终端采样' : '应用采样'),
+					centerValue: wan && !_rl.wan_mismatch ? wanSize(wan.total) : fmtBytes(perTerm && chosenT ? chosenT.total : sampled),
 					rightNode: leftTabs,
-					rows: winApps.map(function(a) { return { name: a.app, val: Number(a.total || 0) }; }),
+					rows: appRows,
 					fmtVal: fmtBytes,
 					emptyText: '正在采集应用流量消耗…'
 				},
 				{
-					label: '全量应用识别 · ' + winApps.length + ' 项',
-					rows: winApps.map(function(a) { return { name: a.app, val: Number(a.total || 0) }; }),
+					label: perTerm ? '终端应用分布 · 近 24 小时' : '全量应用识别 · ' + appRows.length + ' 项',
+					rows: appRows,
 					fmtVal: fmtBytes,
 					maxSlices: 0,
 					hideVal: true,
-					centerLabel: '流量识别率',
-					centerValue: recogPctVal,
+					centerLabel: wan ? 'WAN 识别率' : '采样识别率',
+					centerValue: appRecognized,
 					emptyText: '正在采集全量应用识别数据…'
 				},
 				{
-					label: '识别分层流量占比',
+					label: '全网识别分层流量占比 · ' + period,
 					rows: _layerRows,
 					fmtVal: fmtBytes,
-					centerLabel: '流量识别率',
-					centerValue: recogPctVal,
+					centerLabel: '采样识别率',
+					centerValue: layerRecognized,
 					emptyText: '正在采集识别分层数据…'
 				}
 			]
 		});
 
 		// 活跃应用（图标在上、名称在下，横向一行，1 秒级刷新）
-		function totalOf(a) { return Number(a.total || ((a.up || 0) + (a.down || 0)) || 0); }
 		function devLabel(a, maxN) {
 			var ds = (a && a.devices) || [];
 			if (!ds.length) return '';
@@ -818,19 +907,17 @@ return view.extend({
 			return shown.join(' · ') + (ds.length > shown.length ? ' +' + (ds.length - shown.length) : '');
 		}
 		function pickActive(list) {
-			var act = (list || []).filter(function(a) { return a.active_now; });
-			if (!act.length) act = (list || []).slice().sort(function(a, b) { return totalOf(b) - totalOf(a); }).slice(0, 10);
+			var act = (list || []).filter(function(a) { return a.active_now && a.app && a.app !== '未识别'; });
 			return act.slice(0, 16);
 		}
-		function buildActiveNodes(list) {
-			var apps = pickActive(list);
+		function buildActiveNodes(apps) {
 			var nodes = apps.map(function(a) {
 				var dl = devLabel(a, 2);
 				return E('div', {
 					style: 'display:flex;flex-direction:column;align-items:center;gap:4px;flex:1 1 0;min-width:0;cursor:default;',
-					mouseenter: function(ev) { if (renderFlowTip(a)) siteHoverApp = a.app; placeFlowTip(ev); },
+					mouseenter: function(ev) { if (renderFlowTip(a)) placeFlowTip(ev); },
 					mousemove: function(ev) { placeFlowTip(ev); },
-					mouseleave: function() { siteHoverApp = ''; hideFlowTip(); }
+					mouseleave: hideFlowTip
 				}, [
 					appIcon(a.app, 34),
 					E('span', {
@@ -850,34 +937,41 @@ return view.extend({
 		var activeStrip = E('div', {
 			style: 'background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:12px 14px 14px;margin-top:14px;',
 			mouseenter: function() { self._activeHover = true; },
-			mouseleave: function() { self._activeHover = false; }
+			mouseleave: function() {
+				if (self._paintActive !== paintActive) return;
+				self._activeHover = false;
+				hideFlowTip();
+				if (self._statusPending && !editingField()) self.rerenderTabs();
+				else paintActive(liveApps(self) || fallbackActive);
+			}
 		}, [activeTitle, activeBody]);
 
+		var fallbackActive = chosenT ? terminalApps(chosenT, chosenT.apps) : winApps;
+		var activeKey;
 		function paintActive(list) {
-			var built = buildActiveNodes(list);
+			if (self._activeHover) return;
+			var apps = pickActive(list);
+			var key = JSON.stringify(apps.map(function(a) { return [a.app, a.devices, a.last_flow]; }));
+			if (activeKey === key) return;
+			activeKey = key;
+			var built = buildActiveNodes(apps);
 			activeTitle.textContent = '活跃应用 (' + built.count + ')';
 			activeBody.innerHTML = '';
 			built.nodes.forEach(function(n) { activeBody.appendChild(n); });
-			// 悬停中重建后刷新弹窗内容（时间/五元组可能已变）
-			if (siteHoverApp && _flowTipEl && _flowTipEl.style.display !== 'none') {
-				var cur = (list || []).filter(function(x) { return x.app === siteHoverApp; })[0];
-				if (cur) renderFlowTip(cur); else { siteHoverApp = ''; hideFlowTip(); }
-			}
 		}
-		paintActive(winApps);
 		self._paintActive = paintActive;
-		self._activeAppsSource = winApps;
+		paintActive(liveApps(self) || fallbackActive);
 
 		// 排行：单卡，右上角「时长 / 流量」切换
-		var maxAppBytes = Math.max.apply(null, [1].concat(winApps.map(function(a) { return a.total || 0; })));
-		var maxAppDur = Math.max.apply(null, [1].concat(winApps.map(function(a) { return a.dur_sec || 0; })));
+		var maxAppBytes = Math.max.apply(null, [1].concat(trafficApps.map(function(a) { return a.total || 0; })));
+		var maxAppDur = Math.max.apply(null, [1].concat(durationApps.map(function(a) { return a.dur_sec || 0; })));
 
 		function rankLabel(a, i) {
 			return E('span', {
 				style: 'display:inline-flex;align-items:center;gap:6px;font-weight:600;color:#0f172a;cursor:default;min-width:0;flex:1;overflow:hidden;',
-				mouseenter: function(ev) { if (renderFlowTip(a)) siteHoverApp = a.app; placeFlowTip(ev); },
+				mouseenter: function(ev) { if (renderFlowTip(a)) placeFlowTip(ev); },
 				mousemove: function(ev) { placeFlowTip(ev); },
-				mouseleave: function() { siteHoverApp = ''; hideFlowTip(); }
+				mouseleave: hideFlowTip
 			}, [
 				E('span', { style: 'font-size:11px;color:#94a3b8;width:16px;flex:none;' }, (i < 9 ? '0' : '') + (i + 1)),
 				appIcon(a.app, 20),
@@ -887,7 +981,7 @@ return view.extend({
 		}
 
 		var rankBy = self.rankBy || 'dur';
-		var rankRows = winApps.slice().sort(function(a, b) {
+		var rankRows = (rankBy === 'dur' ? durationApps : trafficApps).slice().sort(function(a, b) {
 			return rankBy === 'dur' ? ((b.dur_sec || 0) - (a.dur_sec || 0)) : ((b.total || 0) - (a.total || 0));
 		}).slice(0, 10);
 
@@ -916,38 +1010,48 @@ return view.extend({
 					? ('↓' + fmtBytes(a.down) + ' ↑' + fmtBytes(a.up))
 					: ('↓' + fmtBytes(a.down) + ' ↑' + fmtBytes(a.up) + ' · ' + fmtDur(a.dur_sec));
 				var pctVal = rankBy === 'dur' ? ((a.dur_sec || 0) * 100) / maxAppDur : ((a.total || 0) * 100) / maxAppBytes;
+				if (a.gap) {
+					subLeft = '未采集 ' + fmtBytes(a.gap);
+					subRight = '已采集未识别 ' + fmtBytes(a.total - a.gap);
+				}
 				return makeBar(rankLabel(a, i), pctVal, primaryTxt, rankBy === 'dur' ? '#8b5cf6' : '#3b82f6', subLeft, subRight);
 			})) : E('div', { style: 'color:#94a3b8;font-size:13px;' }, '等待首个周期统计数据…')
 		]);
 
-		// Engine Layer & Action Distribution: 独立两卡，与左侧 Top 10 排行一分为三并排显示
-		var layers = rec.layers || {};
-		var mergedLayers = Object.assign({}, layers);
-		mergedLayers.tls_ja3 = (layers.tls_ja3 || 0) + (layers.tls_ja4 || 0) + (layers.tls_alpn || 0);
-		mergedLayers.flow_profile = (layers.flow_profile || 0) + (layers.flow_characteristic || 0);
-		mergedLayers.peer_p2p = (layers.peer_p2p || 0) + (layers.peer_rtc || 0) + (layers.peer_cdn_cluster || 0) + (layers.behavior_p2p || 0) + (layers.behavior_dht || 0);
-		var tot = Number(rec.total_bytes || 0);
-
-		var layerRows = LAYER_META.filter(function(m) { return m[0] !== 'unknown'; }).map(function(m) {
-			var b = Number(mergedLayers[m[0]] || 0);
-			var p = tot > 0 ? (b * 100 / tot) : 0;
-			return { label: m[1], color: m[2], bytes: b, pct: p };
-		}).sort(function(a, b) { return b.bytes - a.bytes; });
-		var unknownRow = LAYER_META.filter(function(m) { return m[0] === 'unknown'; }).map(function(m) {
-			var b = Number(mergedLayers.unknown || 0);
-			return { label: m[1], color: m[2], bytes: b, pct: tot > 0 ? (b * 100 / tot) : 0 };
+		var tot = Number(_rl.total_bytes || 0);
+		var layerRows = _layerRows.slice().sort(function(a, b) {
+			if (a.name === '未识别') return 1;
+			if (b.name === '未识别') return -1;
+			return b.val - a.val;
 		});
-
 		var layerCard = E('div', { style: 'min-width:0;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px 18px;' }, [
-			E('h4', { style: 'margin:0 0 12px 0;font-size:15px;font-weight:700;' }, '识别引擎命中分层'),
-			E('div', {}, layerRows.concat(unknownRow).map(function(r) {
-				return makeBar(r.label, r.pct, fmtBytes(r.bytes) + ' (' + r.pct.toFixed(2) + '%)', r.color);
-			}))
+			E('h4', { style: 'margin:0 0 12px 0;font-size:15px;font-weight:700;' }, '识别引擎命中分层 · 全网 ' + period),
+			E('div', {}, layerRows.length ? layerRows.map(function(r) {
+				var pct = tot > 0 ? r.val * 100 / tot : 0;
+				return makeBar(r.name, pct, fmtBytes(r.val) + ' (' + pct.toFixed(2) + '%)', r.color);
+			}) : ['暂无分层数据'])
 		]);
+        var unknownItems = ((data.unknown_windows && data.unknown_windows[period]) || data.unknown_top || []).slice();
+        var unknownListed = unknownItems.reduce(function(n, u) { return n + Number(u.bytes || 0); }, 0);
+        var windowTotal = Number(_rl.total_bytes || 0), windowUnknown = Number(_rl.unknown_bytes || 0);
+        var unknownDenom = Math.max(windowUnknown, unknownListed);
+        var unknownShare = windowTotal > 0 ? (100 * windowUnknown / windowTotal).toFixed(2) + '%' : '—';
+        var unknownRows = unknownItems.map(function(u) {
+            var addr = String(u.dst || '');
+            var target = (u.host ? u.host + ' · ' : '') + (addr.indexOf(':') >= 0 ? '[' + addr + ']' : addr) + ':' + u.dport + ' ' + (u.proto || '');
+            var b = Number(u.bytes || 0);
+            var share = unknownDenom > 0 ? 100 * b / unknownDenom : 0;
+            return makeBar(target, share, fmtBytes(b) + ' · ' + share.toFixed(1) + '%', '#ef4444');
+        });
+        var unknownCard = E('div', { style: 'min-width:0;display:flex;flex-direction:column;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px 18px;' }, [
+            E('h4', { style: 'margin:0 0 12px 0;font-size:15px;font-weight:700;flex:none;' }, '全部未识别流量明细（' + unknownItems.length + ' 项）'),
+            E('div', { style: 'font-size:12px;color:#64748b;margin-bottom:8px;flex:none;' }, '全网 ' + period + ' 未识别总计 ' + fmtBytes(windowUnknown) + ' · 占采样 ' + unknownShare),
+            unknownRows.length ? E('div', { style: 'flex:1 1 0;min-height:260px;max-height:640px;overflow-y:auto;padding-right:4px;' }, unknownRows) : E('div', { style: 'font-size:13px;color:#94a3b8;' }, '当前无未识别流量')
+        ]);
 
 		var dist = act.distribution || [];
 		var actCard = E('div', { style: 'min-width:0;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px 18px;' }, [
-			E('h4', { style: 'margin:0 0 12px 0;font-size:15px;font-weight:700;' }, '全网动作级流量分布'),
+			E('h4', { style: 'margin:0 0 12px 0;font-size:15px;font-weight:700;' }, '全网动作分布 · 启动后采样'),
 			E('div', {}, dist.length ? dist.map(function(it) {
 				return makeBar(it[0], it[3], '↑' + fmtBytes(it[1]) + ' ↓' + fmtBytes(it[2]) + ' (' + it[3] + '%)', ACT_COLORS[it[0]] || '#64748b');
 			}) : [E('div', { style: 'color:#94a3b8;font-size:13px;' }, '等待活跃流动作采样…')])
@@ -957,9 +1061,11 @@ return view.extend({
 			kpis,
 			filterToolbar,
 			activeStrip,
+			wanSummary,
 			dualDonutCard,
-			E('div', { class: 'fw-three-col' }, [
+			E('div', { class: 'fw-flow-four' }, [
 				E('div', { style: 'min-width:0;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px 18px;' }, [rankCard]),
+				unknownCard,
 				layerCard,
 				actCard
 			])
@@ -991,10 +1097,10 @@ return view.extend({
 			(function() {
 				var rw = (data.recognition_windows || {})['24h'] || {};
 				var src = rw.total_bytes !== undefined ? rw : rec;
-				return makeKpi('综合流量识别率（24小时滚动）', Number(src.total_pct || 0).toFixed(2) + '%',
-					'24h 采样 ' + fmtBytes(src.total_bytes || 0) + ' · 未识别 ' + fmtBytes(src.unknown_bytes || 0), '#16a34a');
+				return makeKpi('综合流量识别率（24小时滚动）', samplePercent(src, 'total_pct'),
+					'24h ' + basis(src) + ' ' + fmtBytes(src.total_bytes || 0) + ' · 未识别 ' + fmtBytes(src.unknown_bytes || 0), '#16a34a');
 			})(),
-			makeKpi('纯特征 / 非域名识别率', Number(rec.non_domain_pct || 0).toFixed(2) + '%',
+			makeKpi('纯特征 / 非域名识别率', samplePercent((data.recognition_windows || {})['24h'] || rec, 'non_domain_pct'),
 				'AC 字节特征 + nDPI 七层 + 专属服务端 IP', '#2563eb'),
 			makeKpi('本地持续自学习增长', '+' + String(al.total_learned_sigs || 0) + ' 条',
 				'非域名 IP/L7 特征 ' + (al.learned_non_domain || 0) + ' 条 · CNAME 溯源 ' + (al.learned_cname_domains || 0) + ' 条', '#8b5cf6'),
@@ -1310,14 +1416,69 @@ return view.extend({
 		var inDomApp = E('input', { class: 'cbi-input-text', placeholder: '归属应用名', style: 'width:150px;' });
 		var selCatD = makeCatSel('系统与网络');
 
-		var inId = E('input', { class: 'cbi-input-text', placeholder: '应用 ID 如 my_game' });
-		var inName = E('input', { class: 'cbi-input-text', placeholder: '应用显示名 如 无畏契约' });
-		var inCatId = E('input', { class: 'cbi-input-text', placeholder: '分类 ID（无上限新建）', value: 'game' });
-		var inCatName = E('input', { class: 'cbi-input-text', placeholder: '分类显示名', value: '游戏与平台' });
+		var inId = E('input', { class: 'cbi-input-text', placeholder: '应用 ID（留空自动生成）' });
+		var inName = E('input', { class: 'cbi-input-text', placeholder: '输入应用名称 如 小红书 / Steam / 剪映' });
+		var inCatId = E('input', { class: 'cbi-input-text', placeholder: '分类 ID（如 custom）', value: 'custom' });
+		var inCatName = E('input', { class: 'cbi-input-text', placeholder: '分类显示名（如 社交与资讯）', value: '自定义应用' });
+		var lookupBox = E('div', { style: 'margin:8px 0 10px;' });
+		var btnLookup = E('button', {
+			type: 'button',
+			class: 'btn cbi-button cbi-button-action',
+			click: function() {
+				var q = (inName.value || inId.value || '').trim();
+				if (!q) {
+					ui.addNotification(null, E('p', '请先在「应用名称」输入要查询的应用名或域名（如 小红书、Steam、bilibili）'), 'warning');
+					return;
+				}
+				btnLookup.disabled = true;
+				btnLookup.textContent = '正在联网检索特征…';
+				lookupBox.innerHTML = '';
+				lookupBox.appendChild(E('div', { style: 'font-size:12.5px;color:#64748b;padding:8px 12px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;' },
+					'正在从开源规则库（v2fly/domain-list-community · blackmatrix7）与本机库检索「' + q + '」的特征，请稍候…'));
+				callLookupAppSigs(q).then(function(res) {
+					btnLookup.disabled = false;
+					btnLookup.textContent = '🔍 自动联网获取特征';
+					lookupBox.innerHTML = '';
+					if (res.suggested_app_id && !inId.value.trim()) inId.value = res.suggested_app_id;
+					if (res.suggested_category) inCatName.value = res.suggested_category;
+					if (res.signatures_text) {
+						inSigs.value = res.signatures_text;
+					}
+					var previewTags = [].concat(
+						(res.exact_domains || []).slice(0, 6).map(function(d) { return ['精确域名', d, '#7c3aed']; }),
+						(res.domains || []).slice(0, 12).map(function(d) { return ['后缀域名', d, '#2563eb']; }),
+						(res.cidrs || []).slice(0, 6).map(function(c) { return ['IP网段', c, '#059669']; })
+					);
+					lookupBox.appendChild(E('div', {
+						style: 'padding:10px 12px;border-radius:8px;font-size:12.5px;border:1px solid ' + (res.ok ? '#bbf7d0;background:#f0fdf4;' : '#fde68a;background:#fffbeb;')
+					}, [
+						E('div', { style: 'font-weight:600;margin-bottom:6px;' }, res.message || ''),
+						(res.sources && res.sources.length) ? E('div', { style: 'font-size:11.5px;color:#64748b;margin-bottom:6px;' },
+							'命中来源：' + res.sources.join('  ·  ') + (res.existing_count ? ('（本机特征库已有 ' + res.existing_count + ' 条）') : '')) : '',
+						previewTags.length ? E('div', { style: 'display:flex;flex-wrap:wrap;gap:5px;' }, previewTags.map(function(t) {
+							return E('span', {
+								style: 'display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:6px;font-size:11px;font-family:monospace;border:1px solid #cbd5e1;background:#fff;'
+							}, [
+								E('span', { style: 'color:' + t[2] + ';font-weight:700;' }, t[0]),
+								E('span', {}, t[1])
+							]);
+						}).concat((res.fetched_count || 0) > previewTags.length ? [
+							E('span', { style: 'font-size:11px;color:#64748b;padding:2px 4px;' }, '…等共 ' + res.fetched_count + ' 条（已完整回显到下方编辑框，可自由增删）')
+						] : [])) : ''
+					]));
+					ui.addNotification(null, E('p', res.message || ''), res.ok ? 'info' : 'warning');
+				}).catch(function(err) {
+					btnLookup.disabled = false;
+					btnLookup.textContent = '🔍 自动联网获取特征';
+					lookupBox.innerHTML = '';
+					ui.addNotification(null, E('p', '联网获取特征失败: ' + (err && err.message || err)), 'error');
+				});
+			}
+		}, '🔍 自动联网获取特征');
 		var inSigs = E('textarea', {
 			class: 'cbi-input-textarea',
-			style: 'width:100%;height:110px;font-family:monospace;font-size:12px;',
-			placeholder: '支持任意长度与单应用 10,000+ 条特征（每行 type:value）：\npayload_mixed:|13|BitTorrent protocol\npayload_ascii:CustomLongHeaderWithout31ByteLimit...\nja3:e7d705a3286e19ea42f587b344ee6865\nuser_agent:MyClient/\ncidr:1.2.3.4/32'
+			style: 'width:100%;height:130px;font-family:monospace;font-size:12px;',
+			placeholder: '支持手动输入或点上方「自动联网获取特征」自动回显（每行一条 type:value）：\ndomain_exact:api.example.com（全匹配最优先）\ndomain:example.com（最长后缀匹配）\ncidr:1.2.3.4/32\nport:tcp/7844\npayload_mixed:|13|BitTorrent protocol\nja3:e7d705a3286e19ea42f587b344ee6865\nuser_agent:MyClient/'
 		});
 		var chkReplace = E('input', { type: 'checkbox' });
 
@@ -1387,22 +1548,29 @@ return view.extend({
 				]);
 			})) : E('div', { style: 'font-size:12.5px;color:#94a3b8;margin-bottom:16px;' }, '暂无自定义域名规则'),
 
-			E('h4', { style: 'margin:10px 0 10px 0;font-size:15px;' }, '3. 无上限报文字节 / JA4 / 证书 / 网段特征批量编译（AC 自动机，无长度与数量限制）'),
-			E('div', { style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:10px;' }, [
-				inId, inName, inCatId, inCatName
+			E('h4', { style: 'margin:10px 0 10px 0;font-size:15px;' }, '3. 添加应用（手动添加 / 自动联网获取特征并回显，秒级热生效）'),
+			E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px;' }, [
+				inName, btnLookup
 			]),
+			E('div', { style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:8px;' }, [
+				inId, inCatId, inCatName
+			]),
+			lookupBox,
 			inSigs,
 			E('div', { style: 'display:flex;gap:12px;align-items:center;margin-top:10px;flex-wrap:wrap;' }, [
 				E('label', { style: 'display:flex;align-items:center;gap:6px;font-size:13px;' }, [chkReplace, '覆盖该应用原有特征']),
 				E('button', {
 					class: 'btn cbi-button cbi-button-apply',
 					click: function() {
-						callUpsertApp(inId.value, inName.value, inCatId.value, inCatName.value, inSigs.value, chkReplace.checked).then(function(res) {
+						var nm = inName.value.trim();
+						var aid = inId.value.trim();
+						if (!nm && !aid) { ui.addNotification(null, E('p', '请先填写应用名称'), 'warning'); return; }
+						callUpsertApp(aid, nm || aid, inCatId.value.trim() || 'custom', inCatName.value.trim() || '自定义应用', inSigs.value, chkReplace.checked).then(function(res) {
 							ui.addNotification(null, E('p', res.message || ''), res.ok ? 'info' : 'error');
-							self.reloadAll();
+							if (res.ok) self.reloadAll();
 						});
 					}
-				}, '编译并热加载特征')
+				}, '保存应用并热生效')
 			]),
 			customApps.length ? E('table', { class: 'table', style: 'margin-top:12px;' }, customApps.map(function(a) {
 				return E('tr', { class: 'tr' }, [
@@ -1484,7 +1652,11 @@ return view.extend({
 		// 1. Single-Card Terminal Switcher + Neat Responsive App Grid (replaces multi-card wall)
 		var curTerm = null;
 		if (self.policyTerm && self.policyTerm !== '*') {
-			curTerm = terminals.filter(function(t) { return t.ip === self.policyTerm; })[0] || null;
+			curTerm = terminals.filter(function(t) { return t.ip === self.policyTerm; })[0];
+			if (!curTerm) {
+				curTerm = { ip: self.policyTerm, name: '暂无数据', apps: [] };
+				terminals = terminals.concat(curTerm);
+			}
 		}
 
 		var termSel = E('select', {
@@ -1546,7 +1718,22 @@ return view.extend({
 		}
 
 		// Build uniform grid items for either the selected terminal or all terminals aggregated
-		var gridApps = curTerm ? (curTerm.apps || []).slice(0, 24).map(function(a) {
+		var scopedApps = curTerm ? terminalApps(curTerm, curTerm.apps) : apps24;
+		if (curTerm) {
+			var seenScoped = new Set(scopedApps.map(function(a) { return a.app; }));
+			blockedList.forEach(function(entry) {
+				var pos = entry.indexOf('|');
+				if (pos >= 0 && entry.slice(0, pos) !== curTerm.ip) return;
+				var name = entry.slice(pos + 1);
+				if (!name || seenScoped.has(name)) return;
+				seenScoped.add(name);
+				scopedApps.push({ app: name, category: '已拉黑应用', blocked: true, active_now: false,
+					total: 0, up: 0, down: 0, dur_sec: 0, devices: [curTerm.name || curTerm.ip] });
+			});
+		}
+		var gridApps = curTerm ? scopedApps.slice().sort(function(a, b) {
+			return Number(!!b.active_now) - Number(!!a.active_now);
+		}).slice(0, 24).map(function(a) {
 			return {
 				app: a.app,
 				action: a.action || '网页/API',
@@ -1674,6 +1861,7 @@ return view.extend({
 			})));
 		};
 
+		self._catalogMatches = renderCatalogMatches;
 		var catSearchIn = E('input', {
 			class: 'cbi-input-text',
 			placeholder: '搜索全库应用一键管控（如 抖音 / 王者 / WorkBuddy）…',
@@ -1701,37 +1889,36 @@ return view.extend({
 		]);
 
 		// 2. All APPs Action / Duration / Traffic / 1-Click Internet Block Table
-		var filteredApps = apps24;
-		if (self.policyTerm !== '*') {
-			var tObj = terminals.filter(function(t) { return t.ip === self.policyTerm; })[0];
-			var allowSet = {};
-			if (tObj) (tObj.apps || []).forEach(function(a) { allowSet[a.app] = a; });
-			filteredApps = apps24.filter(function(a) { return !!allowSet[a.app]; }).map(function(a) {
-				var ta = allowSet[a.app];
-				return Object.assign({}, a, {
-					up: ta.up, down: ta.down, total: (ta.up || 0) + (ta.down || 0),
-					dur_sec: ta.dur_sec, blocked: ta.blocked
-				});
-			});
-		}
+		// 单终端筛选仅使用本机记录，避免同名应用继承其他设备的活动或动作。
+		var filteredApps = scopedApps;
 		if (self.policyFilter === 'active') {
 			filteredApps = filteredApps.filter(function(a) { return a.active_now; });
 		} else if (self.policyFilter === 'blocked') {
 			filteredApps = filteredApps.filter(function(a) { return a.blocked; });
 		}
-		if (self.policySearch) {
-			var kw = self.policySearch.toLowerCase();
-			filteredApps = filteredApps.filter(function(a) {
-				return a.app.toLowerCase().indexOf(kw) !== -1 || String(a.category || '').toLowerCase().indexOf(kw) !== -1;
+		var composing = false;
+		var secAppsTable;
+		function applyPolicySearch() {
+			if (!secAppsTable) return;
+			var kw = searchIn.value.trim().toLowerCase();
+			var count = 0;
+			secAppsTable.querySelectorAll('tr[data-fw-app-search]').forEach(function(row) {
+				var match = !kw || row.getAttribute('data-fw-app-search').indexOf(kw) !== -1;
+				row.style.display = match ? '' : 'none';
+				if (match) count++;
 			});
+			var empty = secAppsTable.querySelector('[data-fw-search-empty]');
+			if (empty) empty.style.display = count ? 'none' : '';
 		}
-
 		var searchIn = E('input', {
-			class: 'cbi-input-text',
-			placeholder: '搜索应用名或分类…',
-			value: self.policySearch,
-			style: 'width:200px;',
-			input: function() { self.policySearch = searchIn.value.trim(); self.rerenderTabs(); }
+			class: 'cbi-input-text', placeholder: '搜索应用名或分类…',
+			value: self.policySearch, style: 'width:200px;',
+			compositionstart: function() { composing = true; },
+			compositionend: function() { composing = false; self.policySearch = searchIn.value; applyPolicySearch(); },
+			input: function(ev) {
+				self.policySearch = searchIn.value;
+				if (!composing && !ev.isComposing) applyPolicySearch();
+			}
 		});
 
 		var filterBtns = [['all', '全部应用'], ['active', '正在活跃'], ['blocked', '已拉黑禁网']].map(function(f) {
@@ -1742,7 +1929,7 @@ return view.extend({
 			}, f[1]);
 		});
 
-		var secAppsTable = E('div', { class: 'fw-table-wrap', style: 'background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px 18px;margin-bottom:14px;' }, [
+		secAppsTable = E('div', { class: 'fw-table-wrap', style: 'background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px 18px;margin-bottom:14px;' }, [
 			E('div', { style: 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;' }, [
 				E('h4', { style: 'margin:0;font-size:15px;' },
 					'应用行为、时长、流量与一键拉黑管控' + (self.policyTerm !== '*' ? '（终端 ' + self.policyTerm + '）' : '（全网 24 小时）')),
@@ -1764,9 +1951,10 @@ return view.extend({
 						style: 'display:inline-block;margin:2px 5px 2px 0;padding:2px 8px;border-radius:999px;font-size:11.5px;color:#fff;background:' + col + ';'
 					}, it[0] + ' ' + it[1] + '%');
 				});
+				if (!actPills.length && a.action) actPills.push(E('span', {}, a.action));
 				var targetScope = self.policyTerm !== '*' ? self.policyTerm : '*';
 
-				return E('tr', { class: 'tr' }, [
+				return E('tr', { class: 'tr', 'data-fw-app-search': (String(a.app || '') + ' ' + String(a.category || '')).toLowerCase() }, [
 					E('td', { class: 'td' }, E('div', { style: 'display:flex;align-items:center;gap:9px;' }, [
 						appIcon(a.app, 26),
 						E('div', {}, [
@@ -1803,8 +1991,10 @@ return view.extend({
 						}
 					}, '拉黑阻止联网'))
 				]);
-			}))) : E('div', { style: 'color:#94a3b8;font-size:13px;padding:12px 0;' }, '没有匹配的应用记录')
+			}))) : '',
+			E('div', { 'data-fw-search-empty': '1', style: 'display:none;color:#94a3b8;font-size:13px;padding:12px 0;' }, '没有匹配的应用记录')
 		]);
+		applyPolicySearch();
 
 		// 3. Advanced Time / Action Rule Builder + Live 5-Tuple Profiles & Hit Audit
 		var pName = E('input', { class: 'cbi-input-text', placeholder: '策略名 如 夜间禁P2P上传' });
@@ -2349,6 +2539,12 @@ return view.extend({
 
 	rerenderTabs: function() {
 		if (!this.tabBody || !this.tabBar) return;
+		this._viewEpoch = (this._viewEpoch || 0) + 1;
+		this._statusPending = false;
+		this._activeHover = false;
+		this._paintActive = null;
+		this._catalogMatches = null;
+		hideFlowTip();
 		var self = this;
 		var tabs = [
 			['overview', '首页概览'],
@@ -2397,23 +2593,19 @@ return view.extend({
 		}, 350);
 
 		poll.add(function() {
-			// Skip background DOM replace if user is typing or hovering over active-apps strip
-			var ae = document.activeElement;
-			if (self._activeHover || (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT')))
-				return Promise.resolve();
-			if (self.activeTab === 'overview' || self.activeTab === 'policies') {
-				return callStatus().then(function(st) {
-					self.lastData = st || {};
-					self.rerenderTabs();
-				});
-			} else if (self.activeTab === 'firewall') {
-				return Promise.all([callStatus(), callSecurityLogs(self.secDays || 1)]).then(function(r) {
-					self.lastData = r[0] || {};
-					self.secData = r[1] || {};
-					self.rerenderTabs();
-				});
-			}
-			return Promise.resolve();
+			if (document.hidden || editingField() || self.activeTab === 'signatures') return Promise.resolve();
+			var epoch = self._viewEpoch;
+			var requests = [callStatus()];
+			if (self.activeTab === 'firewall') requests.push(callSecurityLogs(self.secDays || 1));
+			return Promise.all(requests).then(function(res) {
+				if (self._viewEpoch !== epoch || !res[0] || document.hidden) return;
+				self.lastData = res[0];
+				if (res[1]) self.secData = res[1];
+				if (editingField()) return;
+				// 悬停时保留原节点及五元组，离开后再一次性更新图表和排行。
+				if (self._activeHover) self._statusPending = true;
+				else self.rerenderTabs();
+			});
 		}, 8);
 
 		// 动态刷新间隔：高性能路由 350ms，低配节能档自动放宽至 3000ms
@@ -2422,20 +2614,18 @@ return view.extend({
 		var liveBusy = false;
 		self._msTimer = setInterval(function() {
 			if (document.hidden || liveBusy || self.activeTab !== 'overview') return;
+			var epoch = self._viewEpoch;
 			liveBusy = true;
 			callLive().then(function(lv) {
-				if (!self._activeHover) {
-					if (lv && lv.active_apps && lv.active_apps.length && (!self.overviewTerm || self.overviewTerm === '*')) {
-						if (typeof self._paintActive === 'function') self._paintActive(lv.active_apps);
-					} else if (lv && lv.app_windows && (!self.overviewTerm || self.overviewTerm === '*')) {
-						var wl = lv.app_windows[self.overviewWindow || '24h'] || [];
-						if (wl.length && typeof self._paintActive === 'function') self._paintActive(wl);
-					}
-				}
+				if (!lv || self._viewEpoch !== epoch || document.hidden || self.activeTab !== 'overview') return;
+				self._liveData = lv;
+				self._liveAt = Date.now();
+				var apps = liveApps(self);
+				if (apps && self._paintActive && !self._activeHover) self._paintActive(apps);
 				if (lv && lv.live_recog && (self.recogRange || 'live') === 'live') {
-					if (self._kpiNonDomVal) self._kpiNonDomVal.textContent = Number(lv.live_recog.non_domain_pct || 0).toFixed(2) + '%';
-					if (self._kpiTotVal) self._kpiTotVal.textContent = Number(lv.live_recog.total_pct || 0).toFixed(2) + '%';
-					if (self._kpiTotSub) self._kpiTotSub.textContent = '最近 15 秒实时采样 ' + fmtBytes(lv.live_recog.total_bytes || 0);
+					if (self._kpiNonDomVal) self._kpiNonDomVal.textContent = samplePercent(lv.live_recog, 'non_domain_pct');
+					if (self._kpiTotVal) self._kpiTotVal.textContent = samplePercent(lv.live_recog, 'total_pct');
+					if (self._kpiTotSub) self._kpiTotSub.textContent = '实时 · ' + basis(lv.live_recog);
 				}
 			}).catch(function() {}).then(function() { liveBusy = false; });
 		}, liveMs);
@@ -2493,3 +2683,4 @@ return view.extend({
 	handleSave: null,
 	handleReset: null
 });
+
