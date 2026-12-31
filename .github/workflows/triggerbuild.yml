@@ -162,6 +162,12 @@ jobs:
         git_sparse_clone master "https://github.com/immortalwrt/luci" modules/luci-mod-dashboard
         sed -i "/uci.get('system', '@system\[0\]', 'links')/,/^\t\t}$/d" luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js
         sed -i "s/ + ' ' + cpubench\.cpubench//" luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js
+        # 上游 luci-base 不提供 getCPUBench/getCPUInfo/getCPUUsage，改由 luci-mod-status 自带的 ucode 脚本提供
+        sed -i "/var callCPUBench = rpc.declare({/,/});/s/object: 'luci'/object: 'luci-status'/" luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js
+        sed -i "/var callCPUInfo = rpc.declare({/,/});/s/object: 'luci'/object: 'luci-status'/" luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js
+        sed -i "/var callCPUUsage = rpc.declare({/,/});/s/object: 'luci'/object: 'luci-status'/" luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js
+        sed -i 's/"getBuiltinEthernetPorts", "getCPUBench", "getCPUInfo", "getCPUUsage" \],/"getBuiltinEthernetPorts" \],\n\t\t\t\t"luci-status": [ "getCPUBench", "getCPUInfo", "getCPUUsage" ],/' luci-mod-status/root/usr/share/rpcd/acl.d/luci-mod-status-index.json
+        sed -i 's/"getConntrackList", "getRealtimeStats", "getCPUBench", "getCPUUsage", "getOnlineUsers" \],/"getConntrackList", "getRealtimeStats", "getOnlineUsers" \],\n\t\t\t\t"luci-status": [ "getCPUBench", "getCPUInfo", "getCPUUsage" ],/' luci-mod-status/root/usr/share/rpcd/acl.d/luci-mod-status.json
         sed -i '/"admin\/system\/leds": {/,/^	},/d' luci-mod-system/root/usr/share/luci/menu.d/luci-mod-system.json
         sed -i '/"fs": { "\/sys\/class\/leds": "directory" }/,/^	},/d' luci-mod-system/root/usr/share/luci/menu.d/luci-mod-system.json
         sed -i '/"init": "led",/d' luci-mod-system/root/usr/share/ucitrack/luci-mod-system-system.json

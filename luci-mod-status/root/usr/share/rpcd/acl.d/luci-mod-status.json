@@ -6,7 +6,8 @@
 				"/etc/services": [ "read" ]
 			},
 			"ubus": {
-				"luci": [ "getConntrackList", "getRealtimeStats", "getCPUBench", "getCPUUsage", "getOnlineUsers" ],
+				"luci": [ "getConntrackList", "getRealtimeStats", "getOnlineUsers" ],
+				"luci-status": [ "getCPUBench", "getCPUInfo", "getCPUUsage" ],
 				"luci-rpc": [ "getHostHints", "getNetworkDevices", "getDHCPLeases" ],
 				"luci.client-rates": [ "get" ],
 				"luci.client-web": [ "get" ],

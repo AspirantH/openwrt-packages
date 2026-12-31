@@ -25,17 +25,17 @@ var callSystemInfo = rpc.declare({
 });
 
 var callCPUBench = rpc.declare({
-	object: 'luci',
+	object: 'luci-status',
 	method: 'getCPUBench'
 });
 
 var callCPUInfo = rpc.declare({
-	object: 'luci',
+	object: 'luci-status',
 	method: 'getCPUInfo'
 });
 
 var callCPUUsage = rpc.declare({
-	object: 'luci',
+	object: 'luci-status',
 	method: 'getCPUUsage'
 });
 
