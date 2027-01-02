@@ -18,7 +18,7 @@ local luci = luci or {}; luci.sys = luci.sys or require("luci.sys")
 local nixio = nixio or require("nixio")
 
 local _C = require "luci.kwall.ctrl_common"
-local http_write_json, http_write_json_ok, http_write_json_error, get_node_short_remark, read_tail_text, detect_runtime_fault, probe_sub_rule_lock, ensure_normal_dns_mode, persist_uci_without_procd_reload, trigger_background_service_reload, clash_api_request, build_node_remark_map, ipv4_to_u32, ipv4_in_cidr, is_ip_in_chnroute, BUILTIN_GEOSITE_HINTS, domain_matches_suffix, domain_in_list_file, match_custom_rule_lists, match_simple_rule_for_target = _C.http_write_json, _C.http_write_json_ok, _C.http_write_json_error, _C.get_node_short_remark, _C.read_tail_text, _C.detect_runtime_fault, _C.probe_sub_rule_lock, _C.ensure_normal_dns_mode, _C.persist_uci_without_procd_reload, _C.trigger_background_service_reload, _C.clash_api_request, _C.build_node_remark_map, _C.ipv4_to_u32, _C.ipv4_in_cidr, _C.is_ip_in_chnroute, _C.BUILTIN_GEOSITE_HINTS, _C.domain_matches_suffix, _C.domain_in_list_file, _C.match_custom_rule_lists, _C.match_simple_rule_for_target
+local http_write_json, http_write_json_error, get_node_short_remark, read_tail_text, detect_runtime_fault, ensure_normal_dns_mode, persist_uci_without_procd_reload, trigger_background_service_reload, clash_api_request, build_node_remark_map, clean_org_label, ipv4_to_u32, is_ip_in_chnroute, domain_in_list_file, match_custom_rule_lists, match_simple_rule_for_target = _C.http_write_json, _C.http_write_json_error, _C.get_node_short_remark, _C.read_tail_text, _C.detect_runtime_fault, _C.ensure_normal_dns_mode, _C.persist_uci_without_procd_reload, _C.trigger_background_service_reload, _C.clash_api_request, _C.build_node_remark_map, _C.clean_org_label, _C.ipv4_to_u32, _C.is_ip_in_chnroute, _C.domain_in_list_file, _C.match_custom_rule_lists, _C.match_simple_rule_for_target
 
 local M = {}
 local fast_poll_clash_connections
@@ -75,10 +75,7 @@ local function resolve_connection_step(c, chains, step_meta_map, rule_txt)
 end
 
 
--- [[ r53 Top 2: Zero-Subprocess (<0.5ms) In-Memory IPv4 Binary Search over chnroute + Rule-Payload Region Extractor ]]
-local _chnroute_ranges_cache = nil
-local _chnroute_mtime_cache = 0
-
+-- [[ r53 Top 2: Zero-Subprocess (<0.5ms) In-Memory IPv4/IPv6 Binary Search over chnroute + Rule-Payload Region Extractor ]]
 local function _ipv4_to_uint32_fast(ip)
 	if type(ip) ~= "string" then return nil end
 	local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
@@ -86,36 +83,6 @@ local function _ipv4_to_uint32_fast(ip)
 	a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
 	if not (a and b and c and d) or a > 255 or b > 255 or c > 255 or d > 255 then return nil end
 	return ((a * 256 + b) * 256 + c) * 256 + d, a, b
-end
-
-local function _load_chnroute_intervals()
-	local fpath = "/usr/share/kwall/rules/chnroute"
-	if not fs.access(fpath) then return {} end
-	local mt = tonumber(fs.stat(fpath, "mtime") or 0) or 0
-	if _chnroute_ranges_cache and _chnroute_mtime_cache == mt then
-		return _chnroute_ranges_cache
-	end
-	local ranges = {}
-	local fh = io.open(fpath, "r")
-	if fh then
-		for line in fh:lines() do
-			local ip_s, mask_s = line:match("^%s*(%d+%.%d+%.%d+%.%d+)/(%d+)")
-			if ip_s and mask_s then
-				local base = _ipv4_to_uint32_fast(ip_s)
-				local plen = tonumber(mask_s)
-				if base and plen and plen >= 1 and plen <= 32 then
-					local span = 2 ^ (32 - plen)
-					local start_u = math.floor(base / span) * span
-					ranges[#ranges + 1] = { start_u, start_u + span - 1 }
-				end
-			end
-		end
-		fh:close()
-	end
-	table.sort(ranges, function(x, y) return x[1] < y[1] end)
-	_chnroute_ranges_cache = ranges
-	_chnroute_mtime_cache = mt
-	return ranges
 end
 
 local _WELL_KNOWN_ANYCAST_IPS = {
@@ -142,15 +109,14 @@ local function classify_target_ip_region_fast(dip, rule_txt, host_str)
 	if type(dip) ~= "string" or dip == "" then return "" end
 	if _WELL_KNOWN_ANYCAST_IPS[dip] then return _WELL_KNOWN_ANYCAST_IPS[dip] end
 
-	-- IPv6 fast classification
+	-- IPv6 fast classification (recognizes KWall 2001:2::/48 FakeIP6 and searches chnroute6)
 	if dip:find(":", 1, true) then
 		local dl = dip:lower()
-		if dl == "::1" or dl:find("^fe80:") or dl:find("^fd") or dl:find("^fc00:") then
-			if dl:find("^fc00:") then return "FakeIP" end
+		if dl:find("^2001:2:") or dl:find("^fc00:") then return "FakeIP" end
+		if dl == "::1" or dl:find("^fe80:") or dl:find("^fd") then
 			return "LAN"
 		end
-		if dl:find("^240[012345689cde]:") then return "CN" end
-		return "Global"
+		return is_ip_in_chnroute(dl) and "CN" or "Global"
 	end
 
 	local u, o1, o2 = _ipv4_to_uint32_fast(dip)
@@ -161,21 +127,7 @@ local function classify_target_ip_region_fast(dip, rule_txt, host_str)
 	if o1 == 10 or o1 == 127 or (o1 == 192 and o2 == 168) or (o1 == 172 and o2 >= 16 and o2 <= 31) or (o1 == 100 and o2 >= 64 and o2 <= 127) or (o1 == 169 and o2 == 254) then
 		return "LAN"
 	end
-	-- Binary search over sorted chnroute intervals (< 14 comparisons!)
-	local ranges = _load_chnroute_intervals()
-	local lo, hi = 1, #ranges
-	while lo <= hi do
-		local mid = math.floor((lo + hi) / 2)
-		local iv = ranges[mid]
-		if u < iv[1] then
-			hi = mid - 1
-		elseif u > iv[2] then
-			lo = mid + 1
-		else
-			return "CN"
-		end
-	end
-	return "Global"
+	return is_ip_in_chnroute(u) and "CN" or "Global"
 end
 
 local function humanize_chain(chains, node_map)
@@ -539,8 +491,8 @@ local function connections_close()
 	local secret = fs.access(secret_file) and api.trim(fs.readfile(secret_file) or "") or ""
 	local hdr = (secret ~= "") and ("-H " .. util.shellquote("Authorization: Bearer " .. secret) .. " ") or ""
 	local url = "http://127.0.0.1:" .. tostring(api_port) .. "/connections" .. ((cid ~= "all") and ("/" .. cid) or "")
-	luci.sys.call("/usr/bin/curl -fsS --connect-timeout 1 --max-time 2 -X DELETE " .. hdr .. util.shellquote(url) .. " >/dev/null 2>&1")
-	http_write_json({ ok = true, closed = (cid == "all") and -1 or 1 })
+	local rc = luci.sys.call("/usr/bin/curl -fsS --connect-timeout 1 --max-time 2 -X DELETE " .. hdr .. util.shellquote(url) .. " >/dev/null 2>&1")
+	http_write_json({ ok = (rc == 0), closed = (rc == 0) and ((cid == "all") and -1 or 1) or 0 })
 end
 
 local function fast_direct_tcp_probe_ms(host_or_ip, port_num, timeout_ms)
@@ -601,11 +553,14 @@ local function diag_domain()
 	local is_shunt = (g_node ~= "" and uci_get(g_node, "protocol") == "_shunt")
 	local kb_active = (api.get_cache_var("SIMPLE_KERNEL_BYPASS") == "1")
 
-	-- 0. Stage 1 WAN Baseline Connectivity Check (under DIRECT_GID, <= 500ms)
-	local wan_probe_ip = is_rh and "1.1.1.1" or "223.5.5.5"
-	local wan_ms = fast_direct_tcp_probe_ms(wan_probe_ip, 53, 450)
-	if not wan_ms then
-		wan_ms = fast_direct_tcp_probe_ms(is_rh and "8.8.8.8" or "119.29.29.29", 53, 400)
+	-- 0. Stage 1 WAN Baseline Connectivity Check (only when service is enabled; < 5ms pure static deduction when paused/offline)
+	local wan_ms = nil
+	if g_enabled then
+		local wan_probe_ip = is_rh and "1.1.1.1" or "223.5.5.5"
+		wan_ms = fast_direct_tcp_probe_ms(wan_probe_ip, 53, 450)
+		if not wan_ms then
+			wan_ms = fast_direct_tcp_probe_ms(is_rh and "8.8.8.8" or "119.29.29.29", 53, 400)
+		end
 	end
 	local wan_ok = (wan_ms ~= nil and wan_ms > 0)
 
@@ -624,7 +579,6 @@ local function diag_domain()
 	if is_ip_target then
 		resolved_ips[1] = clean_target
 	elseif g_enabled then
-		local is_takeover_dns = is_shunt and ((uci_get(g_node, "simple_takeover") or "1") ~= "0")
 		local _has_timeout_bin = (fs.access("/usr/bin/timeout") or fs.access("/bin/timeout")) and true or false
 		local function wrap_ns_timeout(sec, inner_cmd)
 			if _has_timeout_bin then
@@ -667,7 +621,7 @@ local function diag_domain()
 				end
 			end
 		end
-		if is_takeover_dns then
+		if is_shunt then
 			query_clash_dns()
 			if #resolved_ips == 0 then query_local_nslookup() end
 		else
@@ -720,12 +674,11 @@ local function diag_domain()
 		local snode = uci_get(g_node) or {}
 		local eff_def = simple_util.get_effective_default_node(snode)
 		local global_fake = api.is_fakedns_enabled(snode)
-		local takeover = ((snode.simple_takeover or "1") ~= "0")
 		local def_lbl_shunt, def_v_shunt, def_id_shunt = resolve_target_display(eff_def, nil, "_direct")
 		local def_fake = global_fake and (def_v_shunt == "proxy")
 		local function apply_cl_hit(cl_hit)
 			if not cl_hit then return false end
-			if cl_hit.verdict == "proxy" and def_v_shunt ~= "proxy" and takeover then
+			if cl_hit.verdict == "proxy" and def_v_shunt ~= "proxy" then
 				return false
 			end
 			matched_rule = cl_hit.rule
@@ -746,15 +699,7 @@ local function diag_domain()
 			end
 			return true
 		end
-		local pre_phase = takeover and "pre_shunt" or "all"
-		local pre_opts = takeover and { is_returnhome = is_rh, phase = pre_phase } or {
-			is_returnhome = is_rh,
-			phase = pre_phase,
-			use_block = (uci_get("@global[0]", "use_block_list") ~= "0"),
-			use_direct = (uci_get("@global[0]", "use_direct_list") ~= "0"),
-			use_proxy = (uci_get("@global[0]", "use_proxy_list") ~= "0"),
-		}
-		apply_cl_hit(match_custom_rule_lists(clean_target, is_ip_target, resolved_ips, pre_opts))
+		apply_cl_hit(match_custom_rule_lists(clean_target, is_ip_target, resolved_ips, { is_returnhome = is_rh, phase = "pre_shunt" }))
 		uci_foreach("simple_shunt_rule", function(r)
 			if matched_rule ~= "" or r.enabled == "0" or not r.node or r.node == "" then return end
 			if #(simple_util.to_array(r.sources)) > 0 then return end
@@ -774,7 +719,7 @@ local function diag_domain()
 				end
 			end
 		end)
-		if matched_rule == "" and takeover then
+		if matched_rule == "" then
 			apply_cl_hit(match_custom_rule_lists(clean_target, is_ip_target, resolved_ips, { is_returnhome = is_rh, phase = "post_shunt" }))
 		end
 		if matched_rule == "" then
@@ -1107,12 +1052,18 @@ local function build_two_pass_redactor()
 	add_secret("webdav-user", uci_get("@global[0]", "webdav_user"))
 	add_secret("webdav-pass", uci_get("@global[0]", "webdav_password"))
 
+	local clash_sec_file = api.TMP_PATH .. "/clash_api.secret"
+	if fs.access(clash_sec_file) then
+		add_secret("clash-secret", fs.readfile(clash_sec_file) or "")
+	end
+
 	local NODE_SECRET_FIELDS = {
 		"address", "download_address", "remarks", "uuid", "password", "username",
 		"tls_serverName", "reality_publicKey", "reality_shortId", "ws_host", "ws_path",
 		"http_host", "http_path", "h2_host", "h2_path", "grpc_serviceName",
 		"xhttp_host", "xhttp_path", "wireguard_public_key", "wireguard_private_key",
-		"wireguard_preSharedKey", "hy2_obfs", "hysteria2_obfs_password",
+		"wireguard_preSharedKey", "hy2_obfs", "hysteria2_auth_password", "hysteria2_obfs_password",
+		"shadowtls_password", "encryption", "tls_certificate_pem",
 		"masque_headers", "domain_resolver_dns", "domain_resolver_dns_https",
 		"ssh_priv_key", "ssh_priv_key_pp", "wireguard_secret_key",
 		"warp_private_key", "warp_auth_token", "warp_license",
@@ -1133,8 +1084,13 @@ local function build_two_pass_redactor()
 
 	if fs.access("/etc/config/kwall_server") then
 		uci:foreach("kwall_server", "user", function(u)
-			for _, fk in ipairs({ "remarks", "uuid", "password", "username", "tls_certificateFile", "tls_keyFile" }) do
+			for _, fk in ipairs({ "remarks", "uuid", "password", "username", "tls_certificateFile", "tls_keyFile", "wireguard_private_key", "wireguard_public_key", "wireguard_pre_shared_key" }) do
 				if type(u[fk]) == "string" then add_secret("srv", u[fk]) end
+			end
+		end)
+		uci:foreach("kwall_server", "server", function(sv)
+			for _, fk in ipairs({ "remarks", "uuid", "password", "ss_password", "reality_private_key", "tls_certificateFile", "tls_keyFile", "tls_certificate", "tls_key", "ech_key", "wireguard_private_key", "wireguard_public_key", "outbound_node_password", "hysteria2_obfs_password" }) do
+				if type(sv[fk]) == "string" then add_secret("srv", sv[fk]) end
 			end
 		end)
 	end
@@ -1162,15 +1118,22 @@ local function build_two_pass_redactor()
 		for _, item in ipairs(compiled) do
 			s = s:gsub(item.pat, item.rep)
 		end
-		-- Pass 2: Scrub WebDAV/custom_json UCI keys (even short <5-char passwords), URL credentials, query tokens, UUIDs, and public IPs
+		-- Pass 2: Scrub WebDAV/password/key/custom_json UCI & JSON keys (even short <5-char passwords), proxy URI query tokens, UUIDs, and public IPv4/IPv6
 		s = s:gsub("(%.webdav_password=)[^\r\n]+", "%1'<redacted>'")
 		s = s:gsub("(%.webdav_user=)[^\r\n]+", "%1'<redacted>'")
 		s = s:gsub("(%.webdav_url=)[^\r\n]+", "%1'<redacted>'")
+		s = s:gsub("(%.password=)[^\r\n]+", "%1'<redacted>'")
+		s = s:gsub("(%.hysteria2_auth_password=)[^\r\n]+", "%1'<redacted>'")
+		s = s:gsub("(%.hysteria2_obfs_password=)[^\r\n]+", "%1'<redacted>'")
+		s = s:gsub("(%.shadowtls_password=)[^\r\n]+", "%1'<redacted>'")
+		s = s:gsub("(%.ssh_priv_key_pp=)[^\r\n]+", "%1'<redacted>'")
+		s = s:gsub('("secret"%s*:%s*)"[^"]*"', '%1"<redacted>"')
+		s = s:gsub('("password"%s*:%s*)"[^"]*"', '%1"<redacted>"')
 		s = s:gsub("(%.custom_outbound_json=)[^\r\n]+", "%1'<redacted-custom-json>'")
 		s = s:gsub("(%.custom_override_json=)[^\r\n]+", "%1'<redacted-custom-json>'")
 		s = s:gsub("(%.custom_headers=)[^\r\n]+", "%1'<redacted-headers>'")
 		s = s:gsub("(%a[%w%+%-%.]*://)[^%s/@\"']+%@", "%1<credentials>@")
-		s = s:gsub("(https?://[^%s\"'%?#]+)%?[^%s\"']*", "%1?<query>")
+		s = s:gsub("(%a[%w%+%-%.]*://[^%s\"'%?#]+)%?[^%s\"'#]*", "%1?<query>")
 		s = s:gsub("%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x", "<uuid>")
 		s = s:gsub("(%d+%.%d+%.%d+%.%d+)", function(ip)
 			local o1, o2, o3, o4 = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
@@ -1179,6 +1142,15 @@ local function build_two_pass_redactor()
 			end
 			if is_kept_ipv4(ip) then return ip end
 			return o1 .. "." .. o2 .. ".x.x"
+		end)
+		s = s:gsub("([23]%x%x%x:[%x:]+)", function(v6)
+			local low6 = v6:lower()
+			if low6 == "2001:4860:4860::8888" or low6 == "2001:4860:4860::8844" or low6 == "2606:4700:4700::1111" or low6 == "2400:3200::1" then
+				return v6
+			end
+			local h1, h2 = v6:match("^(%x+):(%x+):")
+			if h1 and h2 then return h1 .. ":" .. h2 .. "::x" end
+			return "<ipv6>"
 		end)
 		return s
 	end
@@ -1825,6 +1797,7 @@ local function unlock_probe()
 	end
 	local now_ts = os.time()
 	fs.mkdirr(api.TMP_PATH)
+	fs.mkdirr(api.CACHE_PATH)
 	local badges, summary_txt = build_compact_unlock_badges(items)
 	if per_node_sec then
 		local nc_tbl = {}
@@ -2072,11 +2045,10 @@ local function predict_static_route_for_host(clean_target, is_shunt, is_rh, g_no
 		local simple_util = require "luci.kwall.util_simple_shunt"
 		local snode = uci_get(g_node) or {}
 		local eff_def = simple_util.get_effective_default_node(snode)
-		local takeover = ((snode.simple_takeover or "1") ~= "0")
 		local def_lbl_shunt, def_v_shunt = resolve_target_display(eff_def, nil, "_direct")
 		local function apply_cl(cl_hit)
 			if not cl_hit then return false end
-			if cl_hit.verdict == "proxy" and def_v_shunt ~= "proxy" and takeover then return false end
+			if cl_hit.verdict == "proxy" and def_v_shunt ~= "proxy" then return false end
 			matched_rule = cl_hit.rule
 			if cl_hit.verdict == "block" then
 				verdict, out_lbl = "block", i18n.translate("Blackhole (Block)")
@@ -2087,14 +2059,7 @@ local function predict_static_route_for_host(clean_target, is_shunt, is_rh, g_no
 			end
 			return true
 		end
-		local pre_opts = takeover and { is_returnhome = is_rh, phase = "pre_shunt" } or {
-			is_returnhome = is_rh,
-			phase = "all",
-			use_block = (uci_get("@global[0]", "use_block_list") ~= "0"),
-			use_direct = (uci_get("@global[0]", "use_direct_list") ~= "0"),
-			use_proxy = (uci_get("@global[0]", "use_proxy_list") ~= "0"),
-		}
-		apply_cl(match_custom_rule_lists(clean_target, false, {}, pre_opts))
+		apply_cl(match_custom_rule_lists(clean_target, false, {}, { is_returnhome = is_rh, phase = "pre_shunt" }))
 		uci_foreach("simple_shunt_rule", function(r)
 			if matched_rule ~= "" or r.enabled == "0" or not r.node or r.node == "" then return end
 			if #(simple_util.to_array(r.sources)) > 0 then return end
@@ -2104,7 +2069,7 @@ local function predict_static_route_for_host(clean_target, is_shunt, is_rh, g_no
 				out_lbl, verdict = resolve_target_display(r.node, r.auto_keyword, eff_def)
 			end
 		end)
-		if matched_rule == "" and takeover then
+		if matched_rule == "" then
 			apply_cl(match_custom_rule_lists(clean_target, false, {}, { is_returnhome = is_rh, phase = "post_shunt" }))
 		end
 		if matched_rule == "" then
@@ -2230,7 +2195,6 @@ local function route_matrix_check(test_opts)
 	local is_rh = (test_opts and test_opts.is_rh ~= nil) and test_opts.is_rh or api.is_returnhome_mode()
 	local g_node = (test_opts and test_opts.g_node) or uci_get("@global[0]", "node") or ""
 	local is_shunt = (g_node ~= "" and uci_get(g_node, "protocol") == "_shunt")
-	local is_takeover = is_shunt and ((uci_get(g_node, "simple_takeover") or "1") ~= "0")
 	local kb_active = (test_opts and test_opts.kb_active ~= nil) and test_opts.kb_active or (api.get_cache_var("SIMPLE_KERNEL_BYPASS") == "1")
 
 	local g_socks = (test_opts and test_opts.g_socks) or api.get_cache_var("GLOBAL_SOCKS_server") or ""
@@ -2287,7 +2251,7 @@ local function route_matrix_check(test_opts)
 		local is_fakeip = (ip4 ~= "" and (ip4:find("^198%.18%.") ~= nil or ip4:find("^198%.19%.") ~= nil))
 			or (ip6 ~= "" and ip6:lower():find("^2001:2:") ~= nil)
 
-		if is_takeover then
+		if is_shunt then
 			if not kb_active then
 				return "enter_core", nil, eff_ip
 			end
@@ -2306,7 +2270,6 @@ local function route_matrix_check(test_opts)
 			if is_fakeip then return "enter_core", nil, eff_ip end
 			if use_proxy and dns_rec.black then return "enter_core", "proxy_list", eff_ip end
 			if use_gfw and dns_rec.gfw then return "enter_core", "gfwlist", eff_ip end
-			if is_shunt and dns_rec.shunt then return "enter_core", nil, eff_ip end
 			if chn_m ~= "0" and dns_rec.chn then
 				local r_lbl = (site_host:match("%.cn$") or domain_in_list_file(site_host, "/usr/share/kwall/rules/chnlist")) and "chnlist" or "chnroute"
 				if chn_m == "direct" then
@@ -2742,6 +2705,7 @@ local function localize_nat_item(item)
 		nat2 = i18n.translate("NAT2 · Address-Restricted Cone"),
 		nat3 = i18n.translate("NAT3 · Port-Restricted Cone"),
 		cone = i18n.translate("Cone · Endpoint-Independent"),
+		udp_reachable = i18n.translate("UDP Reachable · Mapping Unverified"),
 		nat4 = i18n.translate("NAT4 · Symmetric"),
 		udp_blocked = i18n.translate("UDP Blocked / Timeout"),
 		inactive = i18n.translate("Proxy Not Running"),
@@ -2750,6 +2714,7 @@ local function localize_nat_item(item)
 		["Direct Mapping (No NAT)"] = i18n.translate("Direct Mapping (Public IP · No NAT)"),
 		["Endpoint-Independent Mapping"] = i18n.translate("Endpoint-Independent Mapping (Cone)"),
 		["Address and Port-Dependent Mapping"] = i18n.translate("Address and Port-Dependent Mapping (Symmetric)"),
+		["Single-Server STUN (2nd IP Timeout)"] = i18n.translate("Single-Server STUN (2nd IP Timeout)"),
 		["Unavailable"] = i18n.translate("UDP Unreachable"),
 	}
 	local filt_desc = {
@@ -2757,6 +2722,7 @@ local function localize_nat_item(item)
 		["Address-Dependent Filtering"] = i18n.translate("Address-Dependent Filtering"),
 		["Address and Port-Dependent Filtering"] = i18n.translate("Address and Port-Dependent Filtering"),
 		["Unverified (Single-IP STUN)"] = i18n.translate("Single-IP STUN (Mapping Verified)"),
+		["Unverified"] = i18n.translate("Unverified"),
 		["Dependent / Unverified"] = i18n.translate("Restricted / Symmetric"),
 		["Public IP Firewall Filtered"] = i18n.translate("Public IP Firewall Filtered"),
 		["Unavailable"] = "--",
@@ -2767,6 +2733,7 @@ local function localize_nat_item(item)
 		nat2 = i18n.translate("PS5 Type 2 / Switch NAT B · Good P2P"),
 		nat3 = i18n.translate("PS5 Type 2 / Switch NAT B · Standard Cone"),
 		cone = i18n.translate("Cone Mapping · P2P Hole-Punch Ready"),
+		udp_reachable = i18n.translate("UDP Relay Active (2nd STUN IP Needed for NAT Grade)"),
 		nat4 = i18n.translate("PS5 Type 3 / Switch NAT D · P2P Restricted"),
 		udp_blocked = i18n.translate("Check UDP Redir / Node UDP Relay"),
 		inactive = "--",
@@ -3398,21 +3365,6 @@ local function normalize_ip_family(ip)
 	return nil
 end
 
-local function clean_org_label(s)
-	if type(s) ~= "string" then return "" end
-	local v = api.trim(s)
-	if v == "" then return "" end
-	for _, pat in ipairs({
-		"[,%.]?%s+[Ii][Nn][Cc]%.?$", "[,%.]?%s+[Ll][Ll][Cc]%.?$", "[,%.]?%s+[Ll][Tt][Dd]%.?$",
-		"[,%.]?%s+[Ll][Ii][Mm][Ii][Tt][Ee][Dd]%.?$", "[,%.]?%s+[Cc][Oo][Rr][Pp][Oo][Rr][Aa][Tt][Ii][Oo][Nn]%.?$",
-		"[,%.]?%s+[Cc][Oo][Rr][Pp]%.?$", "[,%.]?%s+[Gg][Mm][Bb][Hh]%.?$", "[,%.]?%s+[Pp][Tt][Ee]%.?$",
-		"[,%.]?%s+[Pp][Ll][Cc]%.?$", "[,%.]?%s+[Cc][Oo]%.?$"
-	}) do
-		v = v:gsub(pat, "")
-	end
-	return api.trim(v:gsub("[,%.%s]+$", ""))
-end
-
 local function parse_cf_trace_kv(blob)
 	local out = {}
 	if type(blob) ~= "string" or blob == "" then return out end
@@ -3928,24 +3880,25 @@ local function leak_shield_test()
 		local nonce1 = string.lower(api.gen_random_char(16) .. api.gen_random_char(16)):gsub("[^a-z0-9]", "a")
 		local nonce2 = string.lower(api.gen_random_char(16) .. api.gen_random_char(16)):gsub("[^a-z0-9]", "b")
 
+		local q_wd = util.shellquote(work_dir)
 		local cmds = {
 			-- 1) Physical WAN Real IP/ASN via routing_mark=255 (bypasses localhost_proxy & TUN 100%)
 			string.format("(/usr/bin/curl -f -ksL -x %s --connect-timeout 2 --max-time 4 'http://ip-api.com/json/?fields=status,country,countryCode,isp,org,as,query' > %s/wan1.json 2>/dev/null; grep -q '\"success\"' %s/wan1.json 2>/dev/null || /usr/bin/curl -f -ksL -x %s --connect-timeout 2 --max-time 4 'https://ipwho.is/' > %s/wan1.json 2>/dev/null; grep -q '\"country_code\"\\|\"status\"' %s/wan1.json 2>/dev/null || /usr/bin/curl -f -ksL -x %s --connect-timeout 2 --max-time 4 'https://ipinfo.io/json' > %s/wan1.json 2>/dev/null) &",
-				util.shellquote(wan_px), work_dir, work_dir, util.shellquote(wan_px), work_dir, work_dir, util.shellquote(wan_px), work_dir),
+				util.shellquote(wan_px), q_wd, q_wd, util.shellquote(wan_px), q_wd, q_wd, util.shellquote(wan_px), q_wd),
 			-- 2) Proxy IPv4 Exit
 			string.format("(/usr/bin/curl -4 -f -ksL -x %s --connect-timeout 2 --max-time 4 'http://ip-api.com/json/?fields=status,country,countryCode,isp,org,as,query' > %s/prx4.json 2>/dev/null; grep -q '\"success\"' %s/prx4.json 2>/dev/null || /usr/bin/curl -4 -f -ksL -x %s --connect-timeout 2 --max-time 4 'https://ipwho.is/' > %s/prx4.json 2>/dev/null; grep -q '\"country_code\"\\|\"status\"' %s/prx4.json 2>/dev/null || /usr/bin/curl -4 -f -ksL -x %s --connect-timeout 2 --max-time 4 'https://ipinfo.io/json' > %s/prx4.json 2>/dev/null) &",
-				util.shellquote(prx_px), work_dir, work_dir, util.shellquote(prx_px), work_dir, work_dir, util.shellquote(prx_px), work_dir),
+				util.shellquote(prx_px), q_wd, q_wd, util.shellquote(prx_px), q_wd, q_wd, util.shellquote(prx_px), q_wd),
 			-- 3) Proxy IPv6 Exit (checks if IPv6 exits via proxy or is cleanly blocked)
 			string.format("(/usr/bin/curl -6 -ksL -x %s --connect-timeout 2 --max-time 3 'https://api6.ipify.org?format=json' > %s/prx6.json 2>/dev/null) &",
-				util.shellquote(prx_px), work_dir),
+				util.shellquote(prx_px), q_wd),
 			-- 4) Physical WAN IPv6 Leak Check (checks if router has global IPv6 and whether ipv6_leak_guard shields LAN)
 			string.format("(/usr/bin/curl -6 -ksL -x %s --connect-timeout 2 --max-time 3 'https://api6.ipify.org?format=json' > %s/wan6.json 2>/dev/null) &",
-				util.shellquote(wan_px), work_dir),
+				util.shellquote(wan_px), q_wd),
 			-- 5) Uncached Random-Subdomain Recursive DNS Exit Audit (via proxy tunnel + via router local DNS 127.0.0.1)
 			string.format("(/usr/bin/curl -ksL -x %s --connect-timeout 2 --max-time 4 'http://%s.edns.ip-api.com/json' > %s/edns_prx.json 2>/dev/null) &",
-				util.shellquote(prx_px), nonce1, work_dir),
+				util.shellquote(prx_px), nonce1, q_wd),
 			string.format("(/usr/bin/curl -ksL --noproxy '*' --connect-timeout 2 --max-time 4 'http://%s.edns.ip-api.com/json' > %s/edns_sys.json 2>/dev/null) &",
-				nonce2, work_dir),
+				nonce2, q_wd),
 			"wait"
 		}
 		luci.sys.call(table.concat(cmds, " "))
@@ -3996,12 +3949,12 @@ local function leak_shield_test()
 				v6_detail = i18n.translate("IPv6 routed cleanly via proxy exit") .. " (" .. prx_v6_ip .. ")"
 			end
 		else
-			if ipv6_guard_on or not ipv6_tproxy_on then
+			if ipv6_guard_on and not ipv6_tproxy_on then
 				v6_verdict = "safe"
 				v6_detail = i18n.translate("Dual-stack IPv6 Leak Guard active (overseas IPv6 blocked, domestic IPv6 direct)")
 			else
 				v6_verdict = "unsure"
-				v6_detail = i18n.translate("WAN has global IPv6; enable IPv6 Leak Guard to prevent direct fallback")
+				v6_detail = i18n.translate("WAN has global IPv6; switch IPv6 Traffic Policy to 'Block Overseas IPv6 Leaks' to prevent direct fallback")
 			end
 		end
 
@@ -4061,19 +4014,20 @@ local function underlay_wan_check()
 	local stun = require "luci.kwall.stun_probe"
 	local report, h_err = api.run_underlay_direct_harness(function(wan_host, wan_port, work_dir)
 		local wan_px = string.format("socks5h://%s:%d", wan_host, tonumber(wan_port))
+		local q_wd = util.shellquote(work_dir)
 		local cmds = {
 			-- 1) Domestic HTTPS / ISP baseline
 			string.format("(/usr/bin/curl -ksI -o /dev/null -x %s --connect-timeout 2 --max-time 3 -w '%%{http_code}:%%{time_starttransfer}' 'https://dns.alidns.com/resolve?name=taobao.com&type=1' > %s/c_dom.txt 2>/dev/null; printf ':%%s' $? >> %s/c_dom.txt) &",
-				util.shellquote(wan_px), work_dir, work_dir),
+				util.shellquote(wan_px), q_wd, q_wd),
 			-- 2) Plain HTTP reachability
 			string.format("(/usr/bin/curl -ksI -o /dev/null -x %s --connect-timeout 2 --max-time 3 -w '%%{http_code}:%%{time_starttransfer}' 'http://www.msftconnecttest.com/connecttest.txt' > %s/c_http.txt 2>/dev/null; printf ':%%s' $? >> %s/c_http.txt) &",
-				util.shellquote(wan_px), work_dir, work_dir),
+				util.shellquote(wan_px), q_wd, q_wd),
 			-- 3) Overseas Standard TLS 1.3 (TCP 443)
 			string.format("(/usr/bin/curl -ksI -o /dev/null -x %s --connect-timeout 2 --max-time 3 -w '%%{http_code}:%%{time_starttransfer}' 'https://www.cloudflare.com/cdn-cgi/trace' > %s/c_tls.txt 2>/dev/null; printf ':%%s' $? >> %s/c_tls.txt) &",
-				util.shellquote(wan_px), work_dir, work_dir),
+				util.shellquote(wan_px), q_wd, q_wd),
 			-- 4) Overseas Public DoH (1.1.1.1 HTTPS DNS)
 			string.format("(/usr/bin/curl -ks -o /dev/null -H 'Accept: application/dns-json' -x %s --connect-timeout 2 --max-time 3 -w '%%{http_code}:%%{time_starttransfer}' 'https://1.1.1.1/dns-query?name=example.com&type=A' > %s/c_doh.txt 2>/dev/null; printf ':%%s' $? >> %s/c_doh.txt) &",
-				util.shellquote(wan_px), work_dir, work_dir),
+				util.shellquote(wan_px), q_wd, q_wd),
 			"wait"
 		}
 		luci.sys.call(table.concat(cmds, " "))
@@ -4175,10 +4129,8 @@ local function quick_enable_block_quic()
 			uci_set(fsec, "udp_proxy_drop_ports", "443")
 		end
 		persist_uci_without_procd_reload()
-		if uci_get("@global[0]", "enabled") == "1" then
-			luci.sys.call("(/usr/share/kwall/nftables.sh restart || /etc/init.d/kwall restart) </dev/null >/dev/null 2>&1 &")
-		end
-		http_write_json({ ok = true, udp_proxy_drop_ports = "443" })
+		local reloaded = trigger_background_service_reload()
+		http_write_json({ ok = true, reloaded = reloaded, udp_proxy_drop_ports = "443" })
 		return
 	end
 	http_write_json_error()
@@ -4531,12 +4483,6 @@ local function resolve_active_first_hop_server()
 	return nil
 end
 
-local function read_mono_ms()
-	local up = fs.readfile("/proc/uptime") or ""
-	local s = tonumber(up:match("^([%d%.]+)"))
-	return s and math.floor(s * 1000 + 0.5) or (os.time() * 1000)
-end
-
 local function parse_single_hop_trace_output(ttl, raw_content, target_ip, wan_gw)
 	local raw = tostring(raw_content or "")
 	local u0_s, u1_s, body = raw:match("^([%d%.]+)|([%d%.]+)\n(.*)$")
@@ -4652,8 +4598,20 @@ local function entry_route_trace()
 		target_host = "223.5.5.5"
 		target_label = i18n.translate("Domestic ISP Reference") .. " (223.5.5.5)"
 	else
-		local stripped = raw_target:gsub("^https?://", ""):gsub("/.*$", ""):gsub("^%[([^%]]+)%].*$", "%1"):gsub(":(%d+)$", "")
+		local stripped = api.trim(raw_target:gsub("^%a[%w%+%-%.]*://", ""):gsub("[/%?#].*$", ""))
+		if stripped:sub(1, 1) == "[" then
+			stripped = stripped:match("^%[([^%]]+)%]") or stripped
+		elseif select(2, stripped:gsub(":", "")) == 1 then
+			stripped = stripped:gsub(":(%d+)$", "")
+		end
 		stripped = api.trim(stripped)
+		if api.datatypes.ip6addr(stripped) then
+			http_write_json({
+				ok = false,
+				message = i18n.translate("Entry route snapshot currently supports IPv4 entry targets (resolved IPv6-only address)."),
+			})
+			return
+		end
 		if stripped == "" or #stripped > 253 or not stripped:match("^[A-Za-z0-9%.%-_]+$") then
 			http_write_json({
 				ok = false,
@@ -4729,7 +4687,7 @@ local function entry_route_trace()
 	local wan_dev, wan_gw = detect_physical_wan_default_route()
 	local work_dir = "/tmp/kwl_rtrace_" .. api.gen_random_char(6)
 	fs.mkdirr(work_dir)
-	local t_begin = read_mono_ms()
+	local t_begin = api.read_monotonic_ms()
 
 	local valid_dev = (wan_dev ~= "" and wan_dev:match("^[%w%.%-_]+$"))
 	local iface_tr_arg = valid_dev and ("-i " .. util.shellquote(wan_dev)) or ""
@@ -4817,7 +4775,7 @@ local function entry_route_trace()
 	end
 
 	-- If local firewall / PPPoE BRAS completely drops outbound ICMP Echo probes (0 responders in hops 1..8), auto-retry via UDP traceroute
-	if b1_responders == 0 then
+	if b1_responders == 0 and api.is_finded("traceroute") then
 		used_udp = true
 		hops = {}
 		reached_at = nil
@@ -4845,7 +4803,7 @@ local function entry_route_trace()
 	end
 
 	luci.sys.call("rm -rf " .. q_dir .. " 2>/dev/null")
-	local elapsed_ms = math.max(1, read_mono_ms() - t_begin)
+	local elapsed_ms = math.max(1, api.read_monotonic_ms() - t_begin)
 
 	-- Trim trailing pure-timeout tail only if there are >3 trailing timeouts after last responder, keeping visual context concise
 	local last_resp_idx = 0

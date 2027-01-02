@@ -7,8 +7,7 @@ end
 local api = m.api
 local appname = api.appname
 local util = require "luci.util"
-local ok_xml, luci_xml = pcall(require, "luci.xml")
-local pcdata = (ok_xml and luci_xml and luci_xml.pcdata) or util.pcdata
+local pcdata = api.pcdata
 local simple_util = require "luci.kwall.util_simple_shunt"
 local section_id = s.section
 local current_node = data.node
@@ -165,14 +164,9 @@ local function add_params_divider(key, title, desc, is_first)
 	return d
 end
 
-add_params_divider("_div_spl_core", translate("Core & Traffic Takeover"), translate("Engine selection, full traffic/DNS takeover, and mainland IP kernel acceleration"), true)
-
-o = add_option(Flag, "simple_takeover", translate("Take over all traffic & DNS"),
-	translate("Recommended. Let Sing-Box handle all traffic, DNS, and Custom Rule Lists centrally without running ChinaDNS-NG. Uncheck for Hybrid Mode (fronting Simple Shunt with ChinaDNS-NG and Basic Settings routing preset)."))
-o.default = "1"
-o.rmempty = false
-
 if not is_returnhome then
+	add_params_divider("_div_spl_core", translate("Mainland IP Acceleration"), translate("Kernel-level mainland China IP direct bypass and hardware/software flow offload tuning"), true)
+
 	o = add_option(ListValue, "simple_kernel_bypass", translate("Mainland IP Acceleration"),
 		translate("Bypass the proxy core in firewall for mainland China IPs so domestic traffic forwards directly in kernel (Flowtable / HWNAT / NSS ready) with near-zero CPU overhead, and automatically keep Direct DNS fallback for unmatched domestic domains."))
 	o:value("auto", translate("Smart Enable (Recommended — Auto-detect L7 rule conflicts)"))
@@ -180,7 +174,6 @@ if not is_returnhome then
 	o:value("0", translate("Disable (Route all via core)"))
 	o.default = "auto"
 	o.rmempty = false
-	o:depends("simple_takeover", "1")
 	o.remove = function() end
 end
 
@@ -216,7 +209,7 @@ if has_singbox then
 		if (st.singbox_db_bytes or 0) > 0 then
 			local kb = string.format("%.1f KB", st.singbox_db_bytes / 1024)
 			local dt = (st.singbox_db_mtime and st.singbox_db_mtime > 0) and os.date("%Y-%m-%d %H:%M", st.singbox_db_mtime) or "-"
-			parts[#parts + 1] = string.format("<span class='pw-pill pw-pill-green'>Sing-Box Cache: %s (%s)</span>", kb, dt)
+			parts[#parts + 1] = string.format("<span class='pw-pill pw-pill-green'>%s</span>", translatef("Sing-Box Cache: %s (%s)", kb, dt))
 		else
 			parts[#parts + 1] = string.format("<span class='pw-pill pw-pill-slate'>%s</span>", translate("Sing-Box cache builds automatically on first start"))
 		end
@@ -331,14 +324,35 @@ s2.anonymous = true
 s2.addremove = true
 s2.extedit = api.url("simple_shunt_rules", "%s") .. "?" .. from_query
 
-local desc_html = translate("Rules are matched from top to bottom (drag ⠿ to reorder). Click a rule name, Quick Edit, or Quick Add to configure rule sets, LAN devices, domains, and IPs in place.")
+local desc_html = translate("Rules are matched from top to bottom (drag ⠿ to reorder). Click a rule name, Quick Edit, or Quick Add to configure rule sets, LAN devices, domains, and IPs in place.") .. [=[
+	<script type="text/javascript">//<![CDATA[
+	window.pwApplyShuntPresetAjax = function(url, okText) {
+		fetch(url + (url.indexOf("?") >= 0 ? "&" : "?") + "ajax=1", { method: "POST" })
+			.then(function(r) { return r.json(); })
+			.then(function(res) {
+				if (res && res.ok) {
+					if (window.pwToast) window.pwToast(okText || "OK", "ok");
+					if (typeof window.pwBumpStateRev === "function") window.pwBumpStateRev();
+					if (res.redirect && window.location.pathname.indexOf("/simple_shunt") < 0 && window.location.pathname.indexOf("/settings") < 0) {
+						window.location.href = res.redirect;
+					} else {
+						setTimeout(function() { window.location.reload(); }, 220);
+					}
+				}
+			})
+			.catch(function() { window.location.href = url; });
+	};
+	//]]></script>
+]=]
 if rule_count == 0 then
 	local preset_url = string.format("%s?%s", api.url("init_simple_shunt_presets"), from_query)
 	local load_lbl = is_returnhome and translate("Load Return-to-China Presets") or translate("Load Common Rule Presets")
+	local load_lbl_js = api.jsonc.stringify(load_lbl) or '""'
 	desc_html = desc_html .. string.format(
-		[[&nbsp;&nbsp;<input class="btn cbi-button cbi-button-apply" type="button" value="%s" onclick="location.href='%s'" />]],
+		[[&nbsp;&nbsp;<input class="btn cbi-button cbi-button-apply" type="button" value="%s" onclick='window.pwApplyShuntPresetAjax(%q,%s)' />]],
 		pcdata(load_lbl),
-		preset_url
+		preset_url,
+		load_lbl_js
 	)
 elseif #missing_presets > 0 then
 	local preset_url = string.format("%s?mode=missing&%s", api.url("init_simple_shunt_presets"), from_query)
@@ -348,30 +362,34 @@ elseif #missing_presets > 0 then
 	local cancel_lbl_js = api.jsonc.stringify(translate("Cancel")) or '""'
 	local ok_lbl_js = api.jsonc.stringify(translate("Confirm")) or '""'
 	desc_html = desc_html .. string.format(
-		[[&nbsp;&nbsp;<input class="btn cbi-button cbi-button-edit" type="button" value="%s" onclick='if(window.pwConfirmModal){window.pwConfirmModal({title:%s,message:%s,confirmText:%s,cancelText:%s,onConfirm:function(){location.href=%q;}});}else if(window.confirm(%s)){location.href=%q;}' />]],
+		[[&nbsp;&nbsp;<input class="btn cbi-button cbi-button-edit" type="button" value="%s" onclick='if(window.pwConfirmModal){window.pwConfirmModal({title:%s,message:%s,confirmText:%s,cancelText:%s,onConfirm:function(){window.pwApplyShuntPresetAjax(%q,%s);}});}else if(window.confirm(%s)){window.pwApplyShuntPresetAjax(%q,%s);}' />]],
 		pcdata(complete_lbl),
 		complete_lbl_js,
 		confirm_js,
 		ok_lbl_js,
 		cancel_lbl_js,
 		preset_url,
+		complete_lbl_js,
 		confirm_js,
-		preset_url
+		preset_url,
+		complete_lbl_js
 	)
 	local replace_url = string.format("%s?mode=replace_scenario&%s", api.url("init_simple_shunt_presets"), from_query)
 	local replace_lbl = is_returnhome and translate("Reset to Return-to-China Presets") or translate("Reset to Outbound Presets")
 	local replace_lbl_js = api.jsonc.stringify(replace_lbl) or '""'
 	local replace_confirm_js = api.jsonc.stringify(translate("Replace the entire rule list with the built-in presets for the current scenario? Existing custom rules will be removed.")) or '""'
 	desc_html = desc_html .. string.format(
-		[[&nbsp;<input class="btn cbi-button cbi-button-reset" type="button" value="%s" onclick='if(window.pwConfirmModal){window.pwConfirmModal({title:%s,message:%s,confirmText:%s,cancelText:%s,danger:true,onConfirm:function(){location.href=%q;}});}else if(window.confirm(%s)){location.href=%q;}' />]],
+		[[&nbsp;<input class="btn cbi-button cbi-button-reset" type="button" value="%s" onclick='if(window.pwConfirmModal){window.pwConfirmModal({title:%s,message:%s,confirmText:%s,cancelText:%s,danger:true,onConfirm:function(){window.pwApplyShuntPresetAjax(%q,%s);}});}else if(window.confirm(%s)){window.pwApplyShuntPresetAjax(%q,%s);}' />]],
 		pcdata(replace_lbl),
 		replace_lbl_js,
 		replace_confirm_js,
 		ok_lbl_js,
 		cancel_lbl_js,
 		replace_url,
+		replace_lbl_js,
 		replace_confirm_js,
-		replace_url
+		replace_url,
+		replace_lbl_js
 	)
 end
 if not is_returnhome and not simple_util.has_gaming_split_presets() then
@@ -382,62 +400,23 @@ if not is_returnhome and not simple_util.has_gaming_split_presets() then
 	local cancel_lbl_js = api.jsonc.stringify(translate("Cancel")) or '""'
 	local ok_lbl_js = api.jsonc.stringify(translate("Add Preset")) or '""'
 	desc_html = desc_html .. string.format(
-		[[&nbsp;&nbsp;<input class="btn cbi-button cbi-button-action" type="button" value="%s" onclick='if(window.pwConfirmModal){window.pwConfirmModal({title:%s,message:%s,confirmText:%s,cancelText:%s,onConfirm:function(){location.href=%q;}});}else if(confirm(%s)){location.href=%q;}' />]],
-		pcdata(game_lbl),
+		[[&nbsp;&nbsp;<button class="btn cbi-button cbi-button-action" type="button" style="max-width:100%%;white-space:normal;height:auto;min-height:30px;padding:4px 11px;font-size:12px;line-height:1.35;text-align:left;" onclick='if(window.pwConfirmModal){window.pwConfirmModal({title:%s,message:%s,confirmText:%s,cancelText:%s,onConfirm:function(){if(window.pwApplyShuntPresetAjax){window.pwApplyShuntPresetAjax(%q,%s);}else{fetch(%q+"&ajax=1",{method:"POST"}).then(function(){window.location.reload();});}}});}else if(confirm(%s)){location.href=%q;}'>%s</button>]],
 		game_lbl_js,
 		game_msg_js,
 		ok_lbl_js,
 		cancel_lbl_js,
 		game_url,
+		game_lbl_js,
+		game_url,
 		game_msg_js,
-		game_url
+		game_url,
+		pcdata(game_lbl)
 	)
 end
 s2.description = desc_html
 
 s2.create = function(self, section)
-	local uid = nil
-	for _ = 1, 12 do
-		local r = api.gen_random_char(6)
-		if r and r ~= "" and not m:get("spl_" .. r) then
-			uid = "spl_" .. r
-			break
-		end
-	end
-	if not uid then
-		local seq = 1
-		while m:get(string.format("spl_%d_%d", os.time() % 100000, seq)) do
-			seq = seq + 1
-		end
-		uid = string.format("spl_%d_%d", os.time() % 100000, seq)
-	end
-
-	local base_title = translate("Custom Rule")
-	local idx = 1
-	local default_rmk = base_title .. " " .. tostring(idx)
-	while existing_remarks[default_rmk] do
-		idx = idx + 1
-		default_rmk = base_title .. " " .. tostring(idx)
-	end
-
-	local catchall_idx = nil
-	m:foreach("simple_shunt_rule", function(r)
-		local sname = r[".name"]
-		if sname == "spl_proxy" or sname == "spl_rh_cn" then
-			local ri = tonumber(r[".index"])
-			if ri and (not catchall_idx or ri < catchall_idx) then
-				catchall_idx = ri
-			end
-		end
-	end)
-	TypedSection.create(self, uid)
-	m:set(uid, "enabled", "1")
-	m:set(uid, "remarks", default_rmk)
-	m:set(uid, "node", "_default")
-	if catchall_idx then
-		pcall(function() m.uci:reorder(m.config, uid, catchall_idx) end)
-	end
-	m.uci:save(m.config)
+	local uid = "spl_new_" .. api.gen_random_char(6)
 	luci.http.redirect(self.extedit:format(uid))
 end
 
@@ -495,7 +474,7 @@ o.cfgvalue = function(self, section)
 		end
 	end
 	return string.format(
-		'<div style="display:flex;flex-wrap:wrap;align-items:center;gap:5px;"><a href="%s" class="pw-shunt-rule-link" data-rid="%s" onclick="if(window.pwOpenShuntDrawer&&!event.ctrlKey&&!event.metaKey){window.pwOpenShuntDrawer(\'%s\',false);return false;}" style="font-weight:600;">%s</a>%s</div><div class="pw-shunt-rule-sum" style="font-size:12px;opacity:0.75;margin-top:2px;white-space:normal;">%s</div>',
+		'<div class="pw-shunt-rule-cell"><div class="pw-shunt-rule-head"><a href="%s" class="pw-shunt-rule-link" data-rid="%s" onclick="if(window.pwOpenShuntDrawer&&!event.ctrlKey&&!event.metaKey){window.pwOpenShuntDrawer(\'%s\',false);return false;}">%s</a>%s</div><div class="pw-shunt-rule-sum">%s</div></div>',
 		edit_href, pcdata(section), pcdata(section), title, badges, summary
 	)
 end

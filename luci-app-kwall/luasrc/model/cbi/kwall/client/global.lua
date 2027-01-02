@@ -1,14 +1,16 @@
-api = require "luci.kwall.api"
-datatypes = api.datatypes
+local api = require "luci.kwall.api"
+local datatypes = api.datatypes
 local fs = api.fs
-has_singbox = api.finded_com("sing-box")
+local has_singbox = api.finded_com("sing-box")
 local has_gfwlist = fs.access("/usr/share/kwall/rules/gfwlist")
 local has_chnlist = fs.access("/usr/share/kwall/rules/chnlist")
 local has_chnroute = fs.access("/usr/share/kwall/rules/chnroute")
 
 api.set_default_cbi()
+local HideValue = require("luci.cbi").HideValue
+local s, o
 
-m = Map()
+local m = Map()
 
 m:appendTemplate("/cbi/workspace_tabs", { ws_domain = "overview", ws_active = "basic" })
 m:appendTemplate("/cbi/nodes_listvalue_com")
@@ -46,14 +48,7 @@ if has_singbox then
 	end)
 end
 
-local function resolve_effective_dns_mode(map_obj, sec, node_id)
-	if node_id and node_id ~= "" and map_obj:get(node_id, "protocol") == "_shunt" then
-		return "sing-box"
-	end
-	local cur_dm = map_obj:get(sec, "dns_mode") or ""
-	if cur_dm == "tcp" or cur_dm == "udp" then
-		return cur_dm
-	end
+local function resolve_effective_dns_mode()
 	return has_singbox and "sing-box" or "tcp"
 end
 
@@ -263,7 +258,6 @@ function m.on_before_save(self)
 	local gsec = "@global[0]"
 	local nm = self:get(gsec, "network_mode") or "outbound"
 	local cur_dm = self:get(gsec, "dns_mode") or ""
-	local auto_on = (self:get(gsec, "dns_mode_auto") ~= "0") and cur_dm ~= "tcp" and cur_dm ~= "udp"
 	local nid = self:get(gsec, "node") or ""
 	if self:get(gsec, "enabled") == "1" then
 		local valid_nid = (nid ~= "" and nid ~= "nil") and (nid == "socks_failover" or self:get(nid) ~= nil)
@@ -294,6 +288,9 @@ function m.on_before_save(self)
 			end
 		end
 	end
+	if api.set_mode_override then
+		pcall(api.set_mode_override, "restore")
+	end
 	local is_shunt = (nid ~= "" and self:get(nid, "protocol") == "_shunt")
 
 	-- Synchronize DNS direction & routing defaults automatically when scenario flips
@@ -317,28 +314,32 @@ function m.on_before_save(self)
 				end
 			end
 		end
-		local r_dns = (self:get(gsec, "remote_dns") or "1.1.1.1"):match("^([^,:#]+)")
-		if not r_dns or OVERSEAS_REMOTE_DNS[r_dns] or is_overseas_endpoint(r_dns) then
+		local flipped_to_rh = (prev_network_mode ~= "returnhome")
+		local raw_rdns = api.trim(self:get(gsec, "remote_dns") or "")
+		local r_dns = raw_rdns:match("^([^,:#]+)")
+		if raw_rdns == "" or (flipped_to_rh and (OVERSEAS_REMOTE_DNS[r_dns] or is_overseas_endpoint(r_dns))) then
 			self:set(gsec, "remote_dns", "223.5.5.5")
 		elseif PLAIN_53_INCOMPATIBLE_CN[r_dns] then
 			self:set(gsec, "remote_dns", PLAIN_53_INCOMPATIBLE_CN[r_dns])
 		end
-		local v2p = self:get(gsec, "v2ray_dns_mode") or "doh"
-		local r_dot = self:get(gsec, "remote_dns_dot") or ""
-		if r_dot ~= "" and ((v2p == "quic" and is_doq_unsupported(r_dot, true)) or (v2p ~= "quic" and is_dot_unsupported(r_dot, true))) then
+		local r_dot = api.trim(self:get(gsec, "remote_dns_dot") or "")
+		if flipped_to_rh and r_dot ~= "" and is_overseas_endpoint(r_dot) then
 			self:set(gsec, "remote_dns_dot", "dns.alidns.com,223.5.5.5")
 		end
+		local r_doq = api.trim(self:get(gsec, "remote_dns_doq") or "")
+		if flipped_to_rh and r_doq ~= "" and is_overseas_endpoint(r_doq) then
+			self:set(gsec, "remote_dns_doq", "dns.alidns.com,223.5.5.5")
+		end
 		local r_doh = trim_doh(self:get(gsec, "remote_dns_doh") or "")
-		if is_overseas_doh(r_doh) or (v2p == "http3" and is_doh3_unsupported(r_doh)) then
+		if r_doh == "" or (flipped_to_rh and is_overseas_doh(r_doh)) then
 			self:set(gsec, "remote_dns_doh", "https://223.5.5.5/dns-query")
 		end
 		local d_dns = (self:get(gsec, "direct_dns") or ""):match("^([^,:#]+)")
-		if d_dns and (DOMESTIC_DNS_IPS[d_dns] or is_domestic_endpoint(d_dns)) then
+		if flipped_to_rh and d_dns and (DOMESTIC_DNS_IPS[d_dns] or is_domestic_endpoint(d_dns)) then
 			self:set(gsec, "direct_dns", "1.1.1.1")
 		end
-		local ddm = self:get(gsec, "direct_dns_mode") or ""
 		local d_doh = trim_doh(self:get(gsec, "direct_dns_doh") or "")
-		if is_domestic_doh(d_doh) or (ddm == "http3" and d_doh ~= "" and is_doh3_unsupported(d_doh)) then
+		if flipped_to_rh and is_domestic_doh(d_doh) then
 			self:set(gsec, "direct_dns_doh", "https://1.1.1.1/dns-query")
 		end
 		if prev_network_mode ~= "returnhome" then
@@ -347,8 +348,8 @@ function m.on_before_save(self)
 			end)
 			self:set(gsec, "flush_set", "1")
 		end
-	elseif prev_network_mode == "returnhome" then
-		if not is_shunt then
+	else
+		if prev_network_mode == "returnhome" and not is_shunt then
 			local obp_f = s and s.fields and s.fields["_proxy_preset"]
 			local obp_v = obp_f and obp_f:formvalue(gsec) or nil
 			self:set(gsec, "use_direct_list", "1")
@@ -371,67 +372,48 @@ function m.on_before_save(self)
 				self:set(gsec, "udp_proxy_mode", "proxy")
 			end
 		end
-		local r_dns = (self:get(gsec, "remote_dns") or ""):match("^([^,:#]+)")
-		if not r_dns or DOMESTIC_DNS_IPS[r_dns] or is_domestic_endpoint(r_dns) then
+		local flipped_to_ob = (prev_network_mode == "returnhome")
+		local raw_rdns = api.trim(self:get(gsec, "remote_dns") or "")
+		local r_dns = raw_rdns:match("^([^,:#]+)")
+		if raw_rdns == "" or (flipped_to_ob and (DOMESTIC_DNS_IPS[r_dns] or is_domestic_endpoint(r_dns))) then
 			self:set(gsec, "remote_dns", "1.1.1.1")
 		end
-		local v2p = self:get(gsec, "v2ray_dns_mode") or "doh"
-		local r_dot = self:get(gsec, "remote_dns_dot") or ""
-		if r_dot ~= "" and ((v2p == "quic" and is_doq_unsupported(r_dot, false)) or (v2p ~= "quic" and is_dot_unsupported(r_dot, false))) then
-			self:set(gsec, "remote_dns_dot", (v2p == "quic") and "dns.adguard-dns.com,94.140.14.14" or "1.1.1.1")
+		local r_dot = api.trim(self:get(gsec, "remote_dns_dot") or "")
+		if flipped_to_ob and r_dot ~= "" and is_domestic_endpoint(r_dot) then
+			self:set(gsec, "remote_dns_dot", "1.1.1.1")
+		end
+		local r_doq = api.trim(self:get(gsec, "remote_dns_doq") or "")
+		if flipped_to_ob and r_doq ~= "" and is_domestic_endpoint(r_doq) then
+			self:set(gsec, "remote_dns_doq", "dns.adguard-dns.com,94.140.14.14")
 		end
 		local r_doh = trim_doh(self:get(gsec, "remote_dns_doh") or "")
-		if r_doh == "" or is_domestic_doh(r_doh) or (v2p == "http3" and is_doh3_unsupported(r_doh)) then
+		if r_doh == "" or (flipped_to_ob and is_domestic_doh(r_doh)) then
 			self:set(gsec, "remote_dns_doh", "https://cloudflare-dns.com/dns-query,1.1.1.1")
 		end
 		local d_dns = (self:get(gsec, "direct_dns") or ""):match("^([^,:#]+)")
-		if d_dns and (OVERSEAS_REMOTE_DNS[d_dns] or is_overseas_endpoint(d_dns)) then
+		if flipped_to_ob and d_dns and (OVERSEAS_REMOTE_DNS[d_dns] or is_overseas_endpoint(d_dns)) then
 			self:set(gsec, "direct_dns", "223.5.5.5")
 		end
-		local ddm = self:get(gsec, "direct_dns_mode") or ""
 		local d_doh = trim_doh(self:get(gsec, "direct_dns_doh") or "")
-		if d_doh ~= "" and (is_overseas_doh(d_doh) or (ddm == "http3" and is_doh3_unsupported(d_doh))) then
+		if flipped_to_ob and d_doh ~= "" and is_overseas_doh(d_doh) then
 			self:set(gsec, "direct_dns_doh", "https://223.5.5.5/dns-query")
 		end
-		pcall(function()
-			require("luci.kwall.util_simple_shunt").sync_presets_for_scenario("outbound", false)
-		end)
-		self:set(gsec, "flush_set", "1")
-	else
-		local r_dns = (self:get(gsec, "remote_dns") or ""):match("^([^,:#]+)")
-		if not r_dns or DOMESTIC_DNS_IPS[r_dns] or is_domestic_endpoint(r_dns) then
-			self:set(gsec, "remote_dns", "1.1.1.1")
-		end
-		local v2p = self:get(gsec, "v2ray_dns_mode") or "doh"
-		local r_dot = self:get(gsec, "remote_dns_dot") or ""
-		if r_dot ~= "" and ((v2p == "quic" and is_doq_unsupported(r_dot, false)) or (v2p ~= "quic" and is_dot_unsupported(r_dot, false))) then
-			self:set(gsec, "remote_dns_dot", (v2p == "quic") and "dns.adguard-dns.com,94.140.14.14" or "1.1.1.1")
-		end
-		local r_doh = trim_doh(self:get(gsec, "remote_dns_doh") or "")
-		if r_doh == "" or is_domestic_doh(r_doh) or (v2p == "http3" and is_doh3_unsupported(r_doh)) then
-			self:set(gsec, "remote_dns_doh", "https://cloudflare-dns.com/dns-query,1.1.1.1")
-		end
-		local d_dns = (self:get(gsec, "direct_dns") or ""):match("^([^,:#]+)")
-		if d_dns and (OVERSEAS_REMOTE_DNS[d_dns] or is_overseas_endpoint(d_dns)) then
-			self:set(gsec, "direct_dns", "223.5.5.5")
-		end
-		local ddm = self:get(gsec, "direct_dns_mode") or ""
-		local d_doh = trim_doh(self:get(gsec, "direct_dns_doh") or "")
-		if d_doh ~= "" and (is_overseas_doh(d_doh) or (ddm == "http3" and is_doh3_unsupported(d_doh))) then
-			self:set(gsec, "direct_dns_doh", "https://223.5.5.5/dns-query")
+		if prev_network_mode == "returnhome" then
+			pcall(function()
+				require("luci.kwall.util_simple_shunt").sync_presets_for_scenario("outbound", false)
+			end)
+			self:set(gsec, "flush_set", "1")
 		end
 	end
 
-	if auto_on or is_shunt then
-		local target_dm = resolve_effective_dns_mode(self, gsec, nid)
-		if cur_dm ~= target_dm then
-			self:set(gsec, "dns_mode", target_dm)
-		end
-		if target_dm == "sing-box" then
-			local v2m = self:get(gsec, "v2ray_dns_mode") or ""
-			if v2m == "" then
-				self:set(gsec, "v2ray_dns_mode", "doh")
-			end
+	local target_dm = resolve_effective_dns_mode()
+	if cur_dm ~= target_dm then
+		self:set(gsec, "dns_mode", target_dm)
+	end
+	if target_dm == "sing-box" then
+		local v2m = self:get(gsec, "v2ray_dns_mode") or ""
+		if v2m == "" then
+			self:set(gsec, "v2ray_dns_mode", "doh")
 		end
 	end
 end
@@ -454,19 +436,15 @@ local function add_divider(key, title, desc, is_first, is_raw_html)
 	return d
 end
 
-local simple_takeover_map = {}
 local simple_node_map = {}
 for _, v in ipairs(shunt_list) do
 	simple_node_map[v.id] = true
-	if m:get(v.id, "simple_takeover") ~= "0" then
-		simple_takeover_map[v.id] = true
-	end
 end
 
-local function is_form_simple_takeover(sec)
+local function is_form_shunt_node(sec)
 	local nf = s.fields["node"]
 	local nid = (nf and nf:formvalue(sec)) or m:get(sec, "node") or ""
-	return simple_takeover_map[nid] == true
+	return simple_node_map[nid] == true
 end
 
 ---- Group 1: Main Switch, Outbound Node & Routing Mode
@@ -537,24 +515,15 @@ if has_singbox and #nodes_table > 0 and #normal_list == 0 and #iface_list == 0 t
 	end
 end
 
--- Hidden dependency trackers (must precede dependent options)
-local saved_dns_mode = m:get(s.section, "dns_mode") or ""
-local is_manual_l4_dns = (saved_dns_mode == "tcp" or saved_dns_mode == "udp")
-
-if has_singbox then
-	o = s:option(HideValue, "_node_sel_shunt", "")
-	o:depends({ node = "__always__" })
-end
-
-o = s:option(HideValue, "_node_sel_simple_takeover", "")
+-- Hidden dependency tracker (must precede dependent options)
+o = s:option(HideValue, "_node_sel_shunt", "")
 o:depends({ node = "__always__" })
 
 o = s:option(DummyValue, "_simple_mode_tip", translate("Proxy Routing Preset"))
 o.rawhtml = true
 o.cfgvalue = function()
-	local xml = require "luci.xml"
 	local simple_util = require "luci.kwall.util_simple_shunt"
-	local spl_href = api.url("simple_shunt")
+	local spl_href = api.url("simple_shunt") .. "?tab=rules"
 	local live_url = api.url("live_switch_outbound")
 	local is_rh = api.is_returnhome_mode()
 	local shunt_id = (m:get("simpleshunt") and "simpleshunt") or simple_util.ensure_singleton_shunt()
@@ -606,10 +575,10 @@ o.cfgvalue = function()
 	local slots_html = {}
 	local def_lbl, def_tone = resolve_lbl_and_tone(eff_def)
 	slots_html[#slots_html + 1] = table.concat({
-		'<button type="button" class="pw-bare-btn pw-gs-chip is-def" data-scope="shunt_default" data-rid="" data-cur="', xml.pcdata(eff_def),
-		'" data-title="', xml.pcdata(translate("Default Outbound")), '" onclick="window.pwOpenGsSlotPicker(this)">',
-		'<span class="pw-gs-slot-name">🛡 ', xml.pcdata(translate("Default Outbound")), '</span>',
-		'<span class="pw-gs-slot-val tone-', def_tone, '">', xml.pcdata(def_lbl), ' ▾</span>',
+		'<button type="button" class="pw-bare-btn pw-gs-chip is-def" data-scope="shunt_default" data-rid="" data-cur="', api.pcdata(eff_def),
+		'" data-title="', api.pcdata(translate("Default Outbound")), '" onclick="window.pwOpenGsSlotPicker(this)">',
+		'<span class="pw-gs-slot-name">🛡 ', api.pcdata(translate("Default Outbound")), '</span>',
+		'<span class="pw-gs-slot-val tone-', def_tone, '">', api.pcdata(def_lbl), ' ▾</span>',
 		'</button>'
 	})
 
@@ -620,10 +589,10 @@ o.cfgvalue = function()
 			local rlbl, rtone = resolve_lbl_and_tone(rnode)
 			local rmk = r.remarks or rid
 			slots_html[#slots_html + 1] = table.concat({
-				'<button type="button" class="pw-bare-btn pw-gs-chip" data-scope="shunt_rule" data-rid="', xml.pcdata(rid),
-				'" data-cur="', xml.pcdata(rnode), '" data-title="', xml.pcdata(rmk), '" onclick="window.pwOpenGsSlotPicker(this)">',
-				'<span class="pw-gs-slot-name">', xml.pcdata(rmk), '</span>',
-				'<span class="pw-gs-slot-val tone-', rtone, '">', xml.pcdata(rlbl), ' ▾</span>',
+				'<button type="button" class="pw-bare-btn pw-gs-chip" data-scope="shunt_rule" data-rid="', api.pcdata(rid),
+				'" data-cur="', api.pcdata(rnode), '" data-title="', api.pcdata(rmk), '" onclick="window.pwOpenGsSlotPicker(this)">',
+				'<span class="pw-gs-slot-name">', api.pcdata(rmk), '</span>',
+				'<span class="pw-gs-slot-val tone-', rtone, '">', api.pcdata(rlbl), ' ▾</span>',
 				'</button>'
 			})
 		end
@@ -659,10 +628,10 @@ o.cfgvalue = function()
 			.pw-gs-pop-item.is-sel { background: #2563eb; color: #ffffff; font-weight: 700; }
 		</style>]],
 		'<div class="pw-gs-card">',
-		'<div class="pw-gs-head"><div><b>', xml.pcdata(translate("Simple Shunt Takeover Active")), '</b>：',
-		xml.pcdata(translate("Click any shunt slot below to hot-switch its outbound immediately without leaving Basic Settings.")),
+		'<div class="pw-gs-head"><div><b>', api.pcdata(translate("Simple Shunt Takeover Active")), '</b>：',
+		api.pcdata(translate("Click any shunt slot below to hot-switch its outbound immediately without leaving Basic Settings.")),
 		' <span id="pw_gs_live_toast" class="pw-pill pw-pill-green" style="display:none;font-size:11px;margin-left:4px;"></span></div>',
-		'<a href="', spl_href, '" style="font-weight:600;text-decoration:underline;white-space:nowrap;">', xml.pcdata(translate("Open Simple Shunt")), ' →</a></div>',
+		'<a href="', spl_href, '" style="font-weight:600;text-decoration:underline;white-space:nowrap;">', api.pcdata(translate("Open Simple Shunt")), ' →</a></div>',
 		'<div class="pw-gs-grid">', table.concat(slots_html, ""), '</div>',
 		'</div>',
 		'<script type="text/javascript">(function(){',
@@ -685,7 +654,7 @@ o.cfgvalue = function()
 		'  var tSpan = document.createElement("span"); tSpan.textContent = title;',
 		'  var xBtn = document.createElement("button"); xBtn.type = "button"; xBtn.className = "pw-bare-btn"; xBtn.style.cssText = "cursor:pointer;opacity:0.7;padding:0 4px;"; xBtn.textContent = "✕"; xBtn.onclick = closePop;',
 		'  topRow.appendChild(tSpan); topRow.appendChild(xBtn); hdr.appendChild(topRow);',
-		'  var inp = document.createElement("input"); inp.type = "search"; inp.className = "cbi-input-text"; inp.style.cssText = "width:100%!important;margin:0!important;padding:4px 8px;font-size:12px;box-sizing:border-box;"; inp.placeholder = "🔍 ', xml.pcdata(translate("Filter outbound or node...")), '";',
+		'  var inp = document.createElement("input"); inp.type = "search"; inp.className = "cbi-input-text"; inp.style.cssText = "width:100%!important;margin:0!important;padding:4px 8px;font-size:12px;box-sizing:border-box;"; inp.placeholder = "🔍 ', api.pcdata(translate("Filter outbound or node...")), '";',
 		'  hdr.appendChild(inp); pop.appendChild(hdr);',
 		'  var listEl = document.createElement("div"); listEl.className = "pw-gs-pop-list"; pop.appendChild(listEl);',
 		'  function renderList(q){',
@@ -727,7 +696,7 @@ o.cfgvalue = function()
 		'})();</script>'
 	})
 end
-o:depends("_node_sel_simple_takeover", "1")
+o:depends("_node_sel_shunt", "1")
 
 local function detect_proxy_preset(sec)
 	local chn = (has_chnlist or has_chnroute) and (m:get(sec, "chn_list") or "direct") or "0"
@@ -757,12 +726,12 @@ if has_chnlist or has_chnroute then
 	o:value("returnhome_chn", translate("Mainland China Only (Recommended)"))
 end
 o:value("returnhome_global", translate("Global Return-to-China"))
-o:depends({ _node_sel_simple_takeover = "", network_mode = "returnhome" })
+o:depends({ _node_sel_shunt = "", network_mode = "returnhome" })
 o.cfgvalue = function(self, section)
 	return detect_returnhome_preset(section)
 end
 o.write = function(self, section, value)
-	if is_form_simple_takeover(section) then return end
+	if is_form_shunt_node(section) then return end
 	local nm_f = s.fields["network_mode"]
 	if nm_f and nm_f:formvalue(section) ~= "returnhome" then return end
 	local prev_p = self:cfgvalue(section)
@@ -797,12 +766,12 @@ if has_gfwlist then
 	o:value("gfwlist", translate("GFW List Only"))
 end
 o:value("global", translate("Global Proxy"))
-o:depends({ _node_sel_simple_takeover = "", network_mode = "outbound" })
+o:depends({ _node_sel_shunt = "", network_mode = "outbound" })
 o.cfgvalue = function(self, section)
 	return detect_proxy_preset(section)
 end
 o.write = function(self, section, value)
-	if is_form_simple_takeover(section) then return end
+	if is_form_shunt_node(section) then return end
 	local nm_f = s.fields["network_mode"]
 	if nm_f and nm_f:formvalue(section) == "returnhome" then return end
 	local prev_p = self:cfgvalue(section)
@@ -856,9 +825,6 @@ local function get_active_remote_proto_class(sec)
 	if not has_singbox then
 		return "l4"
 	end
-	if is_manual_l4_dns and not is_active_form_shunt(sec) then
-		return "l4"
-	end
 	local vf = s.fields["v2ray_dns_mode"]
 	local vp = (vf and vf:formvalue(sec)) or m:get(sec, "v2ray_dns_mode") or "doh"
 	if vp == "tcp" or vp == "udp" then
@@ -880,7 +846,7 @@ local function get_active_direct_proto_class(sec)
 		return "l4"
 	elseif dp == "http3" and has_singbox then
 		return "http3"
-	elseif (dp == "doh" or dp == "http3") and has_singbox then
+	elseif dp == "doh" and has_singbox then
 		return "doh"
 	end
 	return ""
@@ -897,27 +863,13 @@ if has_singbox then
 		o:value("tls", "TLS(DoT)")
 		o:value("quic", "QUIC(DoQ)")
 	end
-	if is_manual_l4_dns then
-		o:depends("_node_sel_shunt", "1")
-	end
 end
-
-local l4_locked_desc = is_manual_l4_dns and string.format('%s (<a href="%s" style="text-decoration:underline;">%s</a>)',
-	translatef("Requery DNS By %s", saved_dns_mode:upper()),
-	api.url("other") .. "?tab=adv",
-	translate("Other Settings")) or nil
 
 -- 1A. Outbound Remote DNS: Plain TCP / UDP (Port 53)
 local function bind_remote_l4_depends(opt, nm_val)
 	if has_singbox then
-		if is_manual_l4_dns then
-			opt:depends({ network_mode = nm_val, _node_sel_shunt = "" })
-			opt:depends({ network_mode = nm_val, _node_sel_shunt = "1", v2ray_dns_mode = "tcp" })
-			opt:depends({ network_mode = nm_val, _node_sel_shunt = "1", v2ray_dns_mode = "udp" })
-		else
-			opt:depends({ network_mode = nm_val, v2ray_dns_mode = "tcp" })
-			opt:depends({ network_mode = nm_val, v2ray_dns_mode = "udp" })
-		end
+		opt:depends({ network_mode = nm_val, v2ray_dns_mode = "tcp" })
+		opt:depends({ network_mode = nm_val, v2ray_dns_mode = "udp" })
 	else
 		opt:depends({ network_mode = nm_val })
 	end
@@ -927,15 +879,14 @@ o = s:option(Value, "_remote_dns_ob_l4", translate("Remote DNS"))
 o.forcewrite = true
 o.validate = l4_dns_validate
 o.default = "1.1.1.1"
-if l4_locked_desc then o.description = l4_locked_desc end
 o:value("1.1.1.1", "1.1.1.1 (Cloudflare)")
-o:value("1.1.1.2", "1.1.1.2 (Cloudflare-Security)")
+o:value("1.1.1.2", translate("1.1.1.2 (Cloudflare-Security)"))
 o:value("8.8.8.8", "8.8.8.8 (Google)")
-o:value("8.8.4.4", "8.8.4.4 (Google-Backup)")
+o:value("8.8.4.4", translate("8.8.4.4 (Google-Backup)"))
 o:value("9.9.9.9", "9.9.9.9 (Quad9)")
-o:value("149.112.112.112", "149.112.112.112 (Quad9-Backup)")
+o:value("149.112.112.112", translate("149.112.112.112 (Quad9-Backup)"))
 o:value("208.67.222.222", "208.67.222.222 (OpenDNS)")
-o:value("208.67.220.220", "208.67.220.220 (OpenDNS-Backup)")
+o:value("208.67.220.220", translate("208.67.220.220 (OpenDNS-Backup)"))
 o:value("94.140.14.14", "94.140.14.14 (AdGuard)")
 bind_remote_l4_depends(o, "outbound")
 o.cfgvalue = function(self, section)
@@ -958,11 +909,10 @@ o = s:option(Value, "_remote_dns_rh_l4", translate("Remote DNS"))
 o.forcewrite = true
 o.validate = l4_dns_validate
 o.default = "223.5.5.5"
-if l4_locked_desc then o.description = l4_locked_desc end
-o:value("223.5.5.5", "223.5.5.5 (AliDNS)")
-o:value("223.6.6.6", "223.6.6.6 (AliDNS-Backup)")
-o:value("119.29.29.29", "119.29.29.29 (DNSPod)")
-o:value("180.184.1.1", "180.184.1.1 (Volcengine)")
+o:value("223.5.5.5", translate("223.5.5.5 (AliDNS)"))
+o:value("223.6.6.6", translate("223.6.6.6 (AliDNS-Backup)"))
+o:value("119.29.29.29", translate("119.29.29.29 (DNSPod)"))
+o:value("180.184.1.1", translate("180.184.1.1 (Volcengine)"))
 o:value("114.114.114.114", "114.114.114.114 (114DNS)")
 bind_remote_l4_depends(o, "returnhome")
 o.cfgvalue = function(self, section)
@@ -988,20 +938,16 @@ if allow_sb_ext_proto then
 o.forcewrite = true
 	o.description = translate("Format: Host[:Port][,IP] or IP[:Port] (optional IP avoids bootstrap DNS lookup)")
 	o:value("1.1.1.1", "1.1.1.1 (Cloudflare)")
-	o:value("1.1.1.2", "1.1.1.2 (Cloudflare-Security)")
+	o:value("1.1.1.2", translate("1.1.1.2 (Cloudflare-Security)"))
 	o:value("8.8.8.8", "8.8.8.8 (Google)")
-	o:value("8.8.4.4", "8.8.4.4 (Google-Backup)")
+	o:value("8.8.4.4", translate("8.8.4.4 (Google-Backup)"))
 	o:value("9.9.9.9", "9.9.9.9 (Quad9)")
 	o:value("dns.adguard-dns.com,94.140.14.14", "dns.adguard-dns.com (AdGuard)")
-	o:value("unfiltered.adguard-dns.com,94.140.14.140", "unfiltered.adguard-dns.com (AdGuard-Unfiltered)")
+	o:value("unfiltered.adguard-dns.com,94.140.14.140", translate("unfiltered.adguard-dns.com (AdGuard-Unfiltered)"))
 	o:value("dns.opendns.com,208.67.222.222", "dns.opendns.com (OpenDNS)")
 	o.default = o.keylist[1]
 	o.validate = dot_doq_validate
-	if is_manual_l4_dns then
-		o:depends({ network_mode = "outbound", _node_sel_shunt = "1", v2ray_dns_mode = "tls" })
-	else
-		o:depends({ network_mode = "outbound", v2ray_dns_mode = "tls" })
-	end
+	o:depends({ network_mode = "outbound", v2ray_dns_mode = "tls" })
 	o.cfgvalue = function(self, section)
 		local v = api.trim(m:get(section, "remote_dns_dot") or m:get(section, "remote_dns") or "")
 		if is_dot_unsupported(v, false) then
@@ -1021,18 +967,14 @@ o.forcewrite = true
 	o = s:option(Value, "_remote_dns_rh_tls", translate("Remote DNS (DoT)"))
 o.forcewrite = true
 	o.description = translate("Format: Host[:Port][,IP] or IP[:Port] (optional IP avoids bootstrap DNS lookup)")
-	o:value("dns.alidns.com,223.5.5.5", "dns.alidns.com (AliDNS · 223.5.5.5)")
-	o:value("dns.alidns.com,223.6.6.6", "dns.alidns.com (AliDNS-Backup · 223.6.6.6)")
-	o:value("dot.pub,1.12.12.12", "dot.pub (DNSPod · 1.12.12.12)")
-	o:value("dot.pub,120.53.53.53", "dot.pub (DNSPod-Backup · 120.53.53.53)")
+	o:value("dns.alidns.com,223.5.5.5", translate("dns.alidns.com (AliDNS · 223.5.5.5)"))
+	o:value("dns.alidns.com,223.6.6.6", translate("dns.alidns.com (AliDNS-Backup · 223.6.6.6)"))
+	o:value("dot.pub,1.12.12.12", translate("dot.pub (DNSPod · 1.12.12.12)"))
+	o:value("dot.pub,120.53.53.53", translate("dot.pub (DNSPod-Backup · 120.53.53.53)"))
 	o:value("dot.360.cn,101.226.4.6", "dot.360.cn (360DNS · 101.226.4.6)")
 	o.default = o.keylist[1]
 	o.validate = dot_doq_validate
-	if is_manual_l4_dns then
-		o:depends({ network_mode = "returnhome", _node_sel_shunt = "1", v2ray_dns_mode = "tls" })
-	else
-		o:depends({ network_mode = "returnhome", v2ray_dns_mode = "tls" })
-	end
+	o:depends({ network_mode = "returnhome", v2ray_dns_mode = "tls" })
 	o.cfgvalue = function(self, section)
 		local v = api.trim(m:get(section, "remote_dns_dot") or m:get(section, "remote_dns") or "")
 		if v == "223.5.5.5" then return "dns.alidns.com,223.5.5.5" end
@@ -1055,27 +997,45 @@ o.forcewrite = true
 o.forcewrite = true
 	o.description = translate("Format: Host[:Port][,IP] or IP[:Port] (optional IP avoids bootstrap DNS lookup)")
 	o:value("dns.adguard-dns.com,94.140.14.14", "dns.adguard-dns.com (AdGuard)")
-	o:value("unfiltered.adguard-dns.com,94.140.14.140", "unfiltered.adguard-dns.com (AdGuard-Unfiltered)")
-	o:value("p0.freedns.controld.com,76.76.2.11", "p0.freedns.controld.com (Control D-Unfiltered)")
-	o:value("p2.freedns.controld.com,76.76.2.11", "p2.freedns.controld.com (Control D-NoAds)")
+	o:value("unfiltered.adguard-dns.com,94.140.14.140", translate("unfiltered.adguard-dns.com (AdGuard-Unfiltered)"))
+	o:value("p0.freedns.controld.com,76.76.2.11", translate("p0.freedns.controld.com (Control D-Unfiltered)"))
+	o:value("p2.freedns.controld.com,76.76.2.11", translate("p2.freedns.controld.com (Control D-NoAds)"))
 	o.default = o.keylist[1]
 	o.validate = dot_doq_validate
-	if is_manual_l4_dns then
-		o:depends({ network_mode = "outbound", _node_sel_shunt = "1", v2ray_dns_mode = "quic" })
-	else
-		o:depends({ network_mode = "outbound", v2ray_dns_mode = "quic" })
+	o:depends({ network_mode = "outbound", v2ray_dns_mode = "quic" })
+	local LEGACY_DOT_ONLY_DEFAULTS = {
+		["1.1.1.1"] = true, ["1.0.0.1"] = true, ["one.one.one.one"] = true, ["cloudflare-dns.com"] = true,
+		["8.8.8.8"] = true, ["8.8.4.4"] = true, ["dns.google"] = true,
+		["9.9.9.9"] = true, ["149.112.112.112"] = true, ["dns.quad9.net"] = true,
+		["208.67.222.222"] = true, ["208.67.220.220"] = true, ["dns.opendns.com"] = true,
+		["1.12.12.12"] = true, ["120.53.53.53"] = true, ["dot.pub"] = true, ["doh.pub"] = true,
+		["119.29.29.29"] = true, ["114.114.114.114"] = true, ["180.184.1.1"] = true,
+	}
+	local function read_saved_doq_with_legacy_inherit(section)
+		local v = api.trim(m:get(section, "remote_dns_doq") or "")
+		if v ~= "" then return v end
+		if (m:get(section, "v2ray_dns_mode") or "") == "quic" then
+			local leg = api.trim(m:get(section, "remote_dns_dot") or "")
+			local h = (leg:match("^([^,:#]+)") or ""):lower()
+			if leg ~= "" and not LEGACY_DOT_ONLY_DEFAULTS[h] then
+				return leg
+			end
+		end
+		return ""
 	end
 	o.cfgvalue = function(self, section)
-		local v = api.trim(m:get(section, "remote_dns_dot") or "")
-		if is_doq_unsupported(v, false) then
+		local v = read_saved_doq_with_legacy_inherit(section)
+		if v == "94.140.14.14" then return "dns.adguard-dns.com,94.140.14.14" end
+		if v == "94.140.14.140" then return "unfiltered.adguard-dns.com,94.140.14.140" end
+		if v == "" or (get_active_form_scenario(section) ~= "outbound" and is_domestic_endpoint(v)) then
 			return self.default
 		end
 		return v
 	end
 	o.write = function(self, section, value)
 		if get_active_form_scenario(section) ~= "outbound" or get_active_remote_proto_class(section) ~= "quic" then return end
-		if m:get(section, "remote_dns_dot") ~= value then self.map.changed = true end
-		m:set(section, "remote_dns_dot", value)
+		if m:get(section, "remote_dns_doq") ~= value then self.map.changed = true end
+		m:set(section, "remote_dns_doq", value)
 		m:set(section, "remote_dns", dot_to_plain_ip(value, false))
 	end
 	o.remove = function() end
@@ -1084,26 +1044,24 @@ o.forcewrite = true
 	o = s:option(Value, "_remote_dns_rh_quic", translate("Remote DNS (DoQ)"))
 o.forcewrite = true
 	o.description = translate("Format: Host[:Port][,IP] or IP[:Port] (optional IP avoids bootstrap DNS lookup)")
-	o:value("dns.alidns.com,223.5.5.5", "dns.alidns.com (AliDNS · 223.5.5.5)")
-	o:value("dns.alidns.com,223.6.6.6", "dns.alidns.com (AliDNS-Backup · 223.6.6.6)")
+	o:value("dns.alidns.com,223.5.5.5", translate("dns.alidns.com (AliDNS · 223.5.5.5)"))
+	o:value("dns.alidns.com,223.6.6.6", translate("dns.alidns.com (AliDNS-Backup · 223.6.6.6)"))
 	o.default = o.keylist[1]
 	o.validate = dot_doq_validate
-	if is_manual_l4_dns then
-		o:depends({ network_mode = "returnhome", _node_sel_shunt = "1", v2ray_dns_mode = "quic" })
-	else
-		o:depends({ network_mode = "returnhome", v2ray_dns_mode = "quic" })
-	end
+	o:depends({ network_mode = "returnhome", v2ray_dns_mode = "quic" })
 	o.cfgvalue = function(self, section)
-		local v = api.trim(m:get(section, "remote_dns_dot") or "")
-		if is_doq_unsupported(v, true) then
+		local v = read_saved_doq_with_legacy_inherit(section)
+		if v == "223.5.5.5" then return "dns.alidns.com,223.5.5.5" end
+		if v == "223.6.6.6" then return "dns.alidns.com,223.6.6.6" end
+		if v == "" or (get_active_form_scenario(section) ~= "returnhome" and is_overseas_endpoint(v)) then
 			return self.default
 		end
 		return v
 	end
 	o.write = function(self, section, value)
 		if get_active_form_scenario(section) ~= "returnhome" or get_active_remote_proto_class(section) ~= "quic" then return end
-		if m:get(section, "remote_dns_dot") ~= value then self.map.changed = true end
-		m:set(section, "remote_dns_dot", value)
+		if m:get(section, "remote_dns_doq") ~= value then self.map.changed = true end
+		m:set(section, "remote_dns_doq", value)
 		m:set(section, "remote_dns", dot_to_plain_ip(value, true))
 	end
 	o.remove = function() end
@@ -1114,24 +1072,20 @@ if has_singbox then
 	o = s:option(Value, "_remote_doh_ob", translate("Remote DNS DoH"))
 o.forcewrite = true
 	o.description = translate("Format: URL[,IP] (optional IP to map the domain in the URL)")
-	o:value("https://cloudflare-dns.com/dns-query,1.1.1.1", "cloudflare-dns.com (Cloudflare · Domain SNI)")
-	o:value("https://dns.google/dns-query,8.8.8.8", "dns.google (Google · Domain SNI)")
-	o:value("https://dns.quad9.net/dns-query,9.9.9.9", "dns.quad9.net (Quad9 · Domain SNI)")
+	o:value("https://cloudflare-dns.com/dns-query,1.1.1.1", translate("cloudflare-dns.com (Cloudflare · Domain SNI)"))
+	o:value("https://dns.google/dns-query,8.8.8.8", translate("dns.google (Google · Domain SNI)"))
+	o:value("https://dns.quad9.net/dns-query,9.9.9.9", translate("dns.quad9.net (Quad9 · Domain SNI)"))
 	o:value("https://1.1.1.1/dns-query", "1.1.1.1 (Cloudflare)")
-	o:value("https://1.1.1.2/dns-query", "1.1.1.2 (Cloudflare-Security)")
+	o:value("https://1.1.1.2/dns-query", translate("1.1.1.2 (Cloudflare-Security)"))
 	o:value("https://8.8.8.8/dns-query", "8.8.8.8 (Google)")
-	o:value("https://8.8.4.4/dns-query", "8.8.4.4 (Google-Backup)")
+	o:value("https://8.8.4.4/dns-query", translate("8.8.4.4 (Google-Backup)"))
 	o:value("https://9.9.9.9/dns-query", "9.9.9.9 (Quad9)")
 	o:value("https://dns.adguard-dns.com/dns-query,94.140.14.14", "dns.adguard-dns.com (AdGuard)")
-	o:value("https://unfiltered.adguard-dns.com/dns-query,94.140.14.140", "unfiltered.adguard-dns.com (AdGuard-Unfiltered)")
+	o:value("https://unfiltered.adguard-dns.com/dns-query,94.140.14.140", translate("unfiltered.adguard-dns.com (AdGuard-Unfiltered)"))
 	o:value("https://doh.opendns.com/dns-query,146.112.41.2", "doh.opendns.com (OpenDNS)")
 	o.default = o.keylist[1]
 	o.validate = doh_validate
-	if is_manual_l4_dns then
-		o:depends({ network_mode = "outbound", _node_sel_shunt = "1", v2ray_dns_mode = "doh" })
-	else
-		o:depends({ network_mode = "outbound", v2ray_dns_mode = "doh" })
-	end
+	o:depends({ network_mode = "outbound", v2ray_dns_mode = "doh" })
 	o.cfgvalue = function(self, section)
 		local v = trim_doh(m:get(section, "remote_dns_doh") or "")
 		if v == "" or is_domestic_doh(v) then
@@ -1151,18 +1105,14 @@ o.forcewrite = true
 	o = s:option(Value, "_remote_doh_rh", translate("Remote DNS DoH"))
 o.forcewrite = true
 	o.description = translate("Format: URL[,IP] (optional IP to map the domain in the URL)")
-	o:value("https://223.5.5.5/dns-query", "223.5.5.5 (AliDNS)")
-	o:value("https://223.6.6.6/dns-query", "223.6.6.6 (AliDNS-Backup)")
-	o:value("https://1.12.12.12/dns-query", "1.12.12.12 (DNSPod)")
-	o:value("https://120.53.53.53/dns-query", "120.53.53.53 (DNSPod-Backup)")
+	o:value("https://223.5.5.5/dns-query", translate("223.5.5.5 (AliDNS)"))
+	o:value("https://223.6.6.6/dns-query", translate("223.6.6.6 (AliDNS-Backup)"))
+	o:value("https://1.12.12.12/dns-query", translate("1.12.12.12 (DNSPod)"))
+	o:value("https://120.53.53.53/dns-query", translate("120.53.53.53 (DNSPod-Backup)"))
 	o:value("https://doh.360.cn/dns-query,101.226.4.6", "doh.360.cn (360DNS)")
 	o.default = o.keylist[1]
 	o.validate = doh_validate
-	if is_manual_l4_dns then
-		o:depends({ network_mode = "returnhome", _node_sel_shunt = "1", v2ray_dns_mode = "doh" })
-	else
-		o:depends({ network_mode = "returnhome", v2ray_dns_mode = "doh" })
-	end
+	o:depends({ network_mode = "returnhome", v2ray_dns_mode = "doh" })
 	o.cfgvalue = function(self, section)
 		local v = trim_doh(m:get(section, "remote_dns_doh") or "")
 		if v == "" or is_overseas_doh(v) then
@@ -1186,21 +1136,17 @@ o.forcewrite = true
 		o:value("https://cloudflare-dns.com/dns-query,1.1.1.1", "cloudflare-dns.com (Cloudflare · HTTP/3)")
 		o:value("https://dns.google/dns-query,8.8.8.8", "dns.google (Google · HTTP/3)")
 		o:value("https://1.1.1.1/dns-query", "1.1.1.1 (Cloudflare · HTTP/3)")
-		o:value("https://1.1.1.2/dns-query", "1.1.1.2 (Cloudflare-Security · HTTP/3)")
+		o:value("https://1.1.1.2/dns-query", translate("1.1.1.2 (Cloudflare-Security · HTTP/3)"))
 		o:value("https://8.8.8.8/dns-query", "8.8.8.8 (Google · HTTP/3)")
-		o:value("https://8.8.4.4/dns-query", "8.8.4.4 (Google-Backup · HTTP/3)")
+		o:value("https://8.8.4.4/dns-query", translate("8.8.4.4 (Google-Backup · HTTP/3)"))
 		o:value("https://dns.adguard-dns.com/dns-query,94.140.14.14", "dns.adguard-dns.com (AdGuard · HTTP/3)")
-		o:value("https://unfiltered.adguard-dns.com/dns-query,94.140.14.140", "unfiltered.adguard-dns.com (AdGuard-Unfiltered · HTTP/3)")
+		o:value("https://unfiltered.adguard-dns.com/dns-query,94.140.14.140", translate("unfiltered.adguard-dns.com (AdGuard-Unfiltered · HTTP/3)"))
 		o.default = o.keylist[1]
 		o.validate = doh_validate
-		if is_manual_l4_dns then
-			o:depends({ network_mode = "outbound", _node_sel_shunt = "1", v2ray_dns_mode = "http3" })
-		else
-			o:depends({ network_mode = "outbound", v2ray_dns_mode = "http3" })
-		end
+		o:depends({ network_mode = "outbound", v2ray_dns_mode = "http3" })
 		o.cfgvalue = function(self, section)
 			local v = trim_doh(m:get(section, "remote_dns_doh") or "")
-			if v == "" or is_domestic_doh(v) or is_doh3_unsupported(v) then
+			if v == "" or (get_active_form_scenario(section) ~= "outbound" and is_domestic_doh(v)) then
 				return self.default
 			end
 			return v
@@ -1217,19 +1163,15 @@ o.forcewrite = true
 		o = s:option(Value, "_remote_doh3_rh", translate("Remote DNS DoH"))
 o.forcewrite = true
 		o.description = translate("Format: URL[,IP] (optional IP to map the domain in the URL)")
-		o:value("https://223.5.5.5/dns-query", "223.5.5.5 (AliDNS · HTTP/3)")
-		o:value("https://223.6.6.6/dns-query", "223.6.6.6 (AliDNS-Backup · HTTP/3)")
-		o:value("https://dns.alidns.com/dns-query,223.5.5.5", "dns.alidns.com (AliDNS · HTTP/3)")
+		o:value("https://223.5.5.5/dns-query", translate("223.5.5.5 (AliDNS · HTTP/3)"))
+		o:value("https://223.6.6.6/dns-query", translate("223.6.6.6 (AliDNS-Backup · HTTP/3)"))
+		o:value("https://dns.alidns.com/dns-query,223.5.5.5", translate("dns.alidns.com (AliDNS · HTTP/3)"))
 		o.default = o.keylist[1]
 		o.validate = doh_validate
-		if is_manual_l4_dns then
-			o:depends({ network_mode = "returnhome", _node_sel_shunt = "1", v2ray_dns_mode = "http3" })
-		else
-			o:depends({ network_mode = "returnhome", v2ray_dns_mode = "http3" })
-		end
+		o:depends({ network_mode = "returnhome", v2ray_dns_mode = "http3" })
 		o.cfgvalue = function(self, section)
 			local v = trim_doh(m:get(section, "remote_dns_doh") or "")
-			if v == "" or is_overseas_doh(v) or is_doh3_unsupported(v) then
+			if v == "" or (get_active_form_scenario(section) ~= "returnhome" and is_overseas_doh(v)) then
 				return self.default
 			end
 			return v
@@ -1253,8 +1195,6 @@ o:value("udp", translatef("Requery DNS By %s", "UDP"))
 o:value("tcp", translatef("Requery DNS By %s", "TCP"))
 if has_singbox then
 	o:value("doh", translatef("Requery DNS By %s", "DoH"))
-end
-if has_singbox then
 	o:value("http3", translatef("Requery DNS By %s", "HTTP3(DoH3)"))
 end
 
@@ -1263,10 +1203,10 @@ o = s:option(Value, "_direct_dns_ob_l4", translate("Direct DNS"))
 o.forcewrite = true
 o.validate = l4_dns_validate
 o.default = "223.5.5.5"
-o:value("223.5.5.5", "223.5.5.5 (AliDNS)")
-o:value("223.6.6.6", "223.6.6.6 (AliDNS-Backup)")
-o:value("119.29.29.29", "119.29.29.29 (DNSPod)")
-o:value("180.184.1.1", "180.184.1.1 (Volcengine)")
+o:value("223.5.5.5", translate("223.5.5.5 (AliDNS)"))
+o:value("223.6.6.6", translate("223.6.6.6 (AliDNS-Backup)"))
+o:value("119.29.29.29", translate("119.29.29.29 (DNSPod)"))
+o:value("180.184.1.1", translate("180.184.1.1 (Volcengine)"))
 o:value("114.114.114.114", "114.114.114.114 (114DNS)")
 o:depends({ network_mode = "outbound", direct_dns_mode = "udp" })
 o:depends({ network_mode = "outbound", direct_dns_mode = "tcp" })
@@ -1293,9 +1233,9 @@ o.forcewrite = true
 o.validate = l4_dns_validate
 o.default = "1.1.1.1"
 o:value("1.1.1.1", "1.1.1.1 (Cloudflare)")
-o:value("1.1.1.2", "1.1.1.2 (Cloudflare-Security)")
+o:value("1.1.1.2", translate("1.1.1.2 (Cloudflare-Security)"))
 o:value("8.8.8.8", "8.8.8.8 (Google)")
-o:value("8.8.4.4", "8.8.4.4 (Google-Backup)")
+o:value("8.8.4.4", translate("8.8.4.4 (Google-Backup)"))
 o:value("9.9.9.9", "9.9.9.9 (Quad9)")
 o:value("208.67.222.222", "208.67.222.222 (OpenDNS)")
 o:value("94.140.14.14", "94.140.14.14 (AdGuard)")
@@ -1321,10 +1261,10 @@ if has_singbox then
 	o = s:option(Value, "_direct_doh_ob", translate("Direct DNS DoH"))
 o.forcewrite = true
 	o.description = translate("Format: URL[,IP] (optional IP to map the domain in the URL)")
-	o:value("https://223.5.5.5/dns-query", "223.5.5.5 (AliDNS)")
-	o:value("https://223.6.6.6/dns-query", "223.6.6.6 (AliDNS-Backup)")
-	o:value("https://1.12.12.12/dns-query", "1.12.12.12 (DNSPod)")
-	o:value("https://120.53.53.53/dns-query", "120.53.53.53 (DNSPod-Backup)")
+	o:value("https://223.5.5.5/dns-query", translate("223.5.5.5 (AliDNS)"))
+	o:value("https://223.6.6.6/dns-query", translate("223.6.6.6 (AliDNS-Backup)"))
+	o:value("https://1.12.12.12/dns-query", translate("1.12.12.12 (DNSPod)"))
+	o:value("https://120.53.53.53/dns-query", translate("120.53.53.53 (DNSPod-Backup)"))
 	o:value("https://doh.360.cn/dns-query,101.226.4.6", "doh.360.cn (360DNS)")
 	o.default = o.keylist[1]
 	o.validate = doh_validate
@@ -1349,7 +1289,7 @@ o.forcewrite = true
 o.forcewrite = true
 	o.description = translate("Format: URL[,IP] (optional IP to map the domain in the URL)")
 	o:value("https://1.1.1.1/dns-query", "1.1.1.1 (Cloudflare)")
-	o:value("https://1.1.1.2/dns-query", "1.1.1.2 (Cloudflare-Security)")
+	o:value("https://1.1.1.2/dns-query", translate("1.1.1.2 (Cloudflare-Security)"))
 	o:value("https://8.8.8.8/dns-query", "8.8.8.8 (Google)")
 	o:value("https://9.9.9.9/dns-query", "9.9.9.9 (Quad9)")
 	o:value("https://dns.adguard-dns.com/dns-query,94.140.14.14", "dns.adguard-dns.com (AdGuard)")
@@ -1371,22 +1311,20 @@ o.forcewrite = true
 		m:set(section, "direct_dns_doh", value)
 	end
 	o.remove = function() end
-end
 
-if has_singbox then
 	-- 8A. Outbound Direct DNS: HTTP3 / DoH3 (AliDNS Native H3 Only)
 	o = s:option(Value, "_direct_doh3_ob", translate("Direct DNS DoH"))
 o.forcewrite = true
 	o.description = translate("Format: URL[,IP] (optional IP to map the domain in the URL)")
-	o:value("https://223.5.5.5/dns-query", "223.5.5.5 (AliDNS · HTTP/3)")
-	o:value("https://223.6.6.6/dns-query", "223.6.6.6 (AliDNS-Backup · HTTP/3)")
-	o:value("https://dns.alidns.com/dns-query,223.5.5.5", "dns.alidns.com (AliDNS · HTTP/3)")
+	o:value("https://223.5.5.5/dns-query", translate("223.5.5.5 (AliDNS · HTTP/3)"))
+	o:value("https://223.6.6.6/dns-query", translate("223.6.6.6 (AliDNS-Backup · HTTP/3)"))
+	o:value("https://dns.alidns.com/dns-query,223.5.5.5", translate("dns.alidns.com (AliDNS · HTTP/3)"))
 	o.default = o.keylist[1]
 	o.validate = doh_validate
 	o:depends({ network_mode = "outbound", direct_dns_mode = "http3" })
 	o.cfgvalue = function(self, section)
 		local v = trim_doh(m:get(section, "direct_dns_doh") or "")
-		if v == "" or is_overseas_doh(v) or is_doh3_unsupported(v) then
+		if v == "" or (get_active_form_scenario(section) ~= "returnhome" and is_overseas_doh(v)) then
 			return self.default
 		end
 		return v
@@ -1404,7 +1342,7 @@ o.forcewrite = true
 o.forcewrite = true
 	o.description = translate("Format: URL[,IP] (optional IP to map the domain in the URL)")
 	o:value("https://1.1.1.1/dns-query", "1.1.1.1 (Cloudflare · HTTP/3)")
-	o:value("https://1.1.1.2/dns-query", "1.1.1.2 (Cloudflare-Security · HTTP/3)")
+	o:value("https://1.1.1.2/dns-query", translate("1.1.1.2 (Cloudflare-Security · HTTP/3)"))
 	o:value("https://8.8.8.8/dns-query", "8.8.8.8 (Google · HTTP/3)")
 	o:value("https://dns.adguard-dns.com/dns-query,94.140.14.14", "dns.adguard-dns.com (AdGuard · HTTP/3)")
 	o.default = o.keylist[1]
@@ -1412,7 +1350,7 @@ o.forcewrite = true
 	o:depends({ network_mode = "returnhome", direct_dns_mode = "http3" })
 	o.cfgvalue = function(self, section)
 		local v = trim_doh(m:get(section, "direct_dns_doh") or "")
-		if v == "" or is_domestic_doh(v) or is_doh3_unsupported(v) then
+		if v == "" or (get_active_form_scenario(section) ~= "outbound" and is_domestic_doh(v)) then
 			return self.default
 		end
 		return v
@@ -1441,9 +1379,6 @@ for _, v in pairs(nodes_table) do
 
 				if s.fields["_node_sel_shunt"] then
 					s.fields["_node_sel_shunt"]:depends({ node = v.id })
-				end
-				if simple_takeover_map[v.id] then
-					s.fields["_node_sel_simple_takeover"]:depends({ node = v.id })
 				end
 			end
 		else

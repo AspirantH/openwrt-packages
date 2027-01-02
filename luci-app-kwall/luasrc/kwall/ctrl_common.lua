@@ -6,7 +6,7 @@
 local api = require "luci.kwall.api"
 local appname = api.appname
 local c_config = api.c_config
-local uci, uci_get, uci_set, uci_del, uci_foreach, uci_save = api.uci, api.uci_get_c, api.uci_set_c, api.uci_del_c, api.uci_foreach_c, api.uci_save_c
+local uci, uci_get, uci_set, uci_foreach, uci_save = api.uci, api.uci_get_c, api.uci_set_c, api.uci_foreach_c, api.uci_save_c
 local fs = api.fs
 local http = require "luci.http"
 local util = require "luci.util"
@@ -175,6 +175,10 @@ local function detect_runtime_fault()
 	if uci_get("@global[0]", "enabled") ~= "1" then
 		return nil
 	end
+	local mo_f = api.read_mode_override and api.read_mode_override() or nil
+	if mo_f and mo_f.active and mo_f.mode == "direct" then
+		return nil
+	end
 	-- Do not report transient states while app.sh is actively starting/reloading
 	if luci.sys.call("busybox pgrep -f '/usr/share/kwall/app.sh' >/dev/null 2>&1") == 0 then
 		return nil
@@ -304,14 +308,9 @@ end
 
 local function ensure_normal_dns_mode()
 	local has_sb = api.finded_com("sing-box")
-	local cur_mode = uci_get("@global[0]", "dns_mode") or ""
-	if uci_get("@global[0]", "dns_mode_auto") ~= "0" and cur_mode ~= "tcp" and cur_mode ~= "udp" then
-		local target = has_sb and "sing-box" or "tcp"
-		if cur_mode ~= target then
-			uci_set("@global[0]", "dns_mode", target)
-		end
-	elseif cur_mode == "sing-box" and not has_sb then
-		uci_set("@global[0]", "dns_mode", "tcp")
+	local target = has_sb and "sing-box" or "tcp"
+	if (uci_get("@global[0]", "dns_mode") or "") ~= target then
+		uci_set("@global[0]", "dns_mode", target)
 	end
 end
 
@@ -431,7 +430,7 @@ local function ipv4_in_cidr(ip_u32, cidr_str)
 end
 
 local function ipv6_to_words(ip6)
-	ip6 = api.trim(tostring(ip6 or "")):lower()
+	ip6 = api.trim(tostring(ip6 or "")):lower():gsub("^%[", ""):gsub("%]$", "")
 	if ip6 == "" or not ip6:find(":", 1, true) then return nil end
 	local v4_tail = ip6:match(":(%d+%.%d+%.%d+%.%d+)$")
 	if v4_tail then
@@ -520,10 +519,11 @@ local function merge_sorted_intervals(iv)
 	return merged
 end
 
-local _chn4_intervals = nil
+local _chn4_intervals, _chn4_path, _chn4_mtime = nil, nil, nil
 local function _get_chnroute_intervals()
-	if _chn4_intervals then return _chn4_intervals end
 	local chn_file = fs.access("/etc/kwall/rules/chnroute") and "/etc/kwall/rules/chnroute" or "/usr/share/kwall/rules/chnroute"
+	local mt = fs.access(chn_file) and (tonumber(fs.stat(chn_file, "mtime") or 0) or 0) or -1
+	if _chn4_intervals and _chn4_path == chn_file and _chn4_mtime == mt then return _chn4_intervals end
 	local iv = {}
 	if fs.access(chn_file) then
 		for line in io.lines(chn_file) do
@@ -541,14 +541,15 @@ local function _get_chnroute_intervals()
 		end
 		iv = merge_sorted_intervals(iv)
 	end
-	_chn4_intervals = iv
+	_chn4_intervals, _chn4_path, _chn4_mtime = iv, chn_file, mt
 	return iv
 end
 
-local _chn6_intervals = nil
+local _chn6_intervals, _chn6_path, _chn6_mtime = nil, nil, nil
 local function _get_chnroute6_intervals()
-	if _chn6_intervals then return _chn6_intervals end
 	local chn6_file = fs.access("/etc/kwall/rules/chnroute6") and "/etc/kwall/rules/chnroute6" or "/usr/share/kwall/rules/chnroute6"
+	local mt = fs.access(chn6_file) and (tonumber(fs.stat(chn6_file, "mtime") or 0) or 0) or -1
+	if _chn6_intervals and _chn6_path == chn6_file and _chn6_mtime == mt then return _chn6_intervals end
 	local iv = {}
 	if fs.access(chn6_file) then
 		for line in io.lines(chn6_file) do
@@ -577,7 +578,7 @@ local function _get_chnroute6_intervals()
 		end
 		iv = merge_sorted_intervals(iv)
 	end
-	_chn6_intervals = iv
+	_chn6_intervals, _chn6_path, _chn6_mtime = iv, chn6_file, mt
 	return iv
 end
 
@@ -925,11 +926,27 @@ M.persist_uci_without_procd_reload = persist_uci_without_procd_reload
 M.trigger_background_service_reload = trigger_background_service_reload
 M.clash_api_request = clash_api_request
 M.build_node_remark_map = build_node_remark_map
+local function clean_org_label(s)
+	if type(s) ~= "string" then return "" end
+	local v = api.trim(s)
+	if v == "" then return "" end
+	for _, pat in ipairs({
+		"[,%.]?%s+[Ii][Nn][Cc]%.?$", "[,%.]?%s+[Ll][Ll][Cc]%.?$", "[,%.]?%s+[Ll][Tt][Dd]%.?$",
+		"[,%.]?%s+[Ll][Ii][Mm][Ii][Tt][Ee][Dd]%.?$", "[,%.]?%s+[Cc][Oo][Rr][Pp][Oo][Rr][Aa][Tt][Ii][Oo][Nn]%.?$",
+		"[,%.]?%s+[Cc][Oo][Rr][Pp]%.?$", "[,%.]?%s+[Gg][Mm][Bb][Hh]%.?$", "[,%.]?%s+[Pp][Tt][Ee]%.?$",
+		"[,%.]?%s+[Pp][Ll][Cc]%.?$", "[,%.]?%s+[Cc][Oo]%.?$"
+	}) do
+		v = v:gsub(pat, "")
+	end
+	return api.trim(v:gsub("[,%.%s]+$", ""))
+end
+
+M.clean_org_label = clean_org_label
 M.ipv4_to_u32 = ipv4_to_u32
 M.ipv4_in_cidr = ipv4_in_cidr
+M.ipv6_to_words = ipv6_to_words
+M.ipv6_in_cidr = ipv6_in_cidr
 M.is_ip_in_chnroute = is_ip_in_chnroute
-M.BUILTIN_GEOSITE_HINTS = BUILTIN_GEOSITE_HINTS
-M.domain_matches_suffix = domain_matches_suffix
 M.domain_in_list_file = domain_in_list_file
 M.match_custom_rule_lists = match_custom_rule_lists
 M.match_simple_rule_for_target = match_simple_rule_for_target

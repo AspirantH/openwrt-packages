@@ -74,11 +74,6 @@ procd_hot_sync() {
 boot_func() {
 	rm -f "${LOCK_PATH}/${CONFIG}_ready.lock"
 	if ! all_disabled; then
-		local delay=$(uci -q get ${CONFIG}.@global_delay[0].start_delay || echo 1)
-		if [ "$delay" -gt 0 ] 2>/dev/null; then
-			echolog "执行启动延时 $delay 秒后再启动!"
-			sleep "$delay"
-		fi
 		local _w=0
 		while [ "$_w" -lt 10 ]; do
 			if [ -n "$(ip route show default 2>/dev/null)" ] || [ -n "$(ip -6 route show default 2>/dev/null)" ]; then
@@ -190,10 +185,7 @@ stop_service() {
 }
 
 shutdown() {
-	rm -f "/etc/kwall/.run_sentinel" 2>/dev/null
-	if command -v lua >/dev/null 2>&1; then
-		lua -e "local ok, api = pcall(require, 'luci.kwall.api'); if ok and api and api.sync_logbook_to_flash then pcall(api.sync_logbook_to_flash) end" >/dev/null 2>&1 || true
-	fi
+	return 0
 }
 
 restart() {
@@ -243,7 +235,7 @@ restart() {
 		unset_lock
 		return 1
 	fi
-	if [ -z "$action" ] && "$APP_FILE" try_hot_reload 9>&-; then
+	if { [ -z "$action" ] || [ "$action" = "cron" ]; } && "$APP_FILE" try_hot_reload 9>&-; then
 		unset_lock
 		return 0
 	fi

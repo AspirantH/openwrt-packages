@@ -15,6 +15,8 @@ TMP_FILE="${HOSTS_FILE}.tmp.$$"
 exec 9>"$LOCK_FILE"
 flock -n 9 || exit 0
 
+umask 022
+
 read_static_host() {
 	local name ip
 	config_get name "$1" name
@@ -23,11 +25,20 @@ read_static_host() {
 	printf '%s %s\n' "$ip" "$name"
 }
 
-# Static DHCP configuration only needs to be read once at startup.
-STATIC_HOSTS=$(
-	config_load dhcp
-	config_foreach read_static_host host
-)
+STATIC_HOSTS=""
+DHCP_CFG_MTIME=""
+refresh_static_hosts() {
+	local cur_mt=""
+	[ -f /etc/config/dhcp ] && cur_mt=$(date -r /etc/config/dhcp +%s 2>/dev/null || wc -c < /etc/config/dhcp 2>/dev/null)
+	if [ -z "$DHCP_CFG_MTIME" ] || [ "$cur_mt" != "$DHCP_CFG_MTIME" ]; then
+		DHCP_CFG_MTIME="${cur_mt:-0}"
+		STATIC_HOSTS=$(
+			config_load dhcp
+			config_foreach read_static_host host
+		)
+	fi
+}
+refresh_static_hosts
 
 read_odhcpd_leases() {
 	[ -f "$ODHCPD_LEASE_FILE" ] || return
@@ -150,9 +161,18 @@ sync_overall_dnsmasq() {
 				fi
 				continue
 			fi
-			[ -n "$pf_pid" ] && kill_verified_dnsmasq "$pf_pid" "$conf_file"
-			rm -f "$pid_file" 2>/dev/null
-			if [ ! -f "/var/run/${CONFIG}_procd/dnsmasq_default.cmd" ]; then
+			local acl_dir="${conf_file%/*}"
+			local acl_flag="${acl_dir##*/}"
+			local procd_cmd="/var/run/${CONFIG}_procd/dnsmasq_${acl_flag}.cmd"
+			if [ -f "$procd_cmd" ] && [ -x "/etc/init.d/${CONFIG}" ] && command -v ubus >/dev/null 2>&1 && ubus list service >/dev/null 2>&1; then
+				{
+					grep -v '^# overall_sig=' "$conf_file" 2>/dev/null || true
+					printf '# overall_sig=%s\n' "$cur_sig"
+				} > "${conf_file}.tmp.$$" && mv -f "${conf_file}.tmp.$$" "$conf_file"
+				"/etc/init.d/${CONFIG}" procd_hot_sync 8>&- 9>&- >/dev/null 2>&1 || true
+			else
+				[ -n "$pf_pid" ] && kill_verified_dnsmasq "$pf_pid" "$conf_file"
+				rm -f "$pid_file" 2>/dev/null
 				dnsmasq -C "$conf_file" -x "$pid_file" 8>&- 9>&- >/dev/null 2>&1
 			fi
 			sleep 0.1 2>/dev/null || true
@@ -168,6 +188,8 @@ while true; do
 	sync_overall_dnsmasq
 
 	if [ "$((_tick % 4))" -eq 0 ]; then
+		mkdir -p "$TMP_PATH2" 2>/dev/null
+		refresh_static_hosts
 		{
 			[ -n "$STATIC_HOSTS" ] && printf '%s\n' "$STATIC_HOSTS"
 			if [ -f "$DNSMASQ_LEASE_FILE" ]; then

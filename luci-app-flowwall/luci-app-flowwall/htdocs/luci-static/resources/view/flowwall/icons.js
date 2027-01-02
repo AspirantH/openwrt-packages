@@ -77,7 +77,8 @@ var BRAND_REGISTRY = [
 	[['onedrive'], ['#0284c7', '#2563eb', '@cloud', '#ffffff']],
 	[['microsoft', 'm365', 'office'], ['#2563eb', '#0ea5e9', '@grid', '#ffffff']],
 	[['远程桌面', 'rdp'], ['#d83b01', '#b32d00', '@rdp', '#ffffff']],
-	[['vpn/隧道', 'vpn/内网穿透', 'wireguard'], ['#10b981', '#047857', '@shield', '#ffffff']],
+	[['openclash', 'clash'], ['#2563eb', '#4f46e5', '@clash_cat', '#ffffff']],
+	[['vpn/隧道', 'vpn/内网穿透', 'wireguard', '路由器/代理隧道'], ['#10b981', '#047857', '@shield', '#ffffff']],
 	[['ssh远程连接', 'ssh'], ['#1e293b', '#0f172a', '@code', '#ffffff']],
 	[['ddns', '动态dns', 'duckdns'], ['#0ea5e9', '#2563eb', '@globe', '#ffffff']],
 	[['github'], ['#1e293b', '#0f172a', '@code', '#ffffff']],
@@ -214,6 +215,13 @@ function buildGlyphNode(glyph, fg) {
 				svgEl('circle', { cx: 12, cy: 7.2, r: 2.1, fill: fg }),
 				svgEl('circle', { cx: 7.5, cy: 15.5, r: 2.1, fill: fg }),
 				svgEl('circle', { cx: 16.5, cy: 15.5, r: 2.1, fill: fg })
+			]);
+		case '@clash_cat':
+			return svgEl('g', {}, [
+				svgEl('path', { d: 'M6.4 6.0L9.5 9.0Q12 8.2 14.5 9.0L17.6 6.0L18.2 12.5Q18.2 17.6 12 18.4Q5.8 17.6 5.8 12.5Z', fill: fg }),
+				svgEl('circle', { cx: 9.6, cy: 13.0, r: 1.2, fill: '#2563eb' }),
+				svgEl('circle', { cx: 14.4, cy: 13.0, r: 1.2, fill: '#2563eb' }),
+				svgEl('path', { d: 'M11.1 15.2L12 16.1L12.9 15.2', fill: 'none', stroke: '#2563eb', 'stroke-width': '1.2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' })
 			]);
 		case '@rdp':
 			return svgEl('path', { d: 'M10.5 7.5L6.5 11.5l4 4M13.5 8.5l4 4-4 4', stroke: fg, 'stroke-width': '2.1', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', fill: 'none' });

@@ -3,8 +3,6 @@
 ------------------------------------------------
 -- @author William Chan <root@williamchan.me>
 ------------------------------------------------
-require 'luci.util'
-require 'luci.jsonc'
 require 'luci.sys'
 local api = require "luci.kwall.api"
 local c_config = api.c_config
@@ -19,10 +17,7 @@ local UrlEncode, UrlDecode = api.UrlEncode, api.UrlDecode
 local fs = api.fs
 local uci, uci_get, uci_set, uci_del, uci_foreach, uci_save = api.uci, api.uci_get_c, api.uci_set_c, api.uci_del_c, api.uci_foreach_c, api.uci_save_c
 
--- these global functions are accessed all the time by the event handler
--- so caching them is worth the effort
 local tinsert = table.insert
-local ssub, slen, schar, sbyte, sformat, sgsub = string.sub, string.len, string.char, string.byte, string.format, string.gsub
 
 -- [[ 逻辑锁 Start ]] --
 if not arg[1] then os.exit(0) end
@@ -605,15 +600,14 @@ do
 			}
 		else
 			--前置代理节点
-			local currentNode = uci_get(node_id) or nil
-			if currentNode and currentNode.preproxy_node then
-				local section = uci_get(currentNode.preproxy_node) or {}
-				if section[".type"] == "nodes" then
+			if node.preproxy_node then
+				local section = uci_get(node.preproxy_node)
+				if section and section[".type"] == "nodes" then
 					CONFIG[#CONFIG + 1] = {
 						log = true,
 						id = node_id,
 						remarks = "节点[" .. node_id .. "]前置代理节点",
-						currentNode = uci_get(currentNode.preproxy_node) or nil,
+						currentNode = section,
 						set = function(o, server)
 							uci_set(node_id, "preproxy_node", server)
 							o.newNodeId = server
@@ -625,15 +619,14 @@ do
 				end
 			end
 			--落地节点
-			local currentNode = uci_get(node_id) or nil
-			if currentNode and currentNode.to_node then
-				local section = uci_get(currentNode.to_node) or {}
-				if section[".type"] == "nodes" then
+			if node.to_node then
+				local section = uci_get(node.to_node)
+				if section and section[".type"] == "nodes" then
 					CONFIG[#CONFIG + 1] = {
 						log = true,
 						id = node_id,
 						remarks = "节点[" .. node_id .. "]落地节点",
-						currentNode = uci_get(currentNode.to_node) or nil,
+						currentNode = section,
 						set = function(o, server)
 							uci_set(node_id, "to_node", server)
 							o.newNodeId = server
@@ -757,11 +750,22 @@ end
 local function split_uri_userinfo_host_query(raw_part)
 	local s = tostring(raw_part or "")
 	local qpos = s:find("?", 1, true)
-	local main_part = (qpos and s:sub(1, qpos - 1) or s):gsub("/+$", "")
+	local before_q = qpos and s:sub(1, qpos - 1) or s
 	local query_part = qpos and s:sub(qpos + 1) or ""
-	-- Split at the LAST '@' in main_part so passwords containing '@' are preserved intact
-	local user_part, host_part = main_part:match("^(.*)@([^@]+)$")
-	return user_part, (host_part or main_part), query_part
+	-- Match first '@' (so unencoded '/' in Base64 keys is preserved), then advance across any extra unencoded '@' before the host's '/' path
+	local user_part, endpoint = before_q:match("^([^@]*)@(.*)$")
+	if user_part then
+		while true do
+			local more = endpoint:match("^([^/?#]*)@")
+			if not more then break end
+			user_part = user_part .. "@" .. more
+			endpoint = endpoint:sub(#more + 2)
+		end
+		local host_part = (endpoint:match("^([^/]*)") or endpoint)
+		return user_part, host_part, query_part
+	end
+	local host_only = (before_q:match("^([^/]*)") or before_q)
+	return nil, host_only, query_part
 end
 
 local function decode_xhttp_extra_json(raw_extra)
@@ -832,8 +836,8 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 			return nil
 		end
 		-- Support: (1) vmess://base64(json), (2) Xray RFC-3986 vmess://uuid@host:port?type=...&security=...#remarks, (3) Shadowrocket vmess://base64?remarks=...
-		local info = jsonParse(content)
-		if not info and content:find("@", 1, true) then
+		local info = (type(content) == "table") and content or jsonParse(content)
+		if not info and type(content) == "string" and content:find("@", 1, true) then
 			local raw_vm = content
 			local frag_rmk = ""
 			local hpos = raw_vm:find("#", 1, true)
@@ -885,24 +889,22 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 			end
 		end
 		if not info then
-			-- vmess://base64(auto:uuid@host:port)?tfo=1&remark=xxx&&alterId=0&obfs=websocket&path=%2F&obfsParam=host (obfs ~= ws obfsParam={})
+			-- Payload: auto:uuid@host:port; vmess://<base64>?tfo=1&remark=xxx&alterId=0&obfs=websocket&path=%2F&obfsParam=host
 			if content:find("?", 1, true) then
 				info = {}
-				local Info = split(content:gsub("/%?", "?"), "%?")
-				local sp = split(base64Decode(Info[1]), "@")
-				local id_info = split(sp[1], ":")
+				local norm_c = content:gsub("/%?", "?")
+				local qpos = norm_c:find("?", 1, true)
+				local b64_part = norm_c:sub(1, qpos - 1)
+				local q_part = norm_c:sub(qpos + 1)
+				local dec_main = base64Decode(b64_part) or ""
+				local u_part, hp_part = dec_main:match("^(.*)@([^@]+)$")
+				local id_info = split(u_part or "", ":")
 				info.security = (#id_info > 1 and id_info[1] ~= "") and id_info[1] or "auto"
 				info.id = id_info[#id_info]
 
-				info.add, info.port = parse_host_port(sp[2], "443")
+				info.add, info.port = parse_host_port(hp_part or dec_main, "443")
 
-				local params = {}
-				for _, v in pairs(split(Info[2], '&')) do
-					local s = v:find("=", 1, true)
-					if s and s > 1 then
-						params[v:sub(1, s - 1)] = UrlDecode(v:sub(s + 1))
-					end
-				end
+				local params = parse_uri_query_params(q_part, false)
 				info.ps = params.remark or params.remarks
 				info.net = (params.obfs == "websocket") and "ws" or (params.obfs or "tcp")
 				info.path = params.path
@@ -1035,13 +1037,10 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		--ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTp0ZXN0@xxxxxx.com:443?type=ws&path=%2Ftestpath&host=xxxxxx.com&security=tls&fp=&alpn=h3%2Ch2%2Chttp%2F1.1&sni=xxxxxx.com#test-1%40ss
 		--ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTp4eHh4eHhAeHh4eC54eHh4eC5jb206NTYwMDE#Hong%20Kong-01
 
-		local idx_sp = content:find("#") or 0
-		local alias = ""
-		if idx_sp > 0 then
-			alias = content:sub(idx_sp + 1, -1)
-		end
+		local idx_sp = content:find("#", 1, true)
+		local alias = idx_sp and content:sub(idx_sp + 1) or ""
 		result.remarks = UrlDecode(alias)
-		local info = content:sub(1, idx_sp - 1):gsub("/%?", "?")
+		local info = (idx_sp and content:sub(1, idx_sp - 1) or content):gsub("/%?", "?")
 		local params = {}
 		local raw_sip003_plugin, raw_sip003_opts = nil, nil
 		if info:find("?", 1, true) then
@@ -1181,7 +1180,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		if content:find("#") then
 			local idx_sp = content:find("#")
 			alias = content:sub(idx_sp + 1, -1)
-			content = content:sub(0, idx_sp - 1)
+			content = content:sub(1, idx_sp - 1)
 		end
 		result.remarks = UrlDecode(alias)
 		if content:find("@", 1, true) then
@@ -1217,8 +1216,10 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 				result.tls_pinSHA256 = params.pcs
 				result.tls_pubkeySHA256 = params.spki
 				result.tls_CertByName = params.vcn
-				local insecure = params.allowinsecure or params.allowInsecure or params.insecure
-				result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
+				if result.reality ~= "1" then
+					local insecure = params.allowinsecure or params.allowInsecure or params.insecure
+					result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
+				end
 			end
 
 			if not params.type then params.type = "tcp" end
@@ -1311,7 +1312,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		if content:find("#") then
 			local idx_sp = content:find("#")
 			alias = content:sub(idx_sp + 1, -1)
-			content = content:sub(0, idx_sp - 1)
+			content = content:sub(1, idx_sp - 1)
 		end
 		result.remarks = UrlDecode(alias)
 		if content:find("@", 1, true) then
@@ -1404,8 +1405,10 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 					result.reality_mldsa65Verify = params.pqv or nil
 					if params.rpq == "0" or params.rpq == "1" then result.reality_pq = params.rpq end
 				end
-				local insecure = params.allowinsecure or params.allowInsecure or params.insecure
-				result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
+				if result.reality ~= "1" then
+					local insecure = params.allowinsecure or params.allowInsecure or params.insecure
+					result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
+				end
 			end
 
 			result.port = port
@@ -1422,7 +1425,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		if content:find("#") then
 			local idx_sp = content:find("#")
 			alias = content:sub(idx_sp + 1, -1)
-			content = content:sub(0, idx_sp - 1)
+			content = content:sub(1, idx_sp - 1)
 		end
 		result.remarks = UrlDecode(alias)
 		local u_part, host_port, q_part = split_uri_userinfo_host_query(content)
@@ -1477,20 +1480,23 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		if content:find("#") then
 			local idx_sp = content:find("#")
 			alias = content:sub(idx_sp + 1, -1)
-			content = content:sub(0, idx_sp - 1)
+			content = content:sub(1, idx_sp - 1)
 		end
 		result.remarks = UrlDecode(alias)
 		local u_part, host_port, q_part = split_uri_userinfo_host_query(content)
 		if u_part then
 			local auth = u_part
 			local idx = auth:find(":", 1, true)
-			if not idx then --修正某些链接会把uuid和password之间的:进行编码
-				auth = UrlDecode(auth:gsub("%+", "%%2B"))
-				idx = auth:find(":", 1, true)
-			end
 			if idx then
 				result.uuid = UrlDecode(auth:sub(1, idx - 1):gsub("%+", "%%2B"))
 				result.password = UrlDecode(auth:sub(idx + 1):gsub("%+", "%%2B"))
+			else --修正某些链接会把uuid和password之间的:进行编码，避免二次UrlDecode破坏密码中的%xx
+				auth = UrlDecode(auth:gsub("%+", "%%2B"))
+				idx = auth:find(":", 1, true)
+				if idx then
+					result.uuid = auth:sub(1, idx - 1)
+					result.password = auth:sub(idx + 1)
+				end
 			end
 		end
 		local params = parse_uri_query_params(q_part, true)
@@ -1503,6 +1509,10 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		result.tuic_congestion_control = params.congestion_control or "cubic"
 		result.tuic_udp_relay_mode = params.udp_relay_mode or "native"
 		result.tls_pubkeySHA256 = params.spki
+		if params.ech and params.ech ~= "" then
+			result.ech = "1"
+			result.ech_config = params.ech
+		end
 		local insecure = params.allowinsecure or params.insecure or params.allow_insecure
 		result.tls_allowInsecure = resolve_tls_insecure(insecure, sub_allowinsecure)
 	elseif szType == "anytls" then
@@ -1518,7 +1528,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		if content:find("#") then
 			local idx_sp = content:find("#")
 			alias = content:sub(idx_sp + 1, -1)
-			content = content:sub(0, idx_sp - 1)
+			content = content:sub(1, idx_sp - 1)
 		end
 		result.remarks = UrlDecode(alias)
 		if content:find("@", 1, true) then
@@ -1573,7 +1583,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		if content:find("#") then
 			local idx_sp = content:find("#")
 			alias = content:sub(idx_sp + 1, -1)
-			content = content:sub(0, idx_sp - 1)
+			content = content:sub(1, idx_sp - 1)
 		end
 		result.remarks = UrlDecode(alias)
 		local u_part, host_port, q_part = split_uri_userinfo_host_query(content)
@@ -1615,7 +1625,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		if content:find("#") then
 			local idx_sp = content:find("#")
 			alias = content:sub(idx_sp + 1, -1)
-			content = content:sub(0, idx_sp - 1)
+			content = content:sub(1, idx_sp - 1)
 		end
 		result.remarks = UrlDecode(alias)
 		if not content:find("@", 1, true) then
@@ -1659,20 +1669,21 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		if content:find("#") then
 			local idx_sp = content:find("#")
 			alias = content:sub(idx_sp + 1, -1)
-			content = content:sub(0, idx_sp - 1)
+			content = content:sub(1, idx_sp - 1)
 		end
 		result.remarks = UrlDecode(alias)
-		local query = split(content, "%?")
-		local Info = query[1]
+		local qpos = content:find("?", 1, true)
+		local Info = (qpos and content:sub(1, qpos - 1) or content):gsub("/+$", "")
+		local q_part = qpos and content:sub(qpos + 1) or ""
 		local base64_auth = false
 		if result.protocol == "socks" and not Info:find("@", 1, true) and not Info:find(":", 1, true) then
 			Info = base64Decode(UrlDecode(Info:gsub("%+", "%%2B")))
 			base64_auth = true
 		end
-		local auth, host_port = Info:match("^(.*)@(.*)$")
+		local auth, host_port, _ = split_uri_userinfo_host_query(Info)
 		host_port = host_port or Info
 		auth = auth or ""
-		if result.protocol == "socks" and not auth:find(":", 1, true) then
+		if result.protocol == "socks" and auth ~= "" and not auth:find(":", 1, true) then
 			auth = base64Decode(UrlDecode(auth:gsub("%+", "%%2B")))
 			base64_auth = true
 		end
@@ -1683,13 +1694,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 			result.username = UrlDecode(result.username:gsub("%+", "%%2B"))
 			result.password = UrlDecode(result.password:gsub("%+", "%%2B"))
 		end
-		local params = {}
-		for _, v in pairs(split(query[2], '&')) do
-			local s = v:find("=", 1, true)
-			if s and s > 1 then
-				params[UrlDecode(v:sub(1, s - 1)):lower()] = UrlDecode(v:sub(s + 1):gsub("%+", "%%2B"))
-			end
-		end
+		local params = parse_uri_query_params(q_part, true)
 		local port = result.protocol == "socks" and "1080" or (szType == "https" and "443" or "80")
 		result.address, result.port = parse_host_port(host_port, port)
 		result.transport = "tcp"
@@ -1721,20 +1726,12 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		if content:find("#") then
 			local idx_sp = content:find("#")
 			alias = content:sub(idx_sp + 1, -1)
-			content = content:sub(0, idx_sp - 1)
+			content = content:sub(1, idx_sp - 1)
 		end
 		result.remarks = UrlDecode(alias)
-		local query = split(content, "%?")
-		local auth, host_port = query[1]:match("^(.-)@(.*)$")
-		host_port = host_port or query[1]
+		local auth, host_port, q_part = split_uri_userinfo_host_query(content)
 		auth = auth or ""
-		local params = {}
-		for _, v in pairs(split(query[2], '&')) do
-			local s = v:find("=", 1, true)
-			if s and s > 1 then
-				params[UrlDecode(v:sub(1, s - 1)):lower()] = UrlDecode(v:sub(s + 1):gsub("%+", "%%2B"))
-			end
-		end
+		local params = parse_uri_query_params(q_part, true)
 		local sb_ext = api.is_singbox_extended()
 		local sb_tags_cur = has_singbox and (api.get_singbox_tags() or "") or ""
 		local public_key = params.publickey or params['public-key'] or params.public_key
@@ -1799,20 +1796,12 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		if content:find("#") then
 			local idx_sp = content:find("#")
 			alias = content:sub(idx_sp + 1, -1)
-			content = content:sub(0, idx_sp - 1)
+			content = content:sub(1, idx_sp - 1)
 		end
 		result.remarks = UrlDecode(alias)
-		local query = split(content, "%?")
-		local auth, host_port = (query[1] or ""):match("^(.-)@(.*)$")
-		host_port = (host_port or query[1] or ""):gsub("/+$", "")
+		local auth, host_port, q_part = split_uri_userinfo_host_query(content)
 		auth = auth or ""
-		local params = {}
-		for _, v in pairs(split(query[2], '&')) do
-			local s = v:find("=", 1, true)
-			if s and s > 1 then
-				params[UrlDecode(v:sub(1, s - 1)):lower()] = UrlDecode(v:sub(s + 1):gsub("%+", "%%2B"))
-			end
-		end
+		local params = parse_uri_query_params(q_part, true)
 		if host_port ~= "" and host_port:lower() ~= "auto" and not host_port:lower():find("^auto:") then
 			result.address, result.port = parse_host_port(host_port, "2408")
 		end
@@ -1834,15 +1823,20 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 		log("暂时不支持 " .. szType .. " 类型的节点订阅，跳过此节点。")
 		return nil
 	end
-	-- Universal query fallback for detour= (chain proxy) and no_udp=1 (Surfboard udp-relay=false)
+	-- Universal query fallback for detour= (chain proxy), iface= (outbound interface), and no_udp=1 (Surfboard udp-relay=false)
 	if szType ~= "vmess" and type(content) == "string" and content:find("?", 1, true) then
 		local q_raw = content:match("%?([^#]*)") or ""
 		if q_raw ~= "" then
+			local q_wrapped = "&" .. q_raw .. "&"
 			if not result._preproxy_tag then
-				local d_val = q_raw:match("[%?&]detour=([^&#]+)") or q_raw:match("^detour=([^&#]+)")
+				local d_val = q_wrapped:match("&detour=([^&#]+)&")
 				if d_val and d_val ~= "" then result._preproxy_tag = UrlDecode(d_val) end
 			end
-			if q_raw:find("no_udp=1", 1, true) or q_raw:find("udp=0", 1, true) or q_raw:find("udp=false", 1, true) then
+			if not result._bind_iface then
+				local if_val = q_wrapped:match("&iface=([^&#]+)&")
+				if if_val and if_val ~= "" then result._bind_iface = UrlDecode(if_val) end
+			end
+			if q_wrapped:find("&no_udp=1&", 1, true) or q_wrapped:find("&udp=0&", 1, true) or q_wrapped:find("&udp=false&", 1, true) then
 				result.udp_disabled = "1"
 			end
 		end
@@ -2101,9 +2095,9 @@ local match_fields = {
 	-- 路径及服务名称
 	ws_path = 5, http_path = 5, xhttp_path = 5, httpupgrade_path = 5,
 	grpc_serviceName = 5, masque_path = 5,
-	-- 请求域名、SNI 及优选覆盖地址
+	-- 请求域名及 SNI
 	ws_host = 5, http_host = 5, xhttp_host = 5, httpupgrade_host = 5,
-	tls_serverName = 5, shadowtls_serverName = 5, override_address = 5,
+	tls_serverName = 5, shadowtls_serverName = 5,
 	-- 协议及传输方式，仅作辅助
 	protocol = 1, transport = 1, method = 1, flow = 1
 }
@@ -2245,23 +2239,49 @@ local function update_subscribe_info()
 	return changed
 end
 
-local function calc_deterministic_sub_id(group_name, vals, seq_map)
-	local auth = tostring(vals.uuid or vals.password or vals.hysteria2_auth_password or vals.wireguard_secret_key or vals.warp_private_key or vals.warp_license or vals.masque_private_key or vals.masque_license or vals.masque_warp_private_key or vals.username or "")
+local function calc_node_conn_fingerprint(vals, orig_tbl)
+	local function pick(k)
+		if type(orig_tbl) == "table" and orig_tbl[k] ~= nil then
+			return (orig_tbl[k] == "__nil__") and "" or tostring(orig_tbl[k])
+		end
+		return tostring(vals[k] or "")
+	end
+	local auth = pick("uuid")
+	if auth == "" then auth = pick("password") end
+	if auth == "" then auth = pick("hysteria2_auth_password") end
+	if auth == "" then auth = pick("wireguard_secret_key") end
+	if auth == "" then auth = pick("warp_private_key") end
+	if auth == "" then auth = pick("warp_license") end
+	if auth == "" then auth = pick("masque_private_key") end
+	if auth == "" then auth = pick("masque_license") end
+	if auth == "" then auth = pick("masque_warp_private_key") end
+	if auth == "" then auth = pick("username") end
+	local path_v = pick("ws_path")
+	if path_v == "" then path_v = pick("http_path") end
+	if path_v == "" then path_v = pick("httpupgrade_path") end
+	if path_v == "" then path_v = pick("xhttp_path") end
+	if path_v == "" then path_v = pick("grpc_serviceName") end
+	if path_v == "" then path_v = pick("masque_path") end
+	local port_v = pick("port")
+	if port_v == "" then port_v = pick("hysteria2_hop") end
 	local transport = table.concat({
-		tostring(vals.transport or ""),
-		tostring(vals.ws_path or vals.http_path or vals.httpupgrade_path or vals.xhttp_path or vals.grpc_serviceName or vals.masque_path or ""),
-		tostring(vals.tls_serverName or ""),
-		tostring(vals.reality_publicKey or "")
+		pick("transport"),
+		path_v,
+		pick("tls_serverName"),
+		pick("reality_publicKey")
 	}, "|")
-	local raw_key = table.concat({
-		tostring(group_name or ""):lower(),
-		tostring(vals.type or ""):lower(),
-		tostring(vals.protocol or ""):lower(),
-		tostring(vals.address or ""):lower(),
-		tostring(vals.port or vals.hysteria2_hop or ""),
+	return table.concat({
+		pick("type"):lower(),
+		pick("protocol"):lower(),
+		pick("address"):lower(),
+		port_v,
 		auth,
 		transport
 	}, "|")
+end
+
+local function calc_deterministic_sub_id(scope_key, vals, seq_map)
+	local raw_key = tostring(scope_key or ""):lower() .. "|" .. calc_node_conn_fingerprint(vals)
 	local digest = api.md5_string(raw_key) or ""
 	local base_id = "n_" .. ((digest ~= "" and digest:sub(1, 12)) or api.gen_random_char(10):lower())
 	local cnt = (seq_map[base_id] or 0) + 1
@@ -2376,14 +2396,40 @@ local function update_node(manual)
 
 	local existing_sub_nodes = {}
 	local stale_sub_ids = {}
+	local all_existing_nids = {}
+	local existing_by_grp_fp = {}
 	if manual == 0 and next(group) then
 		uci_foreach("nodes", function(node)
+			local nid = node[".name"]
+			if nid and nid ~= "" then
+				all_existing_nids[nid] = true
+			end
 			if node.add_mode == "2" then
 				local eff_grp = get_node_sub_group(node)
-				if eff_grp ~= "" and group[eff_grp:lower()] == true then
-					local nid = node[".name"]
+				local eff_low = eff_grp:lower()
+				if eff_grp ~= "" and group[eff_low] == true then
 					existing_sub_nodes[nid] = node
 					stale_sub_ids[nid] = true
+					local target_g = renamed_grp_map[eff_low] or eff_low
+					local locked_orig = nil
+					if node.user_edited and node.user_edited ~= "" and node.sub_orig and node.sub_orig ~= "" then
+						local lset = api.parse_user_edited_set and api.parse_user_edited_set(node.user_edited) or {}
+						local ok_o, raw_o = pcall(jsonParse, node.sub_orig)
+						if ok_o and type(raw_o) == "table" then
+							locked_orig = {}
+							for lk, _ in pairs(lset) do
+								if raw_o[lk] ~= nil then locked_orig[lk] = raw_o[lk] end
+							end
+						end
+					end
+					local fp = calc_node_conn_fingerprint(node, locked_orig)
+					existing_by_grp_fp[target_g] = existing_by_grp_fp[target_g] or {}
+					local bucket_list = existing_by_grp_fp[target_g][fp]
+					if not bucket_list then
+						bucket_list = {}
+						existing_by_grp_fp[target_g][fp] = bucket_list
+					end
+					bucket_list[#bucket_list + 1] = nid
 				end
 			end
 		end)
@@ -2392,21 +2438,37 @@ local function update_node(manual)
 	local active_set, has_dynamic_pool, global_running = collect_runtime_active_set()
 	local added_cnt, removed_cnt, conn_mod_cnt, remark_mod_cnt = 0, 0, 0, 0
 	local active_touched = false
-	local seq_map = {}
+	local seq_map_sid, seq_map_rmk, seq_map_old = {}, {}, {}
+	local used_nids = {}
 	local imported_name_to_id = {}
 	local pending_preproxy_links = {}
 	local newly_added_by_grp_rmk = {}
 	local sub_diff_acc = {}
 	local grp_to_sid = {}
+	local touched_sids = {}
 	uci_foreach("subscribe_list", function(sc)
-		if sc.remark and sc.remark ~= "" then
+		if sc.remark and sc.remark ~= "" and sc[".name"] then
 			grp_to_sid[sc.remark:lower()] = sc[".name"]
 		end
 	end)
-	local function push_sub_diff(grp_name, bucket, node_rmk)
-		if manual ~= 0 or not grp_name or grp_name == "" then return end
-		local sid = grp_to_sid[grp_name:lower()]
+	for _, v in ipairs(nodeResult) do
+		local scfg = v["sub_cfg"]
+		local sid = scfg and scfg[".name"] or nil
+		if sid and sid ~= "" then
+			touched_sids[sid] = true
+			if v["remark"] and v["remark"] ~= "" then
+				grp_to_sid[v["remark"]:lower()] = sid
+			end
+			if scfg._renamed_from_remark and scfg._renamed_from_remark ~= "" then
+				grp_to_sid[scfg._renamed_from_remark:lower()] = sid
+			end
+		end
+	end
+	local function push_sub_diff(sid_or_grp, bucket, node_rmk)
+		if manual ~= 0 or not sid_or_grp or sid_or_grp == "" then return end
+		local sid = touched_sids[sid_or_grp] and sid_or_grp or grp_to_sid[tostring(sid_or_grp):lower()]
 		if not sid then return end
+		touched_sids[sid] = true
 		local d = sub_diff_acc[sid]
 		if not d then
 			d = { added = {}, updated = {}, removed = {}, added_count = 0, updated_count = 0, removed_count = 0 }
@@ -2491,8 +2553,49 @@ local function update_node(manual)
 			end
 
 			if manual == 0 then
-				local nid = calc_deterministic_sub_id(remark, values, seq_map)
-				local old_sec = existing_sub_nodes[nid]
+				local sub_sid = (sub_cfg and sub_cfg[".name"]) or ""
+				local old_rmk_hint = (sub_cfg and sub_cfg._renamed_from_remark) or ""
+				local sid_nid = (sub_sid ~= "") and calc_deterministic_sub_id(sub_sid, values, seq_map_sid) or nil
+				local rmk_nid = calc_deterministic_sub_id(remark, values, seq_map_rmk)
+				local old_rmk_nid = (old_rmk_hint ~= "") and calc_deterministic_sub_id(old_rmk_hint, values, seq_map_old) or nil
+				local nid = nil
+				if sid_nid and existing_sub_nodes[sid_nid] and stale_sub_ids[sid_nid] and not used_nids[sid_nid] then
+					nid = sid_nid
+				elseif existing_sub_nodes[rmk_nid] and stale_sub_ids[rmk_nid] and not used_nids[rmk_nid] then
+					nid = rmk_nid
+				elseif old_rmk_nid and existing_sub_nodes[old_rmk_nid] and stale_sub_ids[old_rmk_nid] and not used_nids[old_rmk_nid] then
+					nid = old_rmk_nid
+				else
+					local g_low = tostring(remark or ""):lower()
+					local fp_map = existing_by_grp_fp[g_low]
+					local cand_list = fp_map and fp_map[calc_node_conn_fingerprint(values)] or nil
+					if cand_list then
+						local first_unclaimed = nil
+						for _, cnid in ipairs(cand_list) do
+							if stale_sub_ids[cnid] and not used_nids[cnid] then
+								if not first_unclaimed then first_unclaimed = cnid end
+								local csec = existing_sub_nodes[cnid]
+								if csec and tostring(csec.remarks or "") == tostring(values.remarks or "") then
+									nid = cnid
+									break
+								end
+							end
+						end
+						nid = nid or first_unclaimed
+					end
+				end
+				if not nid then
+					local base_cand = sid_nid or rmk_nid
+					nid = base_cand
+					local c_idx = 2
+					while used_nids[nid] or (all_existing_nids[nid] and not stale_sub_ids[nid]) do
+						nid = base_cand .. "_" .. tostring(c_idx)
+						c_idx = c_idx + 1
+					end
+				end
+				used_nids[nid] = true
+				local diff_key = (sub_sid ~= "") and sub_sid or remark
+				local old_sec = stale_sub_ids[nid] and existing_sub_nodes[nid] or nil
 				if old_sec then
 					stale_sub_ids[nid] = nil
 					local has_conn_diff = false
@@ -2518,13 +2621,15 @@ local function update_node(manual)
 							uci_set(nid, k, new_v)
 							if k == "remarks" then
 								has_rmk_diff = true
+							elseif k == "group" and renamed_grp_map[tostring(old_sec.group or ""):lower()] == tostring(new_v or ""):lower() then
+								-- Subscription auto-rename metadata update; not a node connection change
 							else
 								has_conn_diff = true
 							end
 						end
 					end
 					for old_k, _ in pairs(old_sec) do
-						if old_k:sub(1, 1) ~= "." and old_k ~= "user_edited" and old_k ~= "sub_orig" and old_k ~= "is_fav" and old_k ~= "override_address" and old_k ~= "override_port" and values[old_k] == nil then
+						if old_k:sub(1, 1) ~= "." and old_k ~= "user_edited" and old_k ~= "sub_orig" and old_k ~= "is_fav" and values[old_k] == nil then
 							if locked_set[old_k] then
 								if orig_tbl[old_k] ~= "__nil__" then
 									orig_tbl[old_k] = "__nil__"
@@ -2545,15 +2650,16 @@ local function update_node(manual)
 					end
 					if has_conn_diff then
 						conn_mod_cnt = conn_mod_cnt + 1
-						push_sub_diff(remark, "updated", values.remarks or old_sec.remarks or nid)
+						push_sub_diff(diff_key, "updated", values.remarks or old_sec.remarks or nid)
 						if active_set[nid] then active_touched = true end
 					elseif has_rmk_diff then
 						remark_mod_cnt = remark_mod_cnt + 1
+						push_sub_diff(diff_key, "updated", values.remarks or old_sec.remarks or nid)
 					end
 				else
 					uci:section(c_config, "nodes", nid, values)
 					added_cnt = added_cnt + 1
-					push_sub_diff(remark, "added", values.remarks or nid)
+					push_sub_diff(diff_key, "added", values.remarks or nid)
 					if values.remarks and values.remarks ~= "" then
 						local mig_k = tostring(values.group or ""):lower() .. "\0" .. tostring(values.remarks)
 						if not newly_added_by_grp_rmk[mig_k] then
@@ -2622,38 +2728,37 @@ local function update_node(manual)
 				local target_nid = newly_added_by_grp_rmk[mig_k]
 				if target_nid then
 					if old_s.is_fav == "1" then uci_set(target_nid, "is_fav", "1") end
-					if old_s.override_address and old_s.override_address ~= "" then
-						uci_set(target_nid, "override_address", old_s.override_address)
-						if old_s.override_port and old_s.override_port ~= "" then
-							uci_set(target_nid, "override_port", old_s.override_port)
-						end
-					end
 					newly_added_by_grp_rmk[mig_k] = nil
 				end
 			end
 			if old_s then
-				push_sub_diff(old_s.group or "", "removed", old_s.remarks or stale_id)
+				push_sub_diff(get_node_sub_group(old_s), "removed", old_s.remarks or stale_id)
 			end
 			uci_del(stale_id)
 			removed_cnt = removed_cnt + 1
 			if active_set[stale_id] then active_touched = true end
 		end
-		-- Persist bounded Reconcile Diff exclusively to /tmp RAM (zero Flash wear)
-		fs.mkdirr("/tmp/etc/kwall")
-		local diff_path = api.SUB_DIFF_FILE or "/tmp/etc/kwall/sub_diff.json"
+		-- Persist bounded Reconcile Diff exclusively to /tmp RAM (survives service restart, zero Flash wear)
 		local all_diffs = (api.read_sub_diff_cache and api.read_sub_diff_cache()) or {}
 		local now_d_ts = os.time()
 		for grp_low, _ in pairs(group) do
 			local sid = grp_to_sid[grp_low]
-			if sid then
-				local d = sub_diff_acc[sid] or { added = {}, updated = {}, removed = {}, added_count = 0, updated_count = 0, removed_count = 0 }
-				d.ts = now_d_ts
-				all_diffs[sid] = d
-			end
+			if sid then touched_sids[sid] = true end
 		end
-		local tmp_df = diff_path .. ".tmp"
-		fs.writefile(tmp_df, jsonStringify(all_diffs) or "{}")
-		os.rename(tmp_df, diff_path)
+		for sid, _ in pairs(touched_sids) do
+			local d = sub_diff_acc[sid] or { added = {}, updated = {}, removed = {}, added_count = 0, updated_count = 0, removed_count = 0 }
+			d.ts = now_d_ts
+			all_diffs[sid] = d
+		end
+		if api.write_sub_diff_cache then
+			api.write_sub_diff_cache(all_diffs)
+		else
+			fs.mkdirr(api.CACHE_PATH)
+			local diff_path = api.SUB_DIFF_FILE or (api.CACHE_PATH .. "/sub_diff.json")
+			local tmp_df = diff_path .. ".tmp"
+			fs.writefile(tmp_df, jsonStringify(all_diffs) or "{}")
+			os.rename(tmp_df, diff_path)
+		end
 	end
 	if next(CONFIG) then
 		local nodes = {}
@@ -2715,17 +2820,21 @@ local function update_node(manual)
 end
 
 local SUB_SKIPPED_FILE = "/etc/kwall/sub_skipped.json"
-local SUB_DIAG_RAM_FILE = api.TMP_PATH .. "/sub_diag.json"
+local SUB_DIAG_RAM_FILE = api.SUB_DIAG_FILE or (api.CACHE_PATH .. "/sub_diag.json")
 
 local function load_sub_diag_map()
-	if not fs.access(SUB_DIAG_RAM_FILE) then return {} end
-	local ok, tbl = pcall(jsonParse, fs.readfile(SUB_DIAG_RAM_FILE) or "")
+	local f = SUB_DIAG_RAM_FILE
+	if not fs.access(f) then
+		f = api.TMP_PATH .. "/sub_diag.json"
+		if not fs.access(f) then return {} end
+	end
+	local ok, tbl = pcall(jsonParse, fs.readfile(f) or "")
 	return (ok and type(tbl) == "table") and tbl or {}
 end
 
 local function save_sub_diag_entry(cfgid, diag_obj)
 	if not cfgid or cfgid == "" then return end
-	fs.mkdirr(api.TMP_PATH)
+	fs.mkdirr(api.CACHE_PATH)
 	local all = load_sub_diag_map()
 	if not diag_obj then
 		if all[cfgid] == nil then return end
@@ -2788,7 +2897,8 @@ local function parse_link(raw, add_mode, group, sub_cfg)
 	local function add_skip(name, reason)
 		skipped_list[#skipped_list + 1] = { name = tostring(name or ""), reason = tostring(reason or "") }
 	end
-	if raw and #raw > 0 then
+	local is_direct_tbl = (type(raw) == "table")
+	if raw and ((is_direct_tbl and #raw > 0) or (type(raw) == "string" and #raw > 0)) then
 		local cfgid
 		if sub_cfg then
 			cfgid = sub_cfg[".name"]
@@ -2796,8 +2906,10 @@ local function parse_link(raw, add_mode, group, sub_cfg)
 		local keyword_filter = add_mode == "2" and prepare_keyword_filter(sub_cfg)
 		local nodes, szType
 		local node_list = {}
+		if is_direct_tbl then
+			nodes = raw
 		-- SSD 似乎是这种格式 ssd:// 开头的
-		if raw:find('ssd://') then
+		elseif raw:find('ssd://') then
 			szType = 'ssd'
 			local nEnd = select(2, raw:find('ssd://'))
 			nodes = base64Decode(raw:sub(nEnd + 1, #raw))
@@ -2815,25 +2927,32 @@ local function parse_link(raw, add_mode, group, sub_cfg)
 			end
 			nodes = servers
 		else
-			-- ssd 外的格式
-			if add_mode == "1" then
-				if not raw:find("://") then
-					local ok_b64, dec = pcall(base64Decode, raw)
-					if ok_b64 and dec and dec:find("://") then
-						raw = dec:gsub("\r\n", "\n")
+			-- ssd 外的格式（兼容头部携带 #profile-title: / // 注释行的 Base64 订阅体）
+			local candidate = raw
+			if not candidate:find("://", 1, true) then
+				local body_lines = {}
+				for line in candidate:gmatch("[^\r\n]+") do
+					local tl = line:match("^%s*(.-)%s*$")
+					if tl ~= "" and tl:sub(1, 1) ~= "#" and tl:sub(1, 2) ~= "//" then
+						body_lines[#body_lines + 1] = tl
 					end
 				end
-				nodes = split(raw, "\n")
-			else
-				nodes = split(base64Decode(raw):gsub("\r\n", "\n"), "\n")
+				local stripped = (#body_lines > 0) and table.concat(body_lines, "") or candidate
+				local ok_b64, dec = pcall(base64Decode, stripped)
+				if ok_b64 and type(dec) == "string" and (add_mode ~= "1" or dec:find("://", 1, true)) then
+					candidate = dec
+				end
 			end
+			nodes = split(candidate:gsub("\r\n", "\n"), "\n")
 		end
 
 		for _, v in ipairs(nodes) do
-			if v and (szType == 'ssd' or not string.match(v, "^%s*$")) then
+			if v and (type(v) == "table" or szType == 'ssd' or not string.match(v, "^%s*$")) then
 				xpcall(function ()
 					local result
-					if szType == 'ssd' then
+					if type(v) == "table" and v._direct_scheme then
+						result = processData(v._direct_scheme, v._direct_content, add_mode, group, sub_cfg)
+					elseif szType == 'ssd' then
 						result = processData(szType, v, add_mode, group, sub_cfg)
 					elseif not szType then
 						local node = api.trim(v)
@@ -2919,8 +3038,9 @@ end
 
 local execute = function()
 	do
-		local exec_t0_ms = (api.read_monotonic_uptime_ms and api.read_monotonic_uptime_ms()) or ((os.time() or 0) * 1000)
+		local exec_t0_ms = (api.read_monotonic_ms and api.read_monotonic_ms()) or ((os.time() or 0) * 1000)
 		local sub_unchanged_cnt = 0
+		local unchanged_sids = {}
 		local total_parsed_nodes = 0
 		if api.invalidate_sub_prefix_cache then api.invalidate_sub_prefix_cache() end
 		local subscribe_list = {}
@@ -3049,13 +3169,41 @@ local execute = function()
 								new_rmk = cand_title .. " " .. sfx
 							end
 							if new_rmk ~= remark then
-								if remark ~= "" and not value._renamed_from_remark then
-									value._renamed_from_remark = remark
+								local prev_rmk = remark
+								if prev_rmk ~= "" and not value._renamed_from_remark then
+									value._renamed_from_remark = prev_rmk
 								end
 								remark = new_rmk
 								value.remark = new_rmk
 								uci_set(cfgid, "remark", new_rmk)
 								value._remark_autofilled = true
+								if prev_rmk ~= "" then
+									local function rename_enc_grp(raw)
+										if not raw or raw == "" then return nil end
+										local gs, chg = "", false
+										for g in raw:gmatch("%S+") do
+											if UrlDecode(g):lower() == prev_rmk:lower() then
+												gs = gs .. " " .. UrlEncode(new_rmk)
+												chg = true
+											else
+												gs = gs .. " " .. g
+											end
+										end
+										return chg and api.trim(gs) or nil
+									end
+									uci_foreach("nodes", function(nd)
+										if nd.protocol == "_urltest" and nd.node_group then
+											local ngs = rename_enc_grp(nd.node_group)
+											if ngs then uci_set(nd[".name"], "node_group", ngs) end
+										end
+									end)
+									local fo_ng = rename_enc_grp(uci_get("@global[0]", "failover_node_group"))
+									if fo_ng then uci_set("@global[0]", "failover_node_group", fo_ng) end
+									uci_foreach("socks", function(sk)
+										local s_ng = rename_enc_grp(sk.backup_node_group)
+										if s_ng then uci_set(sk[".name"], "backup_node_group", s_ng) end
+									end)
+								end
 							end
 						end
 					end
@@ -3065,12 +3213,6 @@ local execute = function()
 				local hmeta = sync_remark_from_sub_meta(headers)
 
 				local function read_and_parse_sub_file()
-					if not url_is_local then
-						local qtmp = api.util.shellquote(tmp_file)
-						if luci.sys.call("[ -f " .. qtmp .. " ] && sed -i -e '/^[ \t]*$/d' -e '/^[ \t]*\r$/d' " .. qtmp) ~= 0 then
-							return nil, nil
-						end
-					end
 					local f = io.open(tmp_file, "r")
 					if not f then return nil, nil end
 					local stdout = f:read("*all")
@@ -3096,7 +3238,7 @@ local execute = function()
 						end
 						return p_content, nil
 					end
-					rdata, resv, c_skip = parseClashNode(rdata, remark, auto_dns_on, fetch_provider_fn)
+					rdata, resv, c_skip = parseClashNode(rdata, remark, auto_dns_on, fetch_provider_fn, true)
 					log_buffer = {}
 					local pnodes, l_skip = parse_link(rdata, "2", remark, value)
 					local merged_skip = {}
@@ -3206,6 +3348,7 @@ local execute = function()
 						sub_unchanged_cnt = sub_unchanged_cnt + 1
 						if cfgid and cfgid ~= "" then
 							subscribe_status[cfgid] = { last_update = tostring(os.time()), last_status = "unchanged" }
+							unchanged_sids[cfgid] = true
 						end
 						pcall(api.record_logbook_recovery, "sub.update", remark, string.format("订阅【%s】拉取已恢复正常（节点无变动，共 %d 个）。", remark, #parsed_nodes))
 						log_buffer = nil -- 无物理变动，直接丢弃暂存的丢弃与计数明细
@@ -3263,6 +3406,22 @@ local execute = function()
 			end
 		end
 		local nodes_changed = update_node(0)
+		if next(unchanged_sids) then
+			local all_diffs = (api.read_sub_diff_cache and api.read_sub_diff_cache()) or {}
+			local now_u_ts = os.time()
+			for cid, _ in pairs(unchanged_sids) do
+				all_diffs[cid] = { added = {}, updated = {}, removed = {}, added_count = 0, updated_count = 0, removed_count = 0, ts = now_u_ts }
+			end
+			if api.write_sub_diff_cache then
+				api.write_sub_diff_cache(all_diffs)
+			else
+				fs.mkdirr(api.CACHE_PATH)
+				local diff_path = api.SUB_DIFF_FILE or (api.CACHE_PATH .. "/sub_diff.json")
+				local tmp_df = diff_path .. ".tmp"
+				fs.writefile(tmp_df, jsonStringify(all_diffs) or "{}")
+				os.rename(tmp_df, diff_path)
+			end
+		end
 		local info_changed = update_subscribe_info()
 		local status_changed = false
 		for _, sv in ipairs(subscribe_list) do
@@ -3297,7 +3456,7 @@ local execute = function()
 			uci_set(result.sub_cfg[".name"], "md5", result.md5)
 		end
 		if api.append_cron_ledger and #subscribe_list > 0 then
-			local dur_ms = math.max(1, ((api.read_monotonic_uptime_ms and api.read_monotonic_uptime_ms()) or ((os.time() or 0) * 1000)) - exec_t0_ms)
+			local dur_ms = math.max(1, ((api.read_monotonic_ms and api.read_monotonic_ms()) or ((os.time() or 0) * 1000)) - exec_t0_ms)
 			local tgt_lbl = (#subscribe_list == 1)
 				and tostring(subscribe_list[1].remark or subscribe_list[1][".name"] or "subscription")
 				or string.format("全部订阅 (%d)", #subscribe_list)
@@ -3363,7 +3522,6 @@ local execute = function()
 			end
 		end
 
-		local quick_start_ready = false
 		if quick_start then
 			if sub_ok_cnt > 0 then
 				local imported_groups = {}
@@ -3413,7 +3571,6 @@ local execute = function()
 						ts = os.time() or 0,
 					})
 					uci_save(true)
-					quick_start_ready = true
 					restart_required = true
 				else
 					sub_ok_cnt = 0
@@ -3455,13 +3612,17 @@ elseif arg[1] == "add" then
 	local raw = f:read('*all')
 	f:close()
 	local function fetch_add_provider(p_url)
+		local clean_pu = api.trim(tostring(p_url or ""))
+		if clean_pu == "" or clean_pu:find("[\r\n%z%s]") or not clean_pu:lower():find("^https?://") or (api.is_ssrf_local_or_private_url and api.is_ssrf_local_or_private_url(clean_pu)) then
+			return nil, "ssrf_or_invalid_url"
+		end
 		local p_tmp = "/tmp/kwl_add_prov_" .. api.gen_random_char(6)
-		local prc, phc = curl(p_url, p_tmp, "clash.meta/v1.19.10", nil)
+		local prc, phc = curl(clean_pu, p_tmp, "clash.meta/v1.19.10", nil)
 		local p_content = (prc == 0 and (tonumber(phc) or 200) < 400 and fs.access(p_tmp)) and fs.readfile(p_tmp) or nil
 		api.remove(p_tmp)
 		return p_content, (not p_content) and ("HTTP " .. tostring(phc or prc)) or nil
 	end
-	raw = parseClashNode(raw, arg[2], false, fetch_add_provider)
+	raw = parseClashNode(raw, arg[2], false, fetch_add_provider, true)
 	parse_link(raw, "1", arg[2])
 	if update_node(1) then uci_save(true) end
 	api.remove(link_file)
@@ -3471,10 +3632,12 @@ elseif arg[1] == "truncate" then
 		uci_foreach("subscribe_list", function(s)
 			if s.remark == arg[2] then
 				save_sub_skipped_entry(s[".name"], nil)
+				if api.clear_sub_diff_entry then api.clear_sub_diff_entry(s[".name"]) end
 			end
 		end)
 	else
 		api.remove(SUB_SKIPPED_FILE)
+		if api.clear_sub_diff_entry then api.clear_sub_diff_entry(nil) end
 	end
 end
 update_lock:close()

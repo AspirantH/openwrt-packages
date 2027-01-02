@@ -6,19 +6,18 @@
 local api = require "luci.kwall.api"
 local appname = api.appname
 local c_config = api.c_config
-local uci, uci_get, uci_set, uci_del, uci_foreach, uci_save = api.uci, api.uci_get_c, api.uci_set_c, api.uci_del_c, api.uci_foreach_c, api.uci_save_c
+local uci, uci_get, uci_set, uci_foreach = api.uci, api.uci_get_c, api.uci_set_c, api.uci_foreach_c
 local fs = api.fs
 local http = require "luci.http"
 local util = require "luci.util"
 local i18n = require "luci.i18n"
 local jsonc = require "luci.jsonc"
-local jsonStringify = jsonc.stringify
 local jsonParse = jsonc.parse
 local luci = luci or {}; luci.sys = luci.sys or require("luci.sys")
 local nixio = nixio or require("nixio")
 
 local _C = require "luci.kwall.ctrl_common"
-local http_write_json, http_write_json_ok, http_write_json_error, get_node_short_remark, read_tail_text, detect_runtime_fault, probe_sub_rule_lock, ensure_normal_dns_mode, persist_uci_without_procd_reload, trigger_background_service_reload, clash_api_request, build_node_remark_map, ipv4_to_u32, ipv4_in_cidr, is_ip_in_chnroute, BUILTIN_GEOSITE_HINTS, domain_matches_suffix, domain_in_list_file, match_simple_rule_for_target = _C.http_write_json, _C.http_write_json_ok, _C.http_write_json_error, _C.get_node_short_remark, _C.read_tail_text, _C.detect_runtime_fault, _C.probe_sub_rule_lock, _C.ensure_normal_dns_mode, _C.persist_uci_without_procd_reload, _C.trigger_background_service_reload, _C.clash_api_request, _C.build_node_remark_map, _C.ipv4_to_u32, _C.ipv4_in_cidr, _C.is_ip_in_chnroute, _C.BUILTIN_GEOSITE_HINTS, _C.domain_matches_suffix, _C.domain_in_list_file, _C.match_simple_rule_for_target
+local http_write_json, http_write_json_ok, http_write_json_error, get_node_short_remark, detect_runtime_fault, persist_uci_without_procd_reload, trigger_background_service_reload, clash_api_request, clean_org_label = _C.http_write_json, _C.http_write_json_ok, _C.http_write_json_error, _C.get_node_short_remark, _C.detect_runtime_fault, _C.persist_uci_without_procd_reload, _C.trigger_background_service_reload, _C.clash_api_request, _C.clean_org_label
 
 local M = {}
 
@@ -183,9 +182,19 @@ local function failover_status()
 		local eff_cc, is_ver, is_mis = api.get_node_effective_region(nid, rmk, loc_map)
 		local rtt_val = (rec and rec.rtt) or (srec and srec.rtt) or 0
 		local stg_val = (rec and rec.stage) or ((rtt_val > 0) and "http" or "")
+		local s_loss = (srec and tonumber(srec.loss_pct)) or 0
 		local use_srec = srec and srec.score and srec.score > 0 and stg_val ~= "tcp"
-		local sc_val = use_srec and srec.score or api.compute_fallback_smart_score(rtt_val, stg_val)
-		if stg_val == "fail" then sc_val = 0 end
+		local sc_val
+		if stg_val == "fail" then
+			sc_val = 0
+		elseif srec and (srec.degraded or s_loss >= 100 or (srec.score ~= nil and srec.score <= 0 and s_loss > 0)) then
+			sc_val = (s_loss >= 100 or not srec.score or srec.score <= 0) and 0 or srec.score
+		else
+			sc_val = use_srec and srec.score or api.compute_fallback_smart_score(rtt_val, stg_val)
+			if srec and srec.score and srec.score > 0 and s_loss > 0 and sc_val > srec.score then
+				sc_val = srec.score
+			end
+		end
 		entries[#entries + 1] = {
 			id = nid,
 			orig_idx = idx,
@@ -311,7 +320,7 @@ local function failover_status()
 			e.standby_reason = i18n.translate("Standby · Shunt Default Is Not a Proxy Node")
 			e.main_node_hint = i18n.translate("Set Shunt Default Node to a normal proxy node")
 			if ref_node and ref_node ~= "" then
-				e.main_node_hint_url = api.url("simple_shunt")
+				e.main_node_hint_url = api.url("simple_shunt") .. "?tab=rules"
 			end
 		elseif target_kind == "special" or target_kind == "unsupported" then
 			e.standby_reason = i18n.translate("Standby · Current Node Has Built-in Switching")
@@ -707,7 +716,7 @@ local function log_center_toggle()
 		if ltype == "node" and prev_node_log == "1" and enable == "1" and valid_lv and api.apply_runtime_core_loglevel then
 			local lres = api.apply_runtime_core_loglevel(loglevel, false)
 			if lres and lres.mode == "clash_api" then
-				pcall(api.save_hot_reload_snapshot, "hot_switch")
+				pcall(api.record_reload_telemetry, "hot_switch")
 				http_write_json({ ok = true, apply_mode = "clash_api" })
 				return
 			end
@@ -776,7 +785,9 @@ end
 
 local function get_ip_geo_info()
 	local is_rh = api.is_returnhome_mode()
-	local default_acl_on = (api.get_cache_var("ENABLED_DEFAULT_ACL") == "1")
+	local mo_ip = api.read_mode_override and api.read_mode_override() or nil
+	local is_direct_override = (mo_ip and mo_ip.active and mo_ip.mode == "direct") and true or false
+	local default_acl_on = (not is_direct_override) and (api.get_cache_var("ENABLED_DEFAULT_ACL") == "1")
 	local live_socks = default_acl_on and (api.get_cache_var("GLOBAL_SOCKS_server") or "") or ""
 	local run_node = default_acl_on and (api.get_cache_var("ACL_GLOBAL_node") or uci_get("@global[0]", "node") or "") or ""
 	local is_shunt = (run_node ~= "" and uci_get(run_node, "protocol") == "_shunt")
@@ -848,15 +859,7 @@ local function get_ip_geo_info()
 	local flag = cc and string.lower(cc) or "un"
 	local has_flag = (flag ~= "un") and (fs.access("/www/luci-static/kwall/flags/" .. flag .. ".svg") and true or false) or false
 	if type(isp_val) == "string" and isp_val ~= "" then
-		for _, pat in ipairs({
-			"[,%.]?%s+[Ii][Nn][Cc]%.?$", "[,%.]?%s+[Ll][Ll][Cc]%.?$", "[,%.]?%s+[Ll][Tt][Dd]%.?$",
-			"[,%.]?%s+[Ll][Ii][Mm][Ii][Tt][Ee][Dd]%.?$", "[,%.]?%s+[Cc][Oo][Rr][Pp][Oo][Rr][Aa][Tt][Ii][Oo][Nn]%.?$",
-			"[,%.]?%s+[Cc][Oo][Rr][Pp]%.?$", "[,%.]?%s+[Gg][Mm][Bb][Hh]%.?$", "[,%.]?%s+[Pp][Tt][Ee]%.?$",
-			"[,%.]?%s+[Pp][Ll][Cc]%.?$", "[,%.]?%s+[Cc][Oo]%.?$"
-		}) do
-			isp_val = isp_val:gsub(pat, "")
-		end
-		isp_val = api.trim(isp_val:gsub("[,%.%s]+$", ""))
+		isp_val = clean_org_label(isp_val)
 	end
 	if default_acl_on and cc and #cc == 2 and ip_val ~= "" then
 		local measured_nid = ""
@@ -1164,8 +1167,17 @@ local function index_status()
 		end
 	end
 
+	local mo_cur = api.read_mode_override and api.read_mode_override() or nil
+	local is_direct_override = (mo_cur and mo_cur.active and mo_cur.mode == "direct") and true or false
 	e.global_enabled = uci_get("@global[0]", "enabled") == "1"
-	e.service_running = default_acl_on and (e["tcp_status"] == true)
+	if e.global_enabled and is_direct_override then
+		e["tcp_status"] = true
+		e["udp_status"] = true
+		e.dns_mode_status = true
+		e.service_running = true
+	else
+		e.service_running = default_acl_on and (e["tcp_status"] == true)
+	end
 	if e.service_running then
 		local csum = fast_clash_connections_summary()
 		if csum then
@@ -1190,7 +1202,6 @@ local function index_status()
 		local lb = api.read_logbook()
 		e.logbook_issues = (lb.warn_count or 0) + (lb.error_count or 0)
 		e.logbook_errors = lb.error_count or 0
-		e.unclean_recent = lb.unclean_recent or false
 	end
 
 	local cfg_node = uci_get("@global[0]", "node") or ""
@@ -1240,7 +1251,17 @@ local function index_status()
 		return nil
 	end
 
-	if run_node == "socks_failover" or (e.failover_active and api.get_cache_var("FAILOVER_TARGET") == "global") then
+	if e.global_enabled and is_direct_override then
+		e.is_shunt = false
+		e.is_simple_shunt = false
+		e.is_failover = false
+		e.effective_node_id = "direct_override"
+		e.outbound_prefix = ""
+		e.outbound_name = i18n.translate("Global Direct")
+		e.outbound_proto = "DIRECT"
+		e.outbound_rtt = nil
+		e.node_label = "⚡ " .. i18n.translate("Global Direct")
+	elseif run_node == "socks_failover" or (e.failover_active and api.get_cache_var("FAILOVER_TARGET") == "global") then
 		e.is_failover = true
 		local fo_act = api.get_cache_var("socks_failover") or api.get_cache_var("FAILOVER_MAIN_NODE")
 		e.effective_node_id = "fo:" .. tostring(fo_act or "")
@@ -1299,14 +1320,7 @@ local function index_status()
 	e.is_returnhome = is_rh
 	if run_node ~= "" then
 		if e.is_shunt then
-			local nsec = uci_get(run_node)
-			if is_rh then
-				e.mode_badge = i18n.translate("Return-to-China Scenario")
-			elseif nsec and nsec.simple_takeover == "0" then
-				e.mode_badge = i18n.translate("Hybrid Shunt")
-			else
-				e.mode_badge = ""
-			end
+			e.mode_badge = is_rh and i18n.translate("Return-to-China Scenario") or ""
 		else
 			local chn_m = uci_get("@global[0]", "chn_list") or (is_rh and "proxy" or "direct")
 			local tcp_m = uci_get("@global[0]", "tcp_proxy_mode") or (is_rh and "disable" or "proxy")
@@ -1328,8 +1342,11 @@ local function index_status()
 	end
 	e.sub_quota_alerts = collect_sub_quota_alerts()
 	e.sub_quotas = collect_sub_quota_capsules()
+	e.warp_clean_exit = (uci_get("@global[0]", "warp_clean_exit") == "1")
+		and api.is_singbox_extended()
+		and ((api.get_singbox_tags() or ""):find("with_wireguard", 1, true) ~= nil)
 	e.override_bypassed = fs.access(api.TMP_PATH .. "/json_override_bypassed") or false
-	if e.service_running and api.evaluate_active_path_health then
+	if e.service_running and not is_direct_override and api.evaluate_active_path_health then
 		e.path_health = api.evaluate_active_path_health()
 	end
 	if api.read_mode_override then
@@ -1395,21 +1412,92 @@ local function socks_status()
 	http_write_json(e)
 end
 
-local function connect_status()
-	local e = {}
-	e.use_time = ""
-	local url = http.formvalue("url") or ""
-	if not url:match("^https?://[%w%.%-_~:/%?#@!%$&'%(%)%*%+,;=%%]+$") then
-		http_write_json(e)
-		return
+local function _build_connect_probe_spec(probe_type, url, ctx)
+	if type(url) ~= "string" or not url:match("^https?://[%w%.%-_~:/%?#@!%$&'%(%)%*%+,;=%%]+$") then
+		return nil
 	end
-	local probe_type = http.formvalue("type") or ""
+	probe_type = tostring(probe_type or "")
 	local is_cn_target = (probe_type == "aliyun" or probe_type == "baidu" or probe_type == "china"
 		or url:find("alidns.com", 1, true) ~= nil or url:find("aliyun", 1, true) ~= nil or url:find("baidu", 1, true) ~= nil)
+	local curl_args = "-A 'Mozilla/5.0' -w '%{http_code}:%{time_pretransfer}:%{time_starttransfer}' " .. util.shellquote(url)
+	if ctx.socks_server ~= "" then
+		local is_global_proxy = (ctx.chn_list == "0" and ctx.proxy_mode ~= "disable")
+		if ctx.is_shunt then
+			curl_args = "-x " .. util.shellquote("socks5h://" .. ctx.socks_server) .. " " .. curl_args
+		elseif ctx.is_rh then
+			if is_global_proxy or is_cn_target then
+				curl_args = "-x " .. util.shellquote("socks5h://" .. ctx.socks_server) .. " " .. curl_args
+			end
+		elseif is_global_proxy or not is_cn_target then
+			curl_args = "-x " .. util.shellquote("socks5h://" .. ctx.socks_server) .. " " .. curl_args
+		end
+	end
+	local is_ai_api_probe = (probe_type == "chatgpt" or probe_type == "claude"
+		or url:find("api.openai.com", 1, true) ~= nil
+		or url:find("api.anthropic.com", 1, true) ~= nil)
+	local is_light_get_probe = is_ai_api_probe
+		or url:find("dns.alidns.com/resolve", 1, true) ~= nil
+		or url:find("/generate_204", 1, true) ~= nil
+	local body_tmp = is_ai_api_probe and ("/tmp/kwl_probe_" .. api.gen_random_char(6)) or "/dev/null"
+	local method_flag = is_light_get_probe and "" or "-I "
+	return {
+		probe_type = probe_type,
+		curl_args = curl_args,
+		is_ai_api_probe = is_ai_api_probe,
+		body_tmp = body_tmp,
+		method_flag = method_flag,
+	}
+end
+
+local function _parse_connect_probe_output(spec, raw_out)
+	local e = { use_time = "" }
+	local body_snip = ""
+	if spec.body_tmp ~= "/dev/null" then
+		local f = io.open(spec.body_tmp, "rb")
+		if f then
+			body_snip = (f:read(2048) or ""):lower()
+			f:close()
+		end
+		os.remove(spec.body_tmp)
+	end
+	local code, pretransfer, starttransfer = tostring(raw_out or ""):match("^%s*(%d+):([%d%.]+):([%d%.]+)%s*$")
+	code, pretransfer, starttransfer = tonumber(code), tonumber(pretransfer), tonumber(starttransfer)
+	if code and code > 0 then e.http_code = code end
+	if code and code >= 200 and code < 600 and pretransfer and pretransfer >= 0 and starttransfer and starttransfer > 0 and starttransfer >= pretransfer then
+		e.use_time = string.format("%.2f", (starttransfer - pretransfer) * 1000)
+		e.handshake_time = string.format("%.2f", pretransfer * 1000)
+		e.ping_type = "curl"
+		if spec.is_ai_api_probe and code == 403 then
+			if body_snip:find("unsupported_country", 1, true)
+				or body_snip:find("not supported", 1, true)
+				or body_snip:find("unavailable_region", 1, true)
+				or body_snip:find("unavailable-in-region", 1, true)
+				or body_snip:find("country", 1, true)
+				or body_snip:find("region", 1, true) then
+				e.region_blocked = true
+			else
+				e.access_denied = true
+			end
+		end
+	end
+	return e
+end
+
+local function _read_connect_probe_ctx()
 	local is_rh = api.is_returnhome_mode()
-	local default_acl_on = (api.get_cache_var("ENABLED_DEFAULT_ACL") == "1")
+	local mo_conn = api.read_mode_override and api.read_mode_override() or nil
+	local default_acl_on = (not (mo_conn and mo_conn.active and mo_conn.mode == "direct")) and (api.get_cache_var("ENABLED_DEFAULT_ACL") == "1")
 	local chn_list = uci_get("@global[0]", "chn_list") or (is_rh and "proxy" or "direct")
 	local proxy_mode = uci_get("@global[0]", "tcp_proxy_mode") or (is_rh and "disable" or "proxy")
+	if mo_conn and mo_conn.active then
+		if mo_conn.mode == "global" then
+			chn_list, proxy_mode = "0", "proxy"
+		elseif mo_conn.mode == "chnroute" then
+			chn_list, proxy_mode = "direct", "proxy"
+		elseif mo_conn.mode == "gfwlist" or mo_conn.mode == "direct" then
+			chn_list, proxy_mode = "0", "disable"
+		end
+	end
 	local localhost_proxy = uci_get("@global[0]", "localhost_proxy") or "1"
 	local run_node = default_acl_on and (api.get_cache_var("ACL_GLOBAL_node") or uci_get("@global[0]", "node") or "") or ""
 	local is_shunt = (run_node ~= "" and uci_get(run_node, "protocol") == "_shunt")
@@ -1425,65 +1513,77 @@ local function connect_status()
 			socks_server = (fo_port ~= "") and ("127.0.0.1:" .. fo_port) or live_socks
 		end
 	end
-	local curl_args = "-A 'Mozilla/5.0' -w '%{http_code}:%{time_pretransfer}:%{time_starttransfer}' " .. util.shellquote(url)
-	if socks_server ~= "" then
-		local is_global_proxy = (chn_list == "0" and proxy_mode ~= "disable")
-		if is_shunt then
-			-- Simple Shunt's local socks-in executes the full shunt rule engine (both direct and proxied rules)
-			curl_args = "-x " .. util.shellquote("socks5h://" .. socks_server) .. " " .. curl_args
-		elseif is_rh then
-			if is_global_proxy or is_cn_target then
-				curl_args = "-x " .. util.shellquote("socks5h://" .. socks_server) .. " " .. curl_args
-			end
-		elseif is_global_proxy or not is_cn_target then
-			curl_args = "-x " .. util.shellquote("socks5h://" .. socks_server) .. " " .. curl_args
+	return {
+		is_rh = is_rh,
+		chn_list = chn_list,
+		proxy_mode = proxy_mode,
+		is_shunt = is_shunt,
+		socks_server = socks_server,
+	}
+end
+
+local function connect_status()
+	if http.formvalue("batch") == "1" then
+		local raw_targets = http.formvalue("targets") or ""
+		local list = jsonParse(raw_targets)
+		if type(list) ~= "table" or #list == 0 then
+			http_write_json({ batch = true, results = {} })
+			return
 		end
+		local now_ts = os.time() or 0
+		local dir_it = fs.dir("/tmp")
+		if dir_it then
+			for fn in dir_it do
+				if fn:find("^%.kwl_bp_") or fn:find("^kwl_probe_") then
+					local mt = fs.stat("/tmp/" .. fn, "mtime") or 0
+					if mt > 0 and (now_ts - mt) > 120 then pcall(os.remove, "/tmp/" .. fn) end
+				end
+			end
+		end
+		local ctx = _read_connect_probe_ctx()
+		local specs, out_files, sh_parts = {}, {}, {}
+		local batch_id = api.gen_random_char(6)
+		for idx = 1, math.min(#list, 8) do
+			local item = list[idx]
+			if type(item) == "table" and type(item.type) == "string" and item.type:match("^[%w_%-]+$") then
+				local sp = _build_connect_probe_spec(item.type, item.url, ctx)
+				if sp then
+					local out_f = string.format("/tmp/.kwl_bp_%s_%d", batch_id, idx)
+					specs[#specs + 1] = sp
+					out_files[#out_files + 1] = out_f
+					sh_parts[#sh_parts + 1] = string.format(
+						'(r=$(/usr/bin/curl --connect-timeout 3 --max-time 5 -o %s %s-sk %s); [ $? -eq 0 ] && printf "%%s" "$r" > %s) &',
+						util.shellquote(sp.body_tmp), sp.method_flag, sp.curl_args, util.shellquote(out_f)
+					)
+				end
+			end
+		end
+		local results = {}
+		if #sh_parts > 0 then
+			sh_parts[#sh_parts + 1] = "wait"
+			luci.sys.call(table.concat(sh_parts, " "))
+			for i, sp in ipairs(specs) do
+				local raw_out = fs.readfile(out_files[i]) or ""
+				os.remove(out_files[i])
+				results[sp.probe_type] = _parse_connect_probe_output(sp, raw_out)
+			end
+		end
+		http_write_json({ batch = true, results = results })
+		return
 	end
-	local is_ai_api_probe = (probe_type == "chatgpt" or probe_type == "claude"
-		or url:find("api.openai.com", 1, true) ~= nil
-		or url:find("api.anthropic.com", 1, true) ~= nil)
-	local is_light_get_probe = is_ai_api_probe
-		or url:find("dns.alidns.com/resolve", 1, true) ~= nil
-		or url:find("/generate_204", 1, true) ~= nil
-	local body_tmp = is_ai_api_probe and ("/tmp/kwl_probe_" .. api.gen_random_char(6)) or "/dev/null"
-	local method_flag = is_light_get_probe and "" or "-I "
+
+	local ctx = _read_connect_probe_ctx()
+	local sp = _build_connect_probe_spec(http.formvalue("type") or "", http.formvalue("url") or "", ctx)
+	if not sp then
+		http_write_json({ use_time = "" })
+		return
+	end
 	local cmd = string.format(
 		'curl_result=$(/usr/bin/curl --connect-timeout 3 --max-time 5 -o %s %s-sk %s); [ $? -eq 0 ] && printf "%%s" "$curl_result"',
-		util.shellquote(body_tmp), method_flag, curl_args
+		util.shellquote(sp.body_tmp), sp.method_flag, sp.curl_args
 	)
 	local result = luci.sys.exec(cmd)
-	local body_snip = ""
-	if body_tmp ~= "/dev/null" then
-		local f = io.open(body_tmp, "rb")
-		if f then
-			body_snip = (f:read(2048) or ""):lower()
-			f:close()
-		end
-		os.remove(body_tmp)
-	end
-	local code, pretransfer, starttransfer = result:match("^%s*(%d+):([%d%.]+):([%d%.]+)%s*$")
-	code, pretransfer, starttransfer = tonumber(code), tonumber(pretransfer), tonumber(starttransfer)
-	if code and code > 0 then e.http_code = code end
-	-- A completed HTTP response, including 4xx/5xx, confirms connectivity.
-	if code and code >= 200 and code < 600 and pretransfer and pretransfer >= 0 and starttransfer and starttransfer > 0 and starttransfer >= pretransfer then
-		-- HTTP request latency excludes connection and TLS handshakes.
-		e.use_time = string.format("%.2f", (starttransfer - pretransfer) * 1000)
-		e.handshake_time = string.format("%.2f", pretransfer * 1000)
-		e.ping_type = "curl"
-		if is_ai_api_probe and code == 403 then
-			if body_snip:find("unsupported_country", 1, true)
-				or body_snip:find("not supported", 1, true)
-				or body_snip:find("unavailable_region", 1, true)
-				or body_snip:find("unavailable-in-region", 1, true)
-				or body_snip:find("country", 1, true)
-				or body_snip:find("region", 1, true) then
-				e.region_blocked = true
-			else
-				e.access_denied = true
-			end
-		end
-	end
-	http_write_json(e)
+	http_write_json(_parse_connect_probe_output(sp, result))
 end
 
 local _has_tcping_cached = nil
@@ -2150,6 +2250,11 @@ local function quick_switch_route_mode()
 	end
 
 	if persist and target_mode ~= "direct" and target_mode ~= "restore" then
+		local VALID_PERSIST_MODES = { shunt = true, global = true, gfwlist = true, chnroute = true, returnhome = true }
+		if not VALID_PERSIST_MODES[target_mode] then
+			http_write_json({ ok = false, message = "Invalid routing mode: " .. tostring(target_mode) })
+			return
+		end
 		-- Persist standard routing preset to UCI cleanly when requested
 		pcall(api.set_mode_override, "restore")
 		local g_node = uci_get("@global[0]", "node") or ""
@@ -2183,6 +2288,11 @@ local function quick_switch_route_mode()
 				uci_set("@global[0]", "use_gfw_list", "1")
 				uci_set("@global[0]", "tcp_proxy_mode", "disable")
 				uci_set("@global[0]", "udp_proxy_mode", "disable")
+			elseif target_mode == "returnhome" then
+				uci_set("@global[0]", "chn_list", "proxy")
+				uci_set("@global[0]", "use_gfw_list", "0")
+				uci_set("@global[0]", "tcp_proxy_mode", "disable")
+				uci_set("@global[0]", "udp_proxy_mode", "disable")
 			else
 				uci_set("@global[0]", "chn_list", "direct")
 				uci_set("@global[0]", "use_gfw_list", "0")
@@ -2191,6 +2301,8 @@ local function quick_switch_route_mode()
 			end
 		end
 		local uci_cnt = persist_uci_without_procd_reload()
+		pcall(api.remove, api.TMP_PATH .. "/unlock_cache.json")
+		pcall(api.remove, api.TMP_PATH .. "/ip_quality_cache.json")
 		if uci_get("@global[0]", "enabled") == "1" then
 			trigger_background_service_reload()
 		end
@@ -2555,79 +2667,6 @@ local function urltest_runtime_action()
 	})
 end
 
-local function cmdk_context()
-	local g_enabled = (uci_get("@global[0]", "enabled") == "1")
-	local running = (api.get_cache_var("ENABLED_DEFAULT_ACL") == "1")
-	local cur_node = uci_get("@global[0]", "node") or ""
-	local mo = api.read_mode_override and api.read_mode_override() or nil
-	local active_route_mode = "chnroute"
-	local override_active = (mo and mo.active) and true or false
-	if override_active and mo.mode and mo.mode ~= "" then
-		active_route_mode = mo.mode
-	elseif cur_node ~= "" and uci_get(cur_node, "protocol") == "_shunt" then
-		active_route_mode = "shunt"
-	else
-		local is_rh = api.is_returnhome_mode()
-		local chn_m = uci_get("@global[0]", "chn_list") or (is_rh and "proxy" or "direct")
-		local tcp_m = uci_get("@global[0]", "tcp_proxy_mode") or (is_rh and "disable" or "proxy")
-		if chn_m == "0" and tcp_m == "disable" then active_route_mode = "gfwlist"
-		elseif chn_m == "0" and tcp_m ~= "disable" then active_route_mode = "global"
-		else active_route_mode = "chnroute" end
-	end
-	local tr_info = api.read_trace_session and api.read_trace_session() or { active = false }
-	local warp_sup = api.is_singbox_extended() and ((api.get_singbox_tags() or ""):find("with_wireguard", 1, true) ~= nil)
-	local warp_on = (uci_get("@global[0]", "warp_clean_exit") == "1")
-	local dcache = api.read_delays_cache()
-	local scache = api.read_stall_cache and api.read_stall_cache() or {}
-
-	local nodes = {}
-	for _, e in ipairs(api.get_valid_nodes()) do
-		if e.node_type == "normal" or e.protocol == "_urltest" then
-			local nid = e[".name"]
-			local d = dcache[nid]
-			local st = scache[nid]
-			local ms = (d and d.code == "ok" and tonumber(d.ms)) or 0
-			nodes[#nodes + 1] = {
-				id = nid,
-				remark = e.remarks or nid,
-				group = e.group or "",
-				proto = e.protocol or e.type or "",
-				fav = (e.is_fav == "1"),
-				stalled = (st and st.stalled == true) or false,
-				ms = ms,
-				active = (nid == cur_node),
-			}
-		end
-	end
-	table.sort(nodes, function(a, b)
-		if a.active ~= b.active then return a.active end
-		if a.fav ~= b.fav then return a.fav end
-		local am = (a.ms > 0 and not a.stalled) and a.ms or 999999
-		local bm = (b.ms > 0 and not b.stalled) and b.ms or 999999
-		if am ~= bm then return am < bm end
-		return tostring(a.remark) < tostring(b.remark)
-	end)
-	while #nodes > 40 do table.remove(nodes) end
-
-	local subs = {}
-	uci_foreach("subscribe_list", function(s)
-		subs[#subs + 1] = { id = s[".name"], remark = s.remark or s[".name"] }
-	end)
-
-	http_write_json({
-		ok = true,
-		enabled = g_enabled,
-		running = running,
-		current_node = cur_node,
-		route_mode = active_route_mode,
-		override_active = override_active,
-		trace_active = tr_info.active or false,
-		warp_supported = warp_sup,
-		warp_active = warp_on,
-		nodes = nodes,
-		subs = subs,
-	})
-end
 
 M.trace_session_action = trace_session_action
 M.self_heal_switch = self_heal_switch
@@ -2636,13 +2675,7 @@ M.sync_router_clock = sync_router_clock
 M.compound_node_check = compound_node_check
 local function logbook_action()
 	local act = api.trim(http.formvalue("act") or "list")
-	if act == "ack_unclean" then
-		if type(api.ack_logbook_unclean) == "function" then
-			api.ack_logbook_unclean()
-		end
-		http_write_json({ ok = true, unclean_recent = false })
-		return
-	elseif act == "clear" then
+	if act == "clear" then
 		if type(api.clear_logbook) == "function" then
 			api.clear_logbook()
 		end
@@ -2659,7 +2692,6 @@ local function logbook_action()
 			entries = lb0.entries or {},
 			warn_count = lb0.warn_count or 0,
 			error_count = lb0.error_count or 0,
-			unclean_recent = lb0.unclean_recent or false,
 			cron_ledger = {},
 			server_now = os.time() or 0,
 		})
@@ -2672,25 +2704,13 @@ local function logbook_action()
 		entries = lb.entries or {},
 		warn_count = lb.warn_count or 0,
 		error_count = lb.error_count or 0,
-		unclean_recent = lb.unclean_recent or false,
 		cron_ledger = c_led,
 		server_now = os.time() or 0,
 	})
 end
 
 
-local function normalize_clean_isp_name(isp_val)
-	if type(isp_val) ~= "string" or isp_val == "" then return "" end
-	for _, pat in ipairs({
-		"[,%.]?%s+[Ii][Nn][Cc]%.?$", "[,%.]?%s+[Ll][Ll][Cc]%.?$", "[,%.]?%s+[Ll][Tt][Dd]%.?$",
-		"[,%.]?%s+[Ll][Ii][Mm][Ii][Tt][Ee][Dd]%.?$", "[,%.]?%s+[Cc][Oo][Rr][Pp][Oo][Rr][Aa][Tt][Ii][Oo][Nn]%.?$",
-		"[,%.]?%s+[Cc][Oo][Rr][Pp]%.?$", "[,%.]?%s+[Gg][Mm][Bb][Hh]%.?$", "[,%.]?%s+[Pp][Tt][Ee]%.?$",
-		"[,%.]?%s+[Pp][Ll][Cc]%.?$", "[,%.]?%s+[Cc][Oo]%.?$"
-	}) do
-		isp_val = isp_val:gsub(pat, "")
-	end
-	return api.trim(isp_val:gsub("[,%.%s]+$", ""))
-end
+local normalize_clean_isp_name = clean_org_label
 
 local function query_direct_ip_geo(target_ip)
 	local clean_ip = api.trim(tostring(target_ip or ""))
@@ -3031,7 +3051,6 @@ local function entry_exit_chain_info()
 end
 
 M.urltest_runtime_action = urltest_runtime_action
-M.cmdk_context = cmdk_context
 M.logbook_action = logbook_action
 M.entry_exit_chain_info = entry_exit_chain_info
 

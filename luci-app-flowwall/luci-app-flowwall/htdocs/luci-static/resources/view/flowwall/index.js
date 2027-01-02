@@ -17,9 +17,12 @@ function withWanGap(apps, report) {
 }
 
 function basis(report) {
-	return report && report.wan && report.wan.total > 0
-		? ('采样 ' + fmtBytes(report.total_bytes || 0) + ' · WAN出口 ' + fmtBytes(report.wan.total))
-		: ('应用采样 ' + fmtBytes((report && report.total_bytes) || 0));
+	if (!report) return '应用采样 0 B';
+	if (report.wan && report.wan.total > 0) {
+		var cov = report.wan_coverage_pct != null ? (' · WAN覆盖 ' + Number(report.wan_coverage_pct).toFixed(1) + '%') : '';
+		return '采样 ' + fmtBytes(report.total_bytes || 0) + ' / WAN ' + fmtBytes(report.wan.total) + cov;
+	}
+	return '应用采样 ' + fmtBytes(report.total_bytes || 0);
 }
 
 function wanSize(value) {
@@ -490,7 +493,7 @@ function recognizedPercent(rows) {
 }
 
 function samplePercent(sample, field) {
-	return sample && !sample.wan_mismatch && Number(sample.total_bytes) > 0 && Number.isFinite(Number(sample[field]))
+	return sample && Number(sample.total_bytes) > 0 && Number.isFinite(Number(sample[field]))
 		? Number(sample[field]).toFixed(2) + '%' : '—';
 }
 
@@ -847,25 +850,31 @@ return view.extend({
 		var sampled = winApps.reduce(function(n, row) { return n + Number(row.total || 0); }, 0);
 		var trafficApps = perTerm ? winApps : withWanGap(winApps, _rl);
 		var appRows = appDistribution(trafficApps, 'total', chosenT);
-		var appRecognized = wan && _rl.wan_mismatch ? '—' : recognizedPercent(appRows);
-		var layerRecognized = _rl.wan_mismatch ? '—' : recognizedPercent(_layerRows);
+		var appRecognized = recognizedPercent(appRows);
+		var layerRecognized = recognizedPercent(_layerRows);
 		var wanSummary = '';
 		if (wan) {
 			var missing = Number(_rl.unsampled_bytes || 0);
+			var excess = Number(_rl.excess_bytes || 0);
+			var covPct = _rl.wan_coverage_pct != null ? Number(_rl.wan_coverage_pct).toFixed(1) + '%' : '—';
 			var since = new Date(wan.since * 1000);
 			var pad = function(n) { return ('0' + n).slice(-2); };
 			var span = wan.complete ? period : '自 ' + (since.getMonth()+1) + '/' + since.getDate() + ' ' +
 				pad(since.getHours()) + ':' + pad(since.getMinutes()) + ' 起';
+			var diffText = excess > 0
+				? ('采样超出 ' + fmtBytes(excess) + '（比值 ' + covPct + '）')
+				: (missing > 0 ? ('待核实差额 ' + fmtBytes(missing) + '（比值 ' + covPct + '）') : ('比值 ' + covPct));
+			var diffStyle = excess > 0 ? 'color:#d97706;font-weight:600;' : (missing === 0 ? 'color:#16a34a;font-weight:600;' : 'color:var(--fw-muted);');
 			wanSummary = E('div', {
 				style: 'display:flex;align-items:center;flex-wrap:wrap;gap:6px 20px;margin:12px 0 0;padding:10px 14px;border:1px solid var(--fw-border);border-radius:10px;font-size:13px;background:var(--fw-card);font-variant-numeric:tabular-nums;',
-				title: '未识别 = 已采集未识别 + WAN 未采集差额。未采集的部分不推断终端、域名或使用时长。'
+				title: '比较同一时段的出口实测流量与应用采样。已统计的代理与 DIRECT 流量不会再次计入应用总量。'
 			}, [
-				E('strong', {}, 'WAN 总流量 ' + wanSize(wan.total)),
+				E('strong', {}, 'WAN 实测 ' + wanSize(wan.total)),
 				E('span', {}, wan.dev + ' · ' + span),
 				E('span', {}, '↓ ' + wanSize(wan.down) + '　↑ ' + wanSize(wan.up)),
-				E('span', {}, '应用采样 ' + fmtBytes(sampled)),
-				_rl.wan_mismatch ? E('span', {}, basis(_rl)) : E('strong', {}, '未识别 ' + fmtBytes(_rl.unknown_bytes)),
-				_rl.wan_mismatch ? '' : E('span', {}, '已采集未识别 ' + fmtBytes(_rl.sampled_unknown_bytes) + ' + 未采集 ' + fmtBytes(missing))
+				E('strong', {}, '应用采样 ' + fmtBytes(sampled)),
+				E('span', { style: diffStyle }, diffText),
+				E('span', {}, '应用未识别 ' + fmtBytes(_rl.unknown_bytes))
 			]);
 		}
 
@@ -878,9 +887,9 @@ return view.extend({
 					fmtVal: fmtDur,
 					emptyText: '正在采集应用活跃时长…'
 				} : {
-					label: perTerm ? '终端应用流量' : (wan && !_rl.wan_mismatch ? '应用流量 · WAN 占比' : '应用流量 · 采样占比'),
-					centerLabel: wan && !_rl.wan_mismatch ? 'WAN 总流量' : (perTerm ? '终端采样' : '应用采样'),
-					centerValue: wan && !_rl.wan_mismatch ? wanSize(wan.total) : fmtBytes(perTerm && chosenT ? chosenT.total : sampled),
+					label: perTerm ? '终端应用流量' : '应用流量分布',
+					centerLabel: perTerm ? '终端总流量' : '应用总流量',
+					centerValue: fmtBytes(perTerm && chosenT ? chosenT.total : sampled),
 					rightNode: leftTabs,
 					rows: appRows,
 					fmtVal: fmtBytes,
@@ -2685,6 +2694,9 @@ return view.extend({
 				if (res[1]) self.secData = res[1];
 				if (editingField()) return;
 				// 悬停时保留原节点及五元组，离开后再一次性更新图表和排行。
+				if (self._verSpan && data && data.version) {
+					self._verSpan.textContent = 'FlowWall v' + String(data.version).replace(/^v/i, '');
+				}
 				if (self._activeHover) self._statusPending = true;
 				else self.rerenderTabs();
 			});
@@ -2723,6 +2735,33 @@ return view.extend({
 		tgPath.setAttribute('d', 'M21.9 3.6c.3-.9-.5-1.7-1.4-1.3L2.4 9.5c-.9.4-.9 1.7.1 2l4.7 1.5 1.8 5.6c.3.8 1.3 1 1.9.4l2.7-2.6 4.7 3.5c.7.5 1.7.1 1.9-.7l1.7-15.6zm-3.6 3.3-8.4 7.5-.4 3.1-1.3-4.2 10.1-6.4z');
 		tgIcon.appendChild(tgPath);
 
+		var initVer = (this.lastData && this.lastData.version) ? String(this.lastData.version).replace(/^v/i, '') : '2.5.5-1';
+		this._verSpan = E('span', { style: 'font-weight:600;color:var(--fw-text);' }, 'FlowWall v' + initVer);
+		var footerEl = E('div', {
+			class: 'fw-footer',
+			style: 'margin-top:18px;padding:12px 4px 6px;border-top:1px solid var(--fw-border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px;color:var(--fw-muted);'
+		}, [
+			E('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;' }, [
+				this._verSpan,
+				E('span', {}, '·'),
+				E('span', {}, '统一流控防火墙')
+			]),
+			E('div', { style: 'display:flex;align-items:center;gap:12px;flex-wrap:wrap;' }, [
+				E('a', {
+					href: 'https://github.com/mateicq-pixel/luci-app-flowwall',
+					target: '_blank',
+					rel: 'noopener noreferrer',
+					style: 'color:var(--fw-muted);text-decoration:none;'
+				}, 'GitHub'),
+				E('a', {
+					href: 'https://t.me/DsFirewall',
+					target: '_blank',
+					rel: 'noopener noreferrer',
+					style: 'color:var(--fw-muted);text-decoration:none;'
+				}, 'Telegram @DsFirewall')
+			])
+		]);
+
 		var rootEl = E('div', { class: 'cbi-map fw-root' + (isDark ? ' fw-dark' : '') }, [
 			E('div', { class: 'fw-header' }, [
 				E('h2', { style: 'margin:0;' }, '流控防火墙 · FlowWall'),
@@ -2746,7 +2785,8 @@ return view.extend({
 				'集应用时长/流量可视化、无上限持续自进化特征库、终端活跃应用与一键禁网管控、以及原生安全防线与日志监控于一体。'
 			),
 			this.tabBar,
-			this.tabBody
+			this.tabBody,
+			footerEl
 		]);
 		var syncTheme = function() {
 			rootEl.classList.toggle('fw-dark', detectDarkMode());

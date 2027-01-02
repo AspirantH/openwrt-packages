@@ -993,30 +993,6 @@ local function _gen_outbound_impl(flag, node, tag, proxy_table)
 			tag = tag .. ":" .. remarks
 		end
 
-		local ov_addr = api.trim(tostring(node.override_address or "")):gsub("^%[", ""):gsub("%]$", "")
-		local ov_port = tonumber(node.override_port)
-		if ov_addr ~= "" and node.type == "sing-box" then
-			local orig_host = api.trim(tostring(node.address or ""))
-			if orig_host ~= "" and not api.is_ip(orig_host) then
-				if (node.tls == "1" or node.reality == "1") and api.trim(tostring(node.tls_serverName or "")) == "" then
-					node.tls_serverName = orig_host
-				end
-				if node.transport == "ws" and api.trim(tostring(node.ws_host or "")) == "" then
-					node.ws_host = orig_host
-				elseif node.transport == "httpupgrade" and api.trim(tostring(node.httpupgrade_host or "")) == "" then
-					node.httpupgrade_host = orig_host
-				elseif node.transport == "http" and api.trim(tostring(node.http_host or "")) == "" then
-					node.http_host = orig_host
-				elseif node.transport == "xhttp" and api.trim(tostring(node.xhttp_host or "")) == "" then
-					node.xhttp_host = orig_host
-				end
-			end
-			node.address = ov_addr
-			if ov_port and ov_port >= 1 and ov_port <= 65535 then
-				node.port = tostring(ov_port)
-			end
-		end
-
 		node.address = (node.address or ""):lower()
 
 		result = {
@@ -1035,18 +1011,18 @@ local function _gen_outbound_impl(flag, node, tag, proxy_table)
 			tcp_fast_open = (node.tcp_fast_open == "1" or node.tcp_fast_open == "true") and true or nil,
 		}
 
-		if api.datatypes.hostname(node.address) and node.domain_resolver and (node.domain_resolver_dns or node.domain_resolver_dns_https) then
+		if api.datatypes.hostname(node.address) and node.domain_resolver and node.domain_resolver ~= "" and (node.domain_resolver_dns or node.domain_resolver_dns_https) then
 			local dns_proto = node.domain_resolver
 			local server_address
 			local server_port
 			local server_path
 			if dns_proto == "https" then
-				local _a = api.parseDoH(node.domain_resolver_dns_https)
-				if _a then
+				local _a = api.parseDoH(api.trim(tostring(node.domain_resolver_dns_https or "")))
+				if _a and _a.hostname and _a.hostname ~= "" then
 					server_address = _a.hostname
 					server_port = _a.port or 443
 					server_path = _a.pathname or ""
-					if _a.hostname and api.datatypes.hostname(_a.hostname) then
+					if api.datatypes.hostname(_a.hostname) then
 						GLOBAL.DNS_HOSTNAME[_a.hostname] = true
 					end
 				end
@@ -1067,28 +1043,30 @@ local function _gen_outbound_impl(flag, node, tag, proxy_table)
 					end
 				end
 			end
-			local dns_key = dns_proto .. "|" .. tostring(server_address) .. "|" .. tostring(server_port) .. "|" .. tostring(server_path or "")
-			if not GLOBAL.DNS_SERVER[dns_key] then
-				GLOBAL.DNS_SERVER[dns_key] = {
-					server = {
-						tag = "dns-node-" .. api.gen_random_char(),
-						type = dns_proto,
-						server = server_address,
-						server_port = server_port,
-						path = server_path,
-						domain_resolver = "direct",
-						detour = "direct"
-					},
-					domain = {}
-				}
+			if server_address and server_address ~= "" then
+				local dns_key = dns_proto .. "|" .. tostring(server_address) .. "|" .. tostring(server_port) .. "|" .. tostring(server_path or "")
+				if not GLOBAL.DNS_SERVER[dns_key] then
+					GLOBAL.DNS_SERVER[dns_key] = {
+						server = {
+							tag = "dns-node-" .. api.gen_random_char(),
+							type = dns_proto,
+							server = server_address,
+							server_port = server_port,
+							path = server_path,
+							domain_resolver = "direct",
+							detour = "direct"
+						},
+						domain = {}
+					}
+				end
+				local exists
+				for _, d in ipairs(GLOBAL.DNS_SERVER[dns_key].domain) do
+					if d == node.address then exists = true; break end
+				end
+				if not exists then table.insert(GLOBAL.DNS_SERVER[dns_key].domain, node.address) end
+				result.domain_resolver.server = GLOBAL.DNS_SERVER[dns_key].server.tag
+				GLOBAL.VPS_EXCLUDE[node.address] = true
 			end
-			local exists
-			for _, d in ipairs(GLOBAL.DNS_SERVER[dns_key].domain) do
-				if d == node.address then exists = true; break end
-			end
-			if not exists then table.insert(GLOBAL.DNS_SERVER[dns_key].domain, node.address) end
-			result.domain_resolver.server = GLOBAL.DNS_SERVER[dns_key].server.tag
-			GLOBAL.VPS_EXCLUDE[node.address] = true
 		end
 
 		local tls = nil
@@ -1320,10 +1298,11 @@ local function _gen_outbound_impl(flag, node, tag, proxy_table)
 		local protocol_table = nil
 
 		if node.protocol == "socks" then
+			local has_auth = (node.username and node.username ~= "" and node.password and node.password ~= "")
 			protocol_table = {
 				version = "5",
-				username = (node.username and node.password) and node.username or nil,
-				password = (node.username and node.password) and node.password or nil,
+				username = has_auth and node.username or nil,
+				password = has_auth and node.password or nil,
 				udp_over_tcp = node.uot == "1" and {
 					enabled = true,
 					version = 2
@@ -1332,9 +1311,10 @@ local function _gen_outbound_impl(flag, node, tag, proxy_table)
 		end
 
 		if node.protocol == "http" then
+			local has_auth = (node.username and node.username ~= "" and node.password and node.password ~= "")
 			protocol_table = {
-				username = (node.username and node.password) and node.username or nil,
-				password = (node.username and node.password) and node.password or nil,
+				username = has_auth and node.username or nil,
+				password = has_auth and node.password or nil,
 				path = nil,
 				headers = nil,
 				tls = tls
@@ -2203,255 +2183,11 @@ function gen_config_server(node)
 	return config
 end
 
-local function is_lua_array(t)
-	if type(t) ~= "table" or next(t) == nil then return false end
-	local cnt = 0
-	for k, _ in pairs(t) do
-		if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
-			return false
-		end
-		cnt = cnt + 1
-	end
-	return cnt == #t
-end
-
-local function deep_clone_tbl(v)
-	if type(v) ~= "table" then return v end
-	local out = {}
-	for k, sub in pairs(v) do
-		out[k] = deep_clone_tbl(sub)
-	end
-	return out
-end
-
-local function rfc7396_merge_objects(target, patch)
-	if type(patch) ~= "table" or is_lua_array(patch) then
-		return deep_clone_tbl(patch)
-	end
-	if type(target) ~= "table" or is_lua_array(target) then
-		target = {}
-	end
-	for k, pv in pairs(patch) do
-		if pv == "__delete__" then
-			target[k] = nil
-		elseif type(pv) == "table" and not is_lua_array(pv) and (next(pv) ~= nil) then
-			target[k] = rfc7396_merge_objects(target[k], pv)
-		else
-			target[k] = deep_clone_tbl(pv)
-		end
-	end
-	return target
-end
-
-local PROTECTED_CORE_OB_TAGS = {
-	["direct"] = true,
-	["block"] = true,
-	["dns-out"] = true,
-}
-
-local function merge_tagged_list(orig_list, patch_list, lock_tags)
-	if type(patch_list) ~= "table" or not is_lua_array(patch_list) then
-		return orig_list
-	end
-	local res = type(orig_list) == "table" and orig_list or {}
-	local by_tag = {}
-	for idx, item in ipairs(res) do
-		if type(item) == "table" and type(item.tag) == "string" and item.tag ~= "" then
-			by_tag[item.tag] = idx
-		end
-	end
-	for _, pitem in ipairs(patch_list) do
-		if type(pitem) == "table" and type(pitem.tag) == "string" and pitem.tag ~= "" then
-			if not (lock_tags and lock_tags[pitem.tag]) then
-				local eidx = by_tag[pitem.tag]
-				if eidx then
-					if pitem.__delete__ == true then
-						table.remove(res, eidx)
-						by_tag = {}
-						for ni, nit in ipairs(res) do
-							if type(nit) == "table" and type(nit.tag) == "string" then by_tag[nit.tag] = ni end
-						end
-					else
-						res[eidx] = rfc7396_merge_objects(res[eidx], pitem)
-					end
-				elseif pitem.__delete__ ~= true then
-					res[#res + 1] = deep_clone_tbl(pitem)
-					by_tag[pitem.tag] = #res
-				end
-			end
-		end
-	end
-	return res
-end
-
-local function clone_without_delete_sentinels(v)
-	if type(v) ~= "table" then return v end
-	if is_lua_array(v) then
-		local arr = {}
-		for i = 1, #v do
-			if v[i] ~= "__delete__" then
-				arr[#arr + 1] = clone_without_delete_sentinels(v[i])
-			end
-		end
-		return arr
-	end
-	local out = {}
-	for k, sub in pairs(v) do
-		if sub ~= "__delete__" then
-			out[k] = clone_without_delete_sentinels(sub)
-		end
-	end
-	return out
-end
-
-local function fill_missing_defaults_objects(target, defaults_tbl)
-	if type(defaults_tbl) ~= "table" or is_lua_array(defaults_tbl) then
-		return target
-	end
-	if type(target) ~= "table" or is_lua_array(target) then
-		return clone_without_delete_sentinels(defaults_tbl)
-	end
-	for k, v in pairs(defaults_tbl) do
-		if v ~= "__delete__" then
-			if target[k] == nil then
-				target[k] = clone_without_delete_sentinels(v)
-			elseif type(v) == "table" and not is_lua_array(v) and type(target[k]) == "table" and not is_lua_array(target[k]) then
-				target[k] = fill_missing_defaults_objects(target[k], v)
-			end
-		end
-	end
-	return target
-end
-
-local function append_missing_tagged_defaults(base_list, defaults_list, protected_set)
-	if type(defaults_list) ~= "table" or not is_lua_array(defaults_list) then return base_list end
-	local out = type(base_list) == "table" and base_list or {}
-	local existing_tags = {}
-	for _, item in ipairs(out) do
-		if type(item) == "table" and type(item.tag) == "string" and item.tag ~= "" then
-			existing_tags[item.tag] = true
-		end
-	end
-	for _, pitem in ipairs(defaults_list) do
-		if type(pitem) == "table" and type(pitem.tag) == "string" and pitem.tag ~= "" and pitem.__delete__ ~= true then
-			if not (protected_set and protected_set[pitem.tag]) and not existing_tags[pitem.tag] then
-				out[#out + 1] = clone_without_delete_sentinels(pitem)
-				existing_tags[pitem.tag] = true
-			end
-		end
-	end
-	return out
-end
-
 function apply_protected_singbox_override(config, raw_patch, mode)
-	local merge_mode = (tostring(mode or "override") == "defaults") and "defaults" or "override"
-	local ok_p, patch = pcall(jsonc.parse, raw_patch)
-	if not ok_p or type(patch) ~= "table" or is_lua_array(patch) then
+	if type(raw_patch) ~= 'string' or raw_patch:match('^%s*$') then
 		return config
 	end
-	-- Snapshot KWall kernel/daemon contract invariants before applying user Merge-Patch
-	local saved_inbounds = deep_clone_tbl(config.inbounds)
-	local saved_log_output = config.log and config.log.output or nil
-	local saved_capi_ctrl = config.experimental and config.experimental.clash_api and config.experimental.clash_api.external_controller or nil
-	local saved_capi_sec = config.experimental and config.experimental.clash_api and config.experimental.clash_api.secret or nil
-	local saved_core_obs = {}
-	for _, ob in ipairs(config.outbounds or {}) do
-		if type(ob) == "table" and ob.tag and PROTECTED_CORE_OB_TAGS[ob.tag] then
-			saved_core_obs[ob.tag] = deep_clone_tbl(ob)
-		end
-	end
-
-	-- Extract tag-merged arrays & optional route/dns prepend_rules before generic RFC 7396 merge
-	local patch_copy = deep_clone_tbl(patch)
-	local patch_obs = patch_copy.outbounds
-	local patch_eps = patch_copy.endpoints
-	local patch_rsets = (type(patch_copy.route) == "table") and patch_copy.route.rule_set or nil
-	local prepend_route_rules = (type(patch_copy.route) == "table" and is_lua_array(patch_copy.route.prepend_rules)) and patch_copy.route.prepend_rules or nil
-	local prepend_dns_rules = (type(patch_copy.dns) == "table" and is_lua_array(patch_copy.dns.prepend_rules)) and patch_copy.dns.prepend_rules or nil
-
-	patch_copy.inbounds = nil
-	patch_copy.outbounds = nil
-	patch_copy.endpoints = nil
-	if type(patch_copy.route) == "table" then
-		patch_copy.route.rule_set = nil
-		patch_copy.route.prepend_rules = nil
-		if next(patch_copy.route) == nil then patch_copy.route = nil end
-	end
-	if type(patch_copy.dns) == "table" then
-		patch_copy.dns.prepend_rules = nil
-		if next(patch_copy.dns) == nil then patch_copy.dns = nil end
-	end
-
-	if merge_mode == "defaults" then
-		config = fill_missing_defaults_objects(config, patch_copy)
-		if patch_obs then
-			config.outbounds = append_missing_tagged_defaults(config.outbounds, patch_obs, PROTECTED_CORE_OB_TAGS)
-		end
-		if patch_eps then
-			config.endpoints = append_missing_tagged_defaults(config.endpoints, patch_eps, nil)
-		end
-		if patch_rsets and type(config.route) == "table" then
-			config.route.rule_set = append_missing_tagged_defaults(config.route.rule_set, patch_rsets, nil)
-		end
-	else
-		config = rfc7396_merge_objects(config, patch_copy)
-		if patch_obs then
-			config.outbounds = merge_tagged_list(config.outbounds, patch_obs, PROTECTED_CORE_OB_TAGS)
-		end
-		if patch_eps then
-			config.endpoints = merge_tagged_list(config.endpoints, patch_eps, nil)
-		end
-		if patch_rsets and type(config.route) == "table" then
-			config.route.rule_set = merge_tagged_list(config.route.rule_set, patch_rsets, nil)
-		end
-	end
-	if prepend_route_rules and type(config.route) == "table" and type(config.route.rules) == "table" then
-		local insert_idx = 1
-		while insert_idx <= #config.route.rules do
-			local act = config.route.rules[insert_idx] and config.route.rules[insert_idx].action
-			if act == "sniff" or act == "hijack-dns" then
-				insert_idx = insert_idx + 1
-			else
-				break
-			end
-		end
-		for i = #prepend_route_rules, 1, -1 do
-			table.insert(config.route.rules, insert_idx, deep_clone_tbl(prepend_route_rules[i]))
-		end
-	end
-	if prepend_dns_rules and type(config.dns) == "table" and type(config.dns.rules) == "table" then
-		for i = #prepend_dns_rules, 1, -1 do
-			table.insert(config.dns.rules, 1, deep_clone_tbl(prepend_dns_rules[i]))
-		end
-	end
-
-	-- Unconditionally restore KWall kernel/daemon contract invariants
-	config.inbounds = saved_inbounds
-	if saved_log_output then
-		config.log = type(config.log) == "table" and config.log or {}
-		config.log.output = saved_log_output
-	end
-	if saved_capi_ctrl then
-		config.experimental = type(config.experimental) == "table" and config.experimental or {}
-		config.experimental.clash_api = type(config.experimental.clash_api) == "table" and config.experimental.clash_api or {}
-		config.experimental.clash_api.external_controller = saved_capi_ctrl
-		config.experimental.clash_api.secret = saved_capi_sec
-	end
-	config.outbounds = type(config.outbounds) == "table" and config.outbounds or {}
-	for tag, orig_ob in pairs(saved_core_obs) do
-		local restored = false
-		for idx, ob in ipairs(config.outbounds) do
-			if type(ob) == "table" and ob.tag == tag then
-				config.outbounds[idx] = orig_ob
-				restored = true
-				break
-			end
-		end
-		if not restored then
-			config.outbounds[#config.outbounds + 1] = orig_ob
-		end
-	end
-	return config
+	return require('luci.kwall.util_singbox_override').apply(config, raw_patch, mode)
 end
 
 function gen_config(var)
@@ -2500,7 +2236,7 @@ function gen_config(var)
 	local remote_dns_client_ip = var["remote_dns_client_ip"]
 	local remote_dns_query_strategy = var["remote_dns_query_strategy"]
 	local remote_dns_fake = var["remote_dns_fake"]
-	local remote_rewrite_ttl = var["remote_rewrite_ttl"] or "30"
+	local REMOTE_REWRITE_TTL = 30
 	local dns_cache = var["dns_cache"]
 	local dns_socks_address = var["dns_socks_address"]
 	local dns_socks_port = var["dns_socks_port"]
@@ -2739,7 +2475,7 @@ function gen_config(var)
 				local use_auth = (section.enable_auth == "1" and section.username and section.username ~= "" and section.password and section.password ~= "")
 				return {
 					[".name"] = section[".name"],
-					remarks = "socks[%s]" % section.port,
+					remarks = "socks[" .. tostring(section.port or "") .. "]",
 					type = "sing-box",
 					protocol = "socks",
 					address = "127.0.0.1",
@@ -3281,7 +3017,7 @@ function gen_config(var)
 
 		local need_core_chn_fallback = (run_in_global and redir_port and not api.is_returnhome_mode()
 			and chn_list == "direct"
-			and (not node or node.protocol ~= "_shunt" or node.simple_takeover == "0")
+			and (not node or node.protocol ~= "_shunt")
 			and COMMON.default_outbound_tag and COMMON.default_outbound_tag ~= "direct" and COMMON.default_outbound_tag ~= "block")
 		local has_capi_steps = (run_in_global and not NO_RUN and experimental and experimental.clash_api ~= nil)
 		local function wrap_scene_step(step_tag, target_out)
@@ -3660,26 +3396,7 @@ function gen_config(var)
 					remote_server.server_port = _a.port or 443
 					remote_server.path = _a.pathname or ""
 
-					if not api.is_ip(_a.hostname) and api.datatypes.hostname(_a.hostname) then
-						local rip = _a.hostip or KNOWN_DOH_IPS[_a.hostname:lower()]
-						if rip then
-							if not hosts_predefined then hosts_predefined = {} end
-							hosts_predefined[_a.hostname] = rip
-							remote_server_domain_resolver = "hosts"
-						elseif default_outTag and default_outTag ~= "direct" and default_outTag ~= "block" and not api.is_local_ip(_a.hostname) then
-							table.insert(dns.servers, {
-								tag = "remote_bootstrap",
-								type = "tcp",
-								server = api.is_returnhome_mode() and "223.5.5.5" or "1.1.1.1",
-								server_port = 53,
-								detour = default_outTag,
-							})
-							remote_server_domain_resolver = "remote_bootstrap"
-						else
-							GLOBAL.DNS_HOSTNAME[_a.hostname] = true
-							remote_server_domain_resolver = "direct"
-						end
-					end
+					bind_encrypted_dns_hostname(_a.hostname, _a.hostip)
 				end
 				end
 			elseif remote_dns_tls and remote_dns_tls ~= "1" then
@@ -3765,14 +3482,19 @@ function gen_config(var)
 
 		if direct_dns_udp_server or direct_dns_tcp_server or direct_dns_doh then
 			if dns_listen_port then
-				local domain = {}
-				local nodes_domain_text = sys.exec(string.format([[uci show %s 2>/dev/null | sed -n "s/.*\.\(address\|download_address\)='\([^']*\)'/\2/p" | sort -u]], api.util.shellquote(api.c_config)))
-				string.gsub(nodes_domain_text, '[^' .. "\r\n" .. ']+', function(w)
-					w = (w or ""):lower()
-					if not api.vps_domain_exclude(w) and api.datatypes.hostname(w) and not GLOBAL.VPS_EXCLUDE[w] then
-						table.insert(domain, w)
+				local domain, seen_dom = {}, {}
+				local function add_vps_dom(raw_h)
+					local w = api.trim(tostring(raw_h or "")):gsub("^%[", ""):gsub("%]$", ""):lower()
+					if w ~= "" and not seen_dom[w] and not api.vps_domain_exclude(w) and api.datatypes.hostname(w) and not GLOBAL.VPS_EXCLUDE[w] then
+						seen_dom[w] = true
+						domain[#domain + 1] = w
 					end
+				end
+				api.uci_foreach_c("nodes", function(nd)
+					add_vps_dom(nd.address)
+					add_vps_dom(nd.download_address)
 				end)
+				table.sort(domain)
 				if #domain > 0 then
 					table.insert(dns_domain_rules, 1, {
 						outboundTag = "direct",
@@ -3950,24 +3672,22 @@ function gen_config(var)
 					end
 					if value.outboundTag ~= "block" and value.outboundTag ~= "direct" then
 						dns_rule.server = "remote"
-						dns_rule.rewrite_ttl = tonumber(remote_rewrite_ttl)
-						if true then
-							local block_rule
-							if remote_strategy == "ipv4_only" then
-								block_rule = api.clone(dns_rule)
-								block_rule.query_type = { "AAAA" }
-							elseif remote_strategy == "ipv6_only" then
-								block_rule = api.clone(dns_rule)
-								block_rule.query_type = { "A" }
-							end
-							if block_rule then
-								block_rule.action = "predefined"
-								block_rule.rcode = "NOERROR"
-								block_rule.disable_cache = nil
-								block_rule.server = nil
-								block_rule.rewrite_ttl = nil
-								table.insert(dns.rules, block_rule)
-							end
+						dns_rule.rewrite_ttl = REMOTE_REWRITE_TTL
+						local block_rule
+						if remote_strategy == "ipv4_only" then
+							block_rule = api.clone(dns_rule)
+							block_rule.query_type = { "AAAA" }
+						elseif remote_strategy == "ipv6_only" then
+							block_rule = api.clone(dns_rule)
+							block_rule.query_type = { "A" }
+						end
+						if block_rule then
+							block_rule.action = "predefined"
+							block_rule.rcode = "NOERROR"
+							block_rule.disable_cache = nil
+							block_rule.server = nil
+							block_rule.rewrite_ttl = nil
+							table.insert(dns.rules, block_rule)
 						end
 						dns_rule.client_subnet = remote_dns_client_ip
 						local r_tpl = remote_template or remote_server
@@ -4093,7 +3813,7 @@ function gen_config(var)
 				server = "remote",
 				speculative = (cn_eval_active and not remote_dns_fake) and true or nil,
 				disable_cache = (not use_optimistic_dns) and true or false,
-				rewrite_ttl = tonumber(remote_rewrite_ttl)
+				rewrite_ttl = REMOTE_REWRITE_TTL
 			}
 			table.insert(dns.rules, remote_dns_rule)
 		elseif default_dns_flag == "direct" then
@@ -4119,11 +3839,6 @@ function gen_config(var)
 				listen_port = tonumber(dns_listen_port),
 			}
 			table.insert(inbounds, dns_in_inbound)
-			table.insert(route.rules, {
-				action = "sniff",
-				inbound = dns_in_inbound.tag,
-				timeout = "100ms"
-			})
 			table.insert(route.rules, 1, {
 				action = "hijack-dns",
 				inbound = dns_in_inbound.tag
@@ -4137,11 +3852,6 @@ function gen_config(var)
 				listen_port = tonumber(realip_dns_listen_port),
 			}
 			table.insert(inbounds, realip_dns_inbound)
-			table.insert(route.rules, {
-				action = "sniff",
-				inbound = realip_dns_inbound.tag,
-				timeout = "100ms"
-			})
 			table.insert(route.rules, 1, {
 				action = "hijack-dns",
 				inbound = realip_dns_inbound.tag
@@ -4166,11 +3876,6 @@ function gen_config(var)
 				listen_port = tonumber(direct_dns_listen_port),
 			}
 			table.insert(inbounds, direct_dns_inbound)
-			table.insert(route.rules, {
-				action = "sniff",
-				inbound = direct_dns_inbound.tag,
-				timeout = "100ms"
-			})
 			table.insert(route.rules, 1, {
 				action = "hijack-dns",
 				inbound = direct_dns_inbound.tag
@@ -4256,7 +3961,7 @@ function gen_config(var)
 		-- 1) Industrial FakeIP Filter + domains_excluded (+ direct_host when not already ordered in Simple Shunt takeover)
 		if ok_su and simple_util and simple_util.collect_fakeip_filter_domains and (remote_dns_fake or inner_fakedns == "1") then
 			local ncfg = node_id and get_node_by_id and get_node_by_id(node_id) or nil
-			local skip_dh = (ncfg and ncfg.protocol == "_shunt" and (ncfg.simple_takeover or "1") ~= "0") and true or false
+			local skip_dh = (ncfg and ncfg.protocol == "_shunt") and true or false
 			local fif = simple_util.collect_fakeip_filter_domains(skip_dh)
 			local fif_block_qtype = nil
 			if direct_dns_query_strategy == "UseIPv4" then fif_block_qtype = { "AAAA" }
@@ -4317,11 +4022,13 @@ function gen_config(var)
 					rcode = "NOERROR",
 				})
 			end
-			table.insert(dns.rules, 1, {
-				domain = { "use-application-dns.net" },
-				action = "predefined",
-				rcode = "NXDOMAIN",
-			})
+			if not dns_listen_port then
+				table.insert(dns.rules, 1, {
+					domain_suffix = { "use-application-dns.net", "_dns.resolver.arpa" },
+					action = "predefined",
+					rcode = "NXDOMAIN",
+				})
+			end
 		end
 	end
 
@@ -4609,49 +4316,37 @@ function gen_config(var)
 		route.default_http_client = has_proxy_outbound and "remote_http_client" or "direct_http_client"
 	end
 
-	-- r53 Top 5: Surfboard `udp-policy-not-supported-behaviour` (DIRECT | REJECT) for UDP-incapable active outbound
-	if route and type(route.rules) == "table" and node_id then
-		local udp_behav = tostring(api.uci_get_c("@global_forwarding[0]", "udp_not_supported_behaviour") or "default"):lower()
-		if udp_behav == "direct" or udp_behav == "reject" then
-			local n_obj = api.uci_get_c(node_id)
-			if n_obj and n_obj.protocol == "_shunt" then
-				local ok_su_u, su_u = pcall(require, "luci.kwall.util_simple_shunt")
-				local eff_id = (ok_su_u and su_u and su_u.get_effective_default_node) and su_u.get_effective_default_node(n_obj) or n_obj.default_node
-				n_obj = (eff_id and eff_id ~= "" and not eff_id:find("^_")) and api.uci_get_c(eff_id) or nil
-			end
-			if n_obj and api.is_node_udp_unsupported and api.is_node_udp_unsupported(n_obj) then
-				-- Exempt port 53 (DNS) and private/multicast UDP (224.0.0.0/4, ff00::/8) ahead of fallback rule
-				table.insert(route.rules, {
-					network = "udp",
-					port = 53,
-					action = "route",
-					outbound = "direct",
-				})
-				table.insert(route.rules, {
-					network = "udp",
-					ip_cidr = { "224.0.0.0/4", "255.255.255.255/32", "ff00::/8" },
-					action = "route",
-					outbound = "direct",
-				})
-				table.insert(route.rules, {
-					network = "udp",
-					ip_is_private = true,
-					action = "route",
-					outbound = "direct",
-				})
-				if udp_behav == "reject" then
-					table.insert(route.rules, {
-						network = "udp",
-						action = "reject",
-					})
-				else
-					table.insert(route.rules, {
-						network = "udp",
-						action = "route",
-						outbound = "direct",
-					})
-				end
-			end
+	-- Built-in zero-leak fast-reject fallback when active outbound lacks UDP relay (exempts DNS 53 & LAN multicast/private UDP)
+	if route and type(route.rules) == "table" and node_id and COMMON.default_outbound_tag ~= "block" then
+		local n_obj = api.uci_get_c(node_id)
+		if n_obj and n_obj.protocol == "_shunt" then
+			local ok_su_u, su_u = pcall(require, "luci.kwall.util_simple_shunt")
+			local eff_id = (ok_su_u and su_u and su_u.get_effective_default_node) and su_u.get_effective_default_node(n_obj) or n_obj.default_node
+			n_obj = (eff_id and eff_id ~= "" and not eff_id:find("^_")) and api.uci_get_c(eff_id) or nil
+		end
+		if n_obj and api.is_node_udp_unsupported and api.is_node_udp_unsupported(n_obj) then
+			table.insert(route.rules, {
+				network = "udp",
+				port = 53,
+				action = "route",
+				outbound = "direct",
+			})
+			table.insert(route.rules, {
+				network = "udp",
+				ip_cidr = { "224.0.0.0/4", "255.255.255.255/32", "ff00::/8" },
+				action = "route",
+				outbound = "direct",
+			})
+			table.insert(route.rules, {
+				network = "udp",
+				ip_is_private = true,
+				action = "route",
+				outbound = "direct",
+			})
+			table.insert(route.rules, {
+				network = "udp",
+				action = "reject",
+			})
 		end
 	end
 
@@ -4685,9 +4380,10 @@ function gen_config(var)
 			tag = "direct",
 			routing_mark = 255,
 		})
+		local direct_node_ids = {}
 		for index, value in ipairs(config.outbounds) do
 			if not value["_flag_proxy_tag"] and not value.detour and value["_id"] and value.server and (value.server_port or value.server_ports) and not NO_RUN then
-				sys.call(string.format("printf '%%s\n' %s >> %s", api.util.shellquote(tostring(value["_id"])), api.util.shellquote(api.TMP_PATH .. "/direct_node_list")))
+				direct_node_ids[#direct_node_ids + 1] = tostring(value["_id"])
 			end
 			if not value.detour and not value.bind_interface and (value.server or value.type == "masque" or value.type == "warp") then
 				value.detour = "direct"
@@ -4709,6 +4405,14 @@ function gen_config(var)
 				if k:find("_") == 1 then
 					config.outbounds[index][k] = nil
 				end
+			end
+		end
+		if #direct_node_ids > 0 and not NO_RUN then
+			fs.mkdirr(api.TMP_PATH)
+			local dnl_f = io.open(api.TMP_PATH .. "/direct_node_list", "a")
+			if dnl_f then
+				dnl_f:write(table.concat(direct_node_ids, "\n") .. "\n")
+				dnl_f:close()
 			end
 		end
 		local endpoints = extract_endpoints(config.outbounds, {})
