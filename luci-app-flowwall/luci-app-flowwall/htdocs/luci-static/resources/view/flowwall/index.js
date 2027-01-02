@@ -487,7 +487,7 @@ function recognizedPercent(rows) {
 	for (var i = 0; i < rows.length; i++) {
 		if (rows[i].name === '其余未细分') return '—';
 		total += rows[i].val;
-		if (rows[i].name === '未识别') unknown += rows[i].val;
+		if (rows[i].name === '未识别' || rows[i].name === 'OpenClash 加密') unknown += rows[i].val;
 	}
 	return total > 0 ? (100 * (total - unknown) / total).toFixed(1) + '%' : '—';
 }
@@ -865,6 +865,27 @@ return view.extend({
 				? ('采样超出 ' + fmtBytes(excess) + '（比值 ' + covPct + '）')
 				: (missing > 0 ? ('待核实差额 ' + fmtBytes(missing) + '（比值 ' + covPct + '）') : ('比值 ' + covPct));
 			var diffStyle = excess > 0 ? 'color:#d97706;font-weight:600;' : (missing === 0 ? 'color:#16a34a;font-weight:600;' : 'color:var(--fw-muted);');
+			var pl = _rl.proxy_ledger || null;
+			var proxyNode = '';
+			if (pl && (pl.enc_total > 0 || pl.negative_anomaly)) {
+				var pTip = '代理隧道附加流量及暂未归属的代理差额（外层 ↑' + fmtBytes(pl.outer_u) + ' ↓' + fmtBytes(pl.outer_d) +
+					' / 内层 ↑' + fmtBytes(pl.inner_u) + ' ↓' + fmtBytes(pl.inner_d) + '）';
+				if (pl.negative_anomaly) {
+					proxyNode = E('span', { style: 'color:#d97706;font-weight:600;', title: pTip },
+						'代理账本负偏差（↑' + fmtBytes(Math.abs(pl.signed_diff_u)) + ' ↓' + fmtBytes(Math.abs(pl.signed_diff_d)) + '）');
+				} else {
+					proxyNode = E('span', { style: 'color:var(--fw-muted);', title: pTip },
+						'代理附加 ' + fmtBytes(pl.enc_total) + ' (' + Number(_rl.proxy_overhead_pct || 0).toFixed(1) + '%)');
+				}
+			}
+			var lk = _rl.lan_kernel || null;
+			var lanNode = '';
+			if (lk && lk.total > 0) {
+				lanNode = E('span', {
+					style: 'color:#0284c7;font-weight:600;',
+					title: 'nftables 内核级内网纯出网流量（严格排除局域网互访、路由管理与组播广播）：↓ ' + fmtBytes(lk.down) + ' ↑ ' + fmtBytes(lk.up)
+				}, '内网纯出网 ' + fmtBytes(lk.total) + '（应用吻合 ' + Number(lk.app_coverage_pct || 0).toFixed(1) + '%）');
+			}
 			wanSummary = E('div', {
 				style: 'display:flex;align-items:center;flex-wrap:wrap;gap:6px 20px;margin:12px 0 0;padding:10px 14px;border:1px solid var(--fw-border);border-radius:10px;font-size:13px;background:var(--fw-card);font-variant-numeric:tabular-nums;',
 				title: '比较同一时段的出口实测流量与应用采样。已统计的代理与 DIRECT 流量不会再次计入应用总量。'
@@ -872,7 +893,9 @@ return view.extend({
 				E('strong', {}, 'WAN 实测 ' + wanSize(wan.total)),
 				E('span', {}, wan.dev + ' · ' + span),
 				E('span', {}, '↓ ' + wanSize(wan.down) + '　↑ ' + wanSize(wan.up)),
+				lanNode,
 				E('strong', {}, '应用采样 ' + fmtBytes(sampled)),
+				proxyNode,
 				E('span', { style: diffStyle }, diffText),
 				E('span', {}, '应用未识别 ' + fmtBytes(_rl.unknown_bytes))
 			]);

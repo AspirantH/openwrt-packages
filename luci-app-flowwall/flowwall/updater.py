@@ -16,7 +16,7 @@ import time
 from typing import Any, Dict, List, Tuple
 
 GITHUB_REPO = "mateicq-pixel/luci-app-flowwall"
-FALLBACK_VERSION = "2.5.7-1"
+FALLBACK_VERSION = "2.5.8-1"
 DOWNLOAD_PATH = "/tmp/flowwall-update.ipk"
 
 MIRROR_PREFIXES = (
